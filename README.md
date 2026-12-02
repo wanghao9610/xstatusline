@@ -84,11 +84,13 @@
 ### Launch the Interactive Studio
 
 ```bash
-# Via npm (recommended)
-npx xstatusline
+# Install globally via npm (recommended — fastest cold start & `xsl` alias)
 npm install -g xstatusline && xsl
 
-# Clone, build, and launch from source (requires Node.js >=20 and pnpm)
+# Or try instantly via npx (no install required)
+npx xstatusline
+
+# Or clone, build, and launch from source (requires Node.js >=20 and pnpm)
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
 pnpm install
@@ -121,12 +123,10 @@ xsl install grok
 xsl install codex                     # Default: Codex MCP UI-Tree provider (>=0.173.0)
 xsl install codex --codex-mode legacy # Optional: Codex built-in status_line items
 
-# Point host hooks at a local build path (ideal when running from source)
+# Or use npx / a local build path instead of a global binary
+xsl install all --mode npx
 xsl install all --mode local
 xsl install claude --mode local --local-bin ./dist/cli.js
-
-# Or use npx invocation mode (available once published to npm)
-# xsl install all --mode npx
 ```
 
 If a harness already has a third-party custom statusline command, `install` warns you and creates a timestamped `.bak` backup before updating. Pass `--force` with `install all` to also configure CLIs not currently found on your `PATH`.

@@ -84,11 +84,13 @@
 ### 启动交互式配置界面
 
 ```bash
-# 通过 npm 安装体验（推荐）
-npx xstatusline
+# 通过 npm 全局安装（推荐——冷启动最快，自带 `xsl` 短命令）
 npm install -g xstatusline && xsl
 
-# 从源码克隆、构建并启动（需要 Node.js >=20 与 pnpm）
+# 或通过 npx 即刻体验（无需全局安装）
+npx xstatusline
+
+# 或从源码克隆、构建并启动（需要 Node.js >=20 与 pnpm）
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
 pnpm install
@@ -121,12 +123,10 @@ xsl install grok
 xsl install codex                     # 默认：Codex MCP UI-Tree 模式（>=0.173.0）
 xsl install codex --codex-mode legacy # 可选：旧版 Codex 内置 status_line 模式
 
-# 将宿主 Hook 指向本地构建产物（从源码运行时推荐）
+# 或使用 npx / 本地构建路径替代全局命令
+xsl install all --mode npx
 xsl install all --mode local
 xsl install claude --mode local --local-bin ./dist/cli.js
-
-# 或使用 npx 模式（发布至 npm 后可用）
-# xsl install all --mode npx
 ```
 
 执行 `install` 时，若目标宿主已存在第三方自定义状态栏命令，安装器会输出警告并在覆盖前自动备份原文件为带时间戳的 `.bak`。使用 `install all --force` 可为尚未在 `PATH` 中检测到的宿主一并写入配置。
