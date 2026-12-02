@@ -32,7 +32,8 @@
   <a href="#内置-widget">内置组件 (47)</a> ·
   <a href="#cli-参考">CLI 参考</a> ·
   <a href="#配置与环境变量">配置</a> ·
-  <a href="#排障与诊断">排障与诊断</a>
+  <a href="#排障与诊断">排障与诊断</a> ·
+  <a href="#更新日志">更新日志</a>
 </p>
 
 <br />
@@ -83,19 +84,20 @@
 ### 启动交互式配置界面
 
 ```bash
-# 通过 npx 即刻体验（无需全局安装）
-npx xstatusline
-
-# 或全局安装，获得最快冷启动速度（~40ms）与短命令 `xsl`
-npm install -g xstatusline
-xsl
-
-# 或从源码克隆本地构建并运行
+# 从源码克隆、构建并启动（需要 Node.js >=20 与 pnpm）
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
 pnpm install
 pnpm build
 node dist/cli.js
+
+# 可选：将本地构建产物全局链接为 `xstatusline` 与 `xsl` 命令
+npm link
+xsl
+
+# 通过 npm 安装体验（即将推出——发布至 npm 后可用）
+# npx xstatusline
+# npm install -g xstatusline && xsl
 ```
 
 ### 预览并安装宿主 Hook
@@ -119,9 +121,12 @@ xsl install grok
 xsl install codex                     # 默认：Codex MCP UI-Tree 模式（>=0.173.0）
 xsl install codex --codex-mode legacy # 可选：旧版 Codex 内置 status_line 模式
 
-# 使用 npx 或本地构建路径替代全局命令
-xsl install all --mode npx
+# 将宿主 Hook 指向本地构建产物（从源码运行时推荐）
+xsl install all --mode local
 xsl install claude --mode local --local-bin ./dist/cli.js
+
+# 或使用 npx 模式（发布至 npm 后可用）
+# xsl install all --mode npx
 ```
 
 执行 `install` 时，若目标宿主已存在第三方自定义状态栏命令，安装器会输出警告并在覆盖前自动备份原文件为带时间戳的 `.bak`。使用 `install all --force` 可为尚未在 `PATH` 中检测到的宿主一并写入配置。
@@ -155,7 +160,7 @@ xsl uninstall all
 - **顶部粘性多宿主实时预览**：按 `Tab` 或 `1`–`4` 在 **Claude Code / Antigravity (`agy`) / Grok / Codex** 之间实时切换预览；按 `v` 展开**四宿主同屏对比模式**；按 `w` 循环模拟终端宽度（`Auto → 120 → 80 → 60`）即时检验窄屏截断效果。
 - **按宿主覆盖作用域（Harness Override Scope）**：进入 `🔀 Harness Overrides` 选中任意宿主后，顶部切换为对应徽标的作用域标识（`[✻ Claude Override]`、`[✦ AGY Override]`、`[⊘ Grok Override]`、`[❖ Codex Override]`），随后直接复用同一套 **Edit Lines / Edit Colors / Powerline & Themes / Terminal Options / Scope Overrides** 编辑器，未设置的字段自动继承 Global 配置；按 `r` 可随时将单个字段重置回 Global 继承。
 - **实时同步的 Widget 选项弹窗**：在 `WidgetConfigModal` 中修改任意选项时，顶部实时预览会同步刷新（按 `Ctrl+S` 时一并保存）；按 `Esc` 保留更改并关闭弹窗。
-- **安全安装中心**：进入 `🔌 Install & Manage Harnesses` 一览四大 CLI 的检测版本与 Hook 状态，支持切换调用方式（`global` / `npx` / `local`）、在落盘前弹窗核对完整 Diff、按 `A` 一键安装全部已检测到但尚未安装的宿主、运行 `🩺 Doctor` 诊断，或导入外部状态栏配置（`I`）。
+- **安全安装中心**：进入 `🔌 Install & Manage Harnesses` 一览四大 CLI 的检测版本与 Hook 状态，支持切换调用方式（`global` / `npx` / `local`）、在落盘前弹窗核对完整 Diff、按 `A` 一键安装全部已检测到但尚未安装的宿主、运行 `🩺 Doctor` 诊断，或导入已有的 `ccstatusline` 配置（`I`）。
 - **配置导出、分享码与安全导入**：在主菜单进入 `📦 Export / Import Config`，基于当前实时草稿（保存前亦可）导出为 JSON 文件（默认 `./xstatusline-config.json`，覆盖已有文件前弹窗确认并创建 `.bak` 备份）、复制紧凑的 `xsl1:...` 分享码（剪贴板不可用时自动展示内联分享码卡片供手动复制），或复制格式化 JSON 到剪贴板，并提供 `🔒 Strip Custom Commands` 开关在分享前一键剥离自定义命令。支持从文件（兼容 `~` 路径展开与拖拽文件自动去引号）、系统剪贴板或粘贴分享码/JSON 导入，并自动识别格式（原生 `xstatusline` JSON、`xsl1:...` 分享码、`ccstatusline` v1–v3）。若导入配置包含 `custom-command`（含安装中心按 `I` 导入 `ccstatusline`），将自动弹出安全审查弹窗，由你显式选择**剥离命令后加载预览**、**信任并保留命令**或**取消**；导入结果先载入实时草稿供顶部四宿主预览，按 `Ctrl+S` 落盘时自动为原 `settings.json` 创建 `.bak` 备份。
 - **输入态防误触锁**：在搜索框、自定义文本、路径/粘贴输入弹窗或 `#RRGGBB` 十六进制输入框中输入文字时，单键导航热键（`j`/`k`/`Tab`/`v`/`w`/`1–4`）会自动暂停，避免打字误触发。
 
@@ -186,7 +191,7 @@ xsl uninstall all
 | **宿主覆盖菜单 (`HarnessOverridesMenu`)** | `Enter` / `r` / `g` | 进入选中宿主覆盖作用域 / 重置选中宿主全部覆盖 / 返回 Global 作用域 |
 | **安装管理中心 (`InstallMenu`)** | `←` / `→` | 切换命令调用方式（`global` / `npx` / `local`） |
 | **安装管理中心 (`InstallMenu`)** | `Enter` / `A` | 弹窗确认 Diff 并安装或卸载选中宿主 / 一键安装全部已检测但未安装的宿主（`Enter`/`y` 确认，`Esc`/`n` 取消） |
-| **安装管理中心 (`InstallMenu`)** | `I` / `D` | 导入外部配置 / 打开 `Doctor` 环境诊断 |
+| **安装管理中心 (`InstallMenu`)** | `I` / `D` | 导入 `ccstatusline` 配置 / 打开 `Doctor` 环境诊断 |
 | **导出与导入 (`TransferMenu`)** | `Enter` · `←`/`→`/`Space` | 执行选中的导出/导入操作 · 切换 `Strip Custom Commands` 开关 |
 | **文本输入弹窗 (`TextInputModal`)** | `Enter` / `Ctrl+U` / `Esc` | 提交文件路径或粘贴的分享码/JSON / 清空输入 / 取消 |
 | **导入安全审查弹窗 (`ImportSecurityModal`)** | `↑`/`↓`（`j`/`k`）+ `Enter` · `V` · `S` / `A` / `Esc` | 审查检测到的 `custom-command` · 展开/折叠全部命令（`V`）· 剥离并加载（`S`）/ 信任并保留（`A`）/ 取消（`Esc`） |
@@ -528,6 +533,20 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
    ```
 
 通用贡献指南请参阅 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
+
+---
+
+<a id="更新日志"></a><a id="changelog"></a>
+## ◈ 更新日志
+
+### v0.1.0 — 首个发布版本
+
+- **多宿主适配器与原生 Codex MCP 服务**：原生支持 **Claude Code**、**Antigravity CLI (`agy`)**、**Grok CLI** 与 **Codex CLI（`>=0.173.0`）**，内置零依赖 stdio JSON-RPC 2.0 MCP UI-Tree 服务端（支持 `settings.json` 实时热重载与 `--codex-mode legacy` 降级），并提供支持自动嗅探识别的 `generic` 通用适配器。
+- **47 个内置组件与本地增强器**：完整覆盖宿主与会话（18）、模型/上下文/Token/缓存（12）、费用与额度（7）、工作区与 Git（6）及布局与自定义（4）五大分类；结合带缓存的本地 Git、Transcript、Grok 额度、15 分钟启动回填与按需 `gh`/`glab` PR/MR 增强器，并内置首轮零基线防抖动机制。
+- **主题、Powerline 与 `<50ms` 极速渲染**：内置 7 套主题（`catppuccin-mocha`、`tokyo-night`、`nord`、`dracula`、`gruvbox`、`default`、`minimal`）、5 种 Powerline 分隔样式（`arrow`、`round`、`slant`、`thin`、`none`）与 5 种图标风格；支持真彩色/256/16/无色降级、智能优先级截断、OSC 8 可点击链接及严格冷热路径隔离。
+- **交互式 Ink 配置界面（`xsl` / `xsl tui`）**：提供顶部粘性多宿主实时预览（`Tab` / `1`–`4` 切宿主、`v` 四宿主同屏对比、`w` 宽度模拟）、自适应 3 行/1 行 Aurora Prism 2D OKLab 品牌横幅、双色调快捷键提示栏、可搜索组件选择器、实时同步的 `WidgetConfigModal`、`ItemsEditor` 拖拽排序与 `c` 复制组件、ANSI 256 / `#RRGGBB` 取色器及可复用的**按宿主覆盖作用域**。
+- **安全无损安装器与排障工具链**：采用原子 JSON 写入与注释保留式 TOML 更新，支持 `--dry-run` Diff 预览、时间戳 `.bak` 自动备份与第三方 Hook 保护；配套 `xsl preview`、`xsl doctor` 与支持脱敏的 `xsl capture` 抓包诊断命令。
+- **配置导出、分享码与 `ccstatusline` 迁移**：在 CLI（`xsl export` / `xsl import`）与 TUI 中均支持标准 JSON、紧凑 `xsl1:...` 分享码、stdin 管道与系统剪贴板流转，自动兼容 `ccstatusline`（v1–v3）配置导入，并内置 `custom-command` 安全审查机制。
 
 ---
 

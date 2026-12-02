@@ -11,7 +11,7 @@ Outputs:
   - assets/banner-dark.svg  (GitHub Dark `#0d1117`: TUI Aurora Prism + starlight X glow)
   - assets/banner-light.svg (GitHub Light `#ffffff`: daylight high-contrast Aurora Prism)
 
-Zero third-party dependencies (Python 3 standard library only).
+Zero third-party dependencies (Python 3.11+ standard library only; uses `math.cbrt`).
 """
 
 from __future__ import annotations

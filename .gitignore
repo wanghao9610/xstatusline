@@ -3,9 +3,16 @@ dist/
 coverage/
 captures/
 .DS_Store
+Thumbs.db
 *.log
 *.bak
 *.tgz
 *.tsbuildinfo
+*.swp
 .env
 .env.*
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/

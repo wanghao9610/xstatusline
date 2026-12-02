@@ -32,7 +32,8 @@
   <a href="#built-in-widgets">Widgets (47)</a> ·
   <a href="#cli-reference">CLI</a> ·
   <a href="#configuration">Config</a> ·
-  <a href="#troubleshooting">Troubleshooting</a>
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#changelog">Changelog</a>
 </p>
 
 <br />
@@ -83,19 +84,20 @@
 ### Launch the Interactive Studio
 
 ```bash
-# Run immediately via npx (no global install required)
-npx xstatusline
-
-# Or install globally for the fastest cold start (~40ms) and the short `xsl` alias
-npm install -g xstatusline
-xsl
-
-# Or clone and build from source
+# Clone, build, and launch from source (requires Node.js >=20 and pnpm)
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
 pnpm install
 pnpm build
 node dist/cli.js
+
+# Optional: link `xstatusline` and `xsl` globally from your local build
+npm link
+xsl
+
+# Via npm (coming soon — available once published to npm)
+# npx xstatusline
+# npm install -g xstatusline && xsl
 ```
 
 ### Preview & Install Hooks
@@ -119,9 +121,12 @@ xsl install grok
 xsl install codex                     # Default: Codex MCP UI-Tree provider (>=0.173.0)
 xsl install codex --codex-mode legacy # Optional: Codex built-in status_line items
 
-# Use npx or a local build path instead of a global binary
-xsl install all --mode npx
+# Point host hooks at a local build path (ideal when running from source)
+xsl install all --mode local
 xsl install claude --mode local --local-bin ./dist/cli.js
+
+# Or use npx invocation mode (available once published to npm)
+# xsl install all --mode npx
 ```
 
 If a harness already has a third-party custom statusline command, `install` warns you and creates a timestamped `.bak` backup before updating. Pass `--force` with `install all` to also configure CLIs not currently found on your `PATH`.
@@ -155,8 +160,8 @@ Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal
 - **Live Multi-Harness Preview**: Press `Tab` or `1`–`4` to switch the top preview across **Claude Code**, **Antigravity (`agy`)**, **Grok**, and **Codex**. Press `v` to toggle **4-Harness Compare Mode**, and `w` to cycle simulated terminal widths (`Auto → 120 → 80 → 60`) to inspect truncation live.
 - **Harness Override Scopes**: Open `🔀 Harness Overrides` to enter a per-harness scope (`[✻ Claude Override]`, `[✦ AGY Override]`, `[⊘ Grok Override]`, `[❖ Codex Override]`). The same **Edit Lines**, **Edit Colors**, **Powerline & Themes**, **Terminal Options**, and **Scope Overrides** screens edit only that harness while unset fields inherit cleanly from Global — press `r` on any field to reset it back to Global.
 - **Live-Synced Widget Options**: Adjusting options inside `WidgetConfigModal` updates the sticky preview immediately (and is included when pressing `Ctrl+S`); press `Esc` to keep changes and close.
-- **Safe Install Center**: Open `🔌 Install & Manage Harnesses` to inspect detected CLI binaries, versions, and hook states, switch invocation mode (`global` / `npx` / `local`), review exact JSON/TOML diffs in a confirmation modal before writing, install all detected harnesses in one keypress (`A`), run `🩺 Doctor`, or import external statusline configs (`I`).
-- **Config Export, Share Codes & Safe Import**: Open `📦 Export / Import Config` from the Main Menu to export your live draft (even before saving) to a JSON file (`./xstatusline-config.json` by default, with overwrite confirmation and `.bak` backup), copy a compact `xsl1:...` share code (falling back to an inline viewer card if the clipboard is unavailable), or copy formatted JSON to the clipboard, with a `🔒 Strip Custom Commands` toggle to sanitize shell commands before sharing. Import from a file (`~` expansion & drag-and-drop quote trimming), system clipboard, or pasted share code/JSON with automatic format detection (`xstatusline` JSON, `xsl1:...`, `ccstatusline` v1–v3). Whenever an imported config contains `custom-command` widgets (including `I` in Install Center), a security review modal prompts you to **Strip custom commands & load preview**, **Trust & keep commands**, or **Cancel**; imported configs load into your live draft for 4-harness preview before saving with `Ctrl+S` (creating an automatic `.bak` backup of your previous `settings.json`).
+- **Safe Install Center**: Open `🔌 Install & Manage Harnesses` to inspect detected CLI binaries, versions, and hook states, switch invocation mode (`global` / `npx` / `local`), review exact JSON/TOML diffs in a confirmation modal before writing, install all detected harnesses in one keypress (`A`), run `🩺 Doctor`, or import an existing `ccstatusline` config (`I`).
+- **Config Export, Share Codes & Safe Import**: Open `📦 Export / Import Config` from the Main Menu to export your live draft (even before saving) to a JSON file (`./xstatusline-config.json` by default, with overwrite confirmation and `.bak` backup), copy a compact `xsl1:...` share code (falling back to an inline viewer card if the clipboard is unavailable), or copy formatted JSON to the clipboard, with a `🔒 Strip Custom Commands` toggle to sanitize shell commands before sharing. Import from a file (`~` expansion & drag-and-drop quote trimming), system clipboard, or pasted share code/JSON with automatic format detection (`xstatusline` JSON, `xsl1:...`, `ccstatusline` v1–v3). Whenever an imported config contains `custom-command` widgets (including importing `ccstatusline` via `I` in Install Center), a security review modal prompts you to **Strip custom commands & load preview**, **Trust & keep commands**, or **Cancel**; imported configs load into your live draft for 4-harness preview before saving with `Ctrl+S` (creating an automatic `.bak` backup of your previous `settings.json`).
 - **Smart Input Lock**: While typing in search filters, custom text fields, modal path/paste inputs, or `#RRGGBB` hex inputs, single-key navigation shortcuts (`j`/`k`/`Tab`/`v`/`w`/`1–4`) pause automatically so typing never triggers accidental navigation.
 
 ### Keybindings
@@ -186,7 +191,7 @@ Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal
 | **Harness Overrides** | `Enter` / `r` / `g` | Enter harness override scope / reset selected harness overrides / return to Global scope |
 | **Install Center** | `←` / `→` | Switch command mode (`global` / `npx` / `local`) |
 | **Install Center** | `Enter` / `A` | Preview diff & install/uninstall selected / install all detected uninstalled harnesses (`Enter`/`y` confirm, `Esc`/`n` cancel) |
-| **Install Center** | `I` / `D` | Import external config / open `Doctor` diagnostics |
+| **Install Center** | `I` / `D` | Import `ccstatusline` config / open `Doctor` diagnostics |
 | **Export / Import (`TransferMenu`)** | `Enter` · `←`/`→`/`Space` | Run selected export/import action · toggle `Strip Custom Commands` |
 | **Text Input Modal (`TextInputModal`)** | `Enter` / `Ctrl+U` / `Esc` | Submit file path or pasted share code/JSON / clear input / cancel |
 | **Import Security Modal (`ImportSecurityModal`)** | `↑`/`↓` (`j`/`k`) + `Enter` · `V` · `S` / `A` / `Esc` | Review detected `custom-command` widgets · expand/collapse all commands (`V`) · strip & load (`S`) / trust & keep (`A`) / cancel (`Esc`) |
@@ -528,6 +533,20 @@ src/cli.ts  (zero static react/ink/smol-toml imports)
    ```
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
+
+---
+
+<a id="changelog"></a>
+## ◈ Changelog
+
+### v0.1.0 — Initial Release
+
+- **Multi-Harness Adapters & Codex MCP Server**: Native support for **Claude Code**, **Antigravity CLI (`agy`)**, **Grok CLI**, **Codex CLI (`>=0.173.0`)** via a built-in zero-dependency stdio JSON-RPC 2.0 MCP UI-Tree server (with live `settings.json` hot-reload and `--codex-mode legacy` fallback), plus a `generic` adapter with automatic payload detection.
+- **47 Built-In Widgets & Local Enrichers**: Full coverage across Harness & Session (18), Model/Context/Tokens/Cache (12), Cost & Quota (7), Workspace & Git (6), and Layout & Custom (4) widgets, backed by cached local Git, transcript, Grok quota, 15-minute startup hydration, and opt-in `gh`/`glab` PR/MR enrichers with turn-0 zero-baseline stability.
+- **Themes, Powerline & Sub-50ms Rendering**: 7 built-in themes (`catppuccin-mocha`, `tokyo-night`, `nord`, `dracula`, `gruvbox`, `default`, `minimal`), 5 Powerline separator styles (`arrow`, `round`, `slant`, `thin`, `none`), 5 icon styles, truecolor/256/16/no-color fallback, smart priority truncation, OSC 8 hyperlinks, and strict cold/hot path isolation.
+- **Interactive Ink Studio (`xsl` / `xsl tui`)**: Sticky multi-harness live preview (`Tab` / `1`–`4`, 4-harness Compare Mode `v`, width simulation `w`), adaptive 3-row/1-row Aurora Prism 2D OKLab brand banner, dual-tone `KeyHintBar`, searchable `WidgetPicker`, live-synced `WidgetConfigModal`, `ItemsEditor` inline reordering & `c` widget duplication, ANSI 256 / `#RRGGBB` color pickers, and reusable **Harness Override Scopes**.
+- **Safe Non-Destructive Installers & Diagnostics**: Atomic JSON and comment-preserving TOML updates with `--dry-run` unified diff previews, timestamped `.bak` backups, third-party hook protection, plus `xsl preview`, `xsl doctor`, and redacted `xsl capture` diagnostics.
+- **Portable Export, Share Codes & `ccstatusline` Migration**: Export/import clean JSON, compact `xsl1:...` share codes, stdin pipes, or system clipboard via CLI (`xsl export` / `xsl import`) and TUI, with automatic `ccstatusline` (v1–v3) import and built-in `custom-command` security review gates.
 
 ---
 

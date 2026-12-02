@@ -2,12 +2,21 @@
 """
 Reproducible high-fidelity TUI demo recorder for xstatusline (xsl).
 
-Drives the real compiled `dist/cli.js tui` inside an isolated sandbox
-(`/tmp/xstatusline-demo`) via a real 102x32 PTY, parses full VT100/ANSI
+Drives the real compiled `dist/cli.js tui` inside an isolated private sandbox
+(created via `tempfile.mkdtemp`) via a real 102x32 PTY, parses full VT100/ANSI
 truecolor output into a cell-accurate screen buffer, renders crisp macOS
 dark terminal frames in Playwright Chromium with MesloLGS NF + geometric
 Powerline/box-drawing/half-block SVGs + bottom-right Keycap HUD, and
 encodes an optimized 2-pass palette GIF via ffmpeg.
+
+Prerequisites:
+  - Environment: POSIX PTY (`pty`, `fcntl`, `termios`; calibrated for macOS)
+  - Runtimes: Python 3.9+ and Node.js >=20 with compiled `dist/cli.js` (`pnpm build`)
+  - Python packages: `Pillow` (`PIL`), `playwright` (with Chromium via
+    `playwright install chromium`), and optional `wcwidth`
+  - System tools: `ffmpeg` on `PATH` (falls back to `/opt/homebrew/bin/ffmpeg`)
+  - Fonts (for pixel-calibrated macOS chrome): `MesloLGS NF`, `Menlo`,
+    `Apple Color Emoji`, and `SF Pro Text`
 """
 
 from __future__ import annotations
@@ -49,7 +58,6 @@ from playwright.sync_api import sync_playwright
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLI_ENTRY = REPO_ROOT / "dist" / "cli.js"
 DEFAULT_OUTPUT = REPO_ROOT / "assets" / "demo.gif"
-SANDBOX_ROOT = Path("/tmp/xstatusline-demo")
 
 TERM_COLS = 102
 TERM_ROWS = 32
@@ -510,10 +518,8 @@ class VT100Screen:
 
 
 def setup_sandbox(sandbox_root: Path) -> tuple[Path, Path, Path]:
-    """Create a clean isolated sandbox with mock binaries & valid host configs."""
-    if sandbox_root.exists():
-        shutil.rmtree(sandbox_root)
-    sandbox_root.mkdir(parents=True, exist_ok=True)
+    """Populate an isolated private sandbox (from `tempfile.mkdtemp`) with mock binaries & host configs."""
+    sandbox_root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     mock_home = sandbox_root
     mock_bin = sandbox_root / ".mock-bin"
@@ -1088,8 +1094,12 @@ def capture_storyboard(
         # Stage 6: Save Loop Closure (~2.0s)
         # ------------------------------------------------------------------
         driver.send(KEY_CTRL_S)
+        expected_saved_toast = f"Saved to {config_path}"
+        # App.tsx renders toasts with `wrap="truncate-end"` inside the 102-col PTY,
+        # so long $TMPDIR paths (e.g. macOS `/var/folders/...`) may truncate the tail.
+        expected_saved_prefix = expected_saved_toast[:72]
         driver.wait_until(
-            lambda t: "● saved" in t and "Saved to /tmp/xstatusline-demo/.config/xstatusline/settings.json" in t,
+            lambda t: "● saved" in t and expected_saved_prefix in t,
             quiet_ms=220,
             description="Stage 6 Ctrl+S saved toast + ● saved badge",
         )
@@ -1877,7 +1887,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--keep-tmp",
         action="store_true",
-        help="Keep /tmp/xstatusline-demo and temporary frame PNGs for inspection",
+        help="Keep temporary sandbox directory and frame PNGs for inspection",
     )
     parser.add_argument(
         "--verbose",
@@ -1889,11 +1899,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    work_dir = Path(tempfile.mkdtemp(prefix="xstatusline-frames-"))
+    sandbox_root: Optional[Path] = None
+    work_dir: Optional[Path] = None
 
     try:
-        print(f"[1/4] Setting up isolated sandbox at {SANDBOX_ROOT} ...")
-        mock_home, mock_bin, config_path = setup_sandbox(SANDBOX_ROOT)
+        sandbox_root = Path(tempfile.mkdtemp(prefix="xstatusline-demo-"))
+        work_dir = Path(tempfile.mkdtemp(prefix="xstatusline-frames-"))
+
+        print(f"[1/4] Setting up isolated sandbox at {sandbox_root} ...")
+        mock_home, mock_bin, config_path = setup_sandbox(sandbox_root)
 
         print(f"[2/4] Driving real `dist/cli.js tui` in {TERM_COLS}x{TERM_ROWS} PTY ...")
         frames = capture_storyboard(mock_home, mock_bin, config_path, verbose=args.verbose)
@@ -1923,12 +1937,12 @@ def main() -> int:
         return 0
     finally:
         if not args.keep_tmp:
-            if SANDBOX_ROOT.exists():
-                shutil.rmtree(SANDBOX_ROOT, ignore_errors=True)
-            if work_dir.exists():
+            if sandbox_root is not None and sandbox_root.exists():
+                shutil.rmtree(sandbox_root, ignore_errors=True)
+            if work_dir is not None and work_dir.exists():
                 shutil.rmtree(work_dir, ignore_errors=True)
         else:
-            print(f"[keep-tmp] Sandbox: {SANDBOX_ROOT}, Frames: {work_dir}")
+            print(f"[keep-tmp] Sandbox: {sandbox_root}, Frames: {work_dir}")
 
 
 if __name__ == "__main__":
