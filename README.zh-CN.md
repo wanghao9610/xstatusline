@@ -84,6 +84,10 @@
 ### 启动交互式配置界面
 
 ```bash
+# 通过 npm 安装体验（推荐）
+npx xstatusline
+npm install -g xstatusline && xsl
+
 # 从源码克隆、构建并启动（需要 Node.js >=20 与 pnpm）
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
@@ -94,10 +98,6 @@ node dist/cli.js
 # 可选：将本地构建产物全局链接为 `xstatusline` 与 `xsl` 命令
 npm link
 xsl
-
-# 通过 npm 安装体验（即将推出——发布至 npm 后可用）
-# npx xstatusline
-# npm install -g xstatusline && xsl
 ```
 
 ### 预览并安装宿主 Hook

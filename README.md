@@ -84,6 +84,10 @@
 ### Launch the Interactive Studio
 
 ```bash
+# Via npm (recommended)
+npx xstatusline
+npm install -g xstatusline && xsl
+
 # Clone, build, and launch from source (requires Node.js >=20 and pnpm)
 git clone https://github.com/wanghao9610/xstatusline.git
 cd xstatusline
@@ -94,10 +98,6 @@ node dist/cli.js
 # Optional: link `xstatusline` and `xsl` globally from your local build
 npm link
 xsl
-
-# Via npm (coming soon — available once published to npm)
-# npx xstatusline
-# npm install -g xstatusline && xsl
 ```
 
 ### Preview & Install Hooks
