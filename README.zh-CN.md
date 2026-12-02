@@ -1,17 +1,47 @@
 <div align="center">
 
-# ✨ xstatusline (`xsl`)
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.svg" />
+    <img src="./assets/banner-dark.svg" alt="xstatusline (xsl)" width="540" />
+  </picture>
+</h1>
 
-**为 Claude Code、Antigravity CLI (`agy`)、Grok CLI 与 Codex CLI 打造的极速、可定制跨 CLI（Cross-CLI）多宿主终端状态栏。**
+<p>
+  <strong>一套配置，统一所有终端 Coding Agent 的状态栏。</strong><br />
+  <em>原生适配 Claude Code、Antigravity (<code>agy</code>)、Grok 与 Codex · 47 个组件 · 7 套主题 · <code>&lt;50ms</code> 极速渲染</em>
+</p>
 
-[English](./README.md) | 简体中文
+<p>
+  <a href="./README.md">English</a> · <strong>简体中文</strong>
+</p>
 
-[![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Harnesses](https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-89b4fa)](#支持的宿主-cli)
+<p>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
+  <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
+  <a href="#支持的宿主-cli"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="支持的宿主 CLI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f472b6?style=flat-square&labelColor=1e293b" alt="License: MIT" /></a>
+</p>
 
-[核心特性](#核心特性) · [支持的宿主](#支持的宿主-cli) · [快速上手](#快速上手) · [交互式 TUI](#交互式-tui) · [内置 Widget (47)](#内置-widget) · [CLI 参考](#cli-参考) · [配置与环境变量](#配置与环境变量) · [排障与诊断](#排障与诊断) · [致谢](#致谢)
+<p>
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#支持的宿主-cli">支持的宿主</a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#交互式-tui">交互式配置界面</a> ·
+  <a href="#内置-widget">内置组件 (47)</a> ·
+  <a href="#cli-参考">CLI 参考</a> ·
+  <a href="#配置与环境变量">配置</a> ·
+  <a href="#排障与诊断">排障与诊断</a>
+</p>
+
+<br />
+
+<p>
+  <img src="./assets/demo.gif" alt="xstatusline 交互式 TUI 配置演示：多宿主实时预览、搜索添加组件、主题与 Powerline 换肤及按宿主覆盖" width="840" />
+</p>
+
+<p><sub>多宿主实时预览 · 四宿主同屏对比 (<code>v</code>) · 可搜索组件选择器 · Powerline 与主题实时换肤 · 琥珀金按宿主覆盖态</sub></p>
 
 </div>
 
@@ -19,23 +49,10 @@
 
 `xstatusline`（短别名 `xsl`）是一款专为**主流终端 Coding Agent CLI** 打造的极速、跨 CLI（Cross-CLI）键盘驱动状态栏。只需维护一份配置文件，即可开箱即用地拥有 47 个内置 Widget、7 套精选主题、Powerline 胶囊样式、按宿主独立覆盖、支持四宿主实时同屏预览的交互式 Ink TUI，以及安全无损的自动安装器——同时保持 `< 50ms` 的非交互热路径渲染速度。
 
-```text
-   ✻ CLAUDE  Opus 5.5 (high)  ████░░░░░░ 42%        5h 23% (2h14m)  💰$0.18 
-   📂 ~/p/xstatusline   main *+12 -3  #142 ✓  NORMAL 
-
-   ✦ AGY  Gemini 4 Neon  ███░░░░░░░ 28%             5h 21% (1h40m)  💰$0.01 
-   📂 ~/p/xstatusline   main *↓2  🔧 working  INSERT 
-
-   ⊘ GROK  Grok 4.7  ██░░░░░░░░ 18%                        ⏳ 1.4s  💰$0.02 
-   📂 ~/p/xstatusline   main * 
-
-  ❖ Codex MCP (1 line) · GPT-6.2-Sol (xhigh) · 55% · 5h 48% ·  main
-```
-
 ---
 
 <a id="核心特性"></a>
-## ✨ 核心特性
+## ◈ 核心特性
 
 - **一份配置，适配多宿主 CLI**：在 `~/.config/xstatusline/settings.json` 一次配置，即可原生渲染 **Claude Code**、**Antigravity CLI (`agy`)**、**Grok CLI**、**Codex CLI**，并内置面向自定义 JSON CLI 的 **`generic`** 通用兜底适配器。
 - **原生 Codex CLI MCP 提供者**：内置 stdio JSON-RPC 2.0 MCP 服务（`xstatusline mcp --harness codex`），完整实现 `tools/list` 与 `resources/read` 并输出 Codex 结构化 UI Tree，支持 `settings.json` 实时热重载；同时保留 `--codex-mode legacy` 兼容旧版内置 `status_line`。
@@ -48,7 +65,7 @@
 ---
 
 <a id="支持的宿主-cli"></a>
-## 🔌 支持的宿主 CLI
+## ◈ 支持的宿主 CLI
 
 | 宿主 CLI | 宿主配置文件 | 写入键 / 节区 | 通信协议 | 特性与安全约束 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -61,9 +78,9 @@
 ---
 
 <a id="快速上手"></a>
-## 🚀 快速上手
+## ◈ 快速上手
 
-### 1. 启动交互式配置 TUI
+### 启动交互式配置界面
 
 ```bash
 # 通过 npx 即刻体验（无需全局安装）
@@ -81,7 +98,7 @@ pnpm build
 node dist/cli.js
 ```
 
-### 2. 预览并安装到宿主 CLI
+### 预览并安装宿主 Hook
 
 建议先通过 `--dry-run` 预览完整 Diff，确认无误再落盘（自动生成 `.bak` 备份）：
 
@@ -109,7 +126,7 @@ xsl install claude --mode local --local-bin ./dist/cli.js
 
 执行 `install` 时，若目标宿主已存在第三方自定义状态栏命令，安装器会输出警告并在覆盖前自动备份原文件为带时间戳的 `.bak`。使用 `install all --force` 可为尚未在 `PATH` 中检测到的宿主一并写入配置。
 
-### 3. 终端预览与环境诊断
+### 终端预览与环境诊断
 
 ```bash
 # 在终端中并排预览四大宿主的仿真渲染效果
@@ -119,7 +136,7 @@ xsl preview --all --width 100
 xsl doctor
 ```
 
-### 4. 安全卸载
+### 安全卸载
 
 ```bash
 xsl uninstall claude --dry-run
@@ -131,7 +148,7 @@ xsl uninstall all
 ---
 
 <a id="交互式-tui"></a>
-## 🖥️ 交互式 TUI 使用指南
+## ◈ 交互式配置界面
 
 在交互式终端直接运行 `xsl`（或 `xstatusline`、`xsl tui`、`xsl config`），即可启动懒加载 Ink 配置界面：
 
@@ -142,7 +159,7 @@ xsl uninstall all
 - **配置导出、分享码与安全导入**：在主菜单进入 `📦 Export / Import Config`，基于当前实时草稿（保存前亦可）导出为 JSON 文件（默认 `./xstatusline-config.json`，覆盖已有文件前弹窗确认并创建 `.bak` 备份）、复制紧凑的 `xsl1:...` 分享码（剪贴板不可用时自动展示内联分享码卡片供手动复制），或复制格式化 JSON 到剪贴板，并提供 `🔒 Strip Custom Commands` 开关在分享前一键剥离自定义命令。支持从文件（兼容 `~` 路径展开与拖拽文件自动去引号）、系统剪贴板或粘贴分享码/JSON 导入，并自动识别格式（原生 `xstatusline` JSON、`xsl1:...` 分享码、`ccstatusline` v1–v3）。若导入配置包含 `custom-command`（含安装中心按 `I` 导入 `ccstatusline`），将自动弹出安全审查弹窗，由你显式选择**剥离命令后加载预览**、**信任并保留命令**或**取消**；导入结果先载入实时草稿供顶部四宿主预览，按 `Ctrl+S` 落盘时自动为原 `settings.json` 创建 `.bak` 备份。
 - **输入态防误触锁**：在搜索框、自定义文本、路径/粘贴输入弹窗或 `#RRGGBB` 十六进制输入框中输入文字时，单键导航热键（`j`/`k`/`Tab`/`v`/`w`/`1–4`）会自动暂停，避免打字误触发。
 
-### 快捷键速查表
+### 快捷键速查
 
 | 作用域 | 按键 | 功能说明 |
 | :--- | :--- | :--- |
@@ -158,7 +175,7 @@ xsl uninstall all
 | **行列表 (`LineSelector`)** | `a` / `d` | 新增一行 / 删除当前行（删除非空行时弹出确认框；至少保留 1 行） |
 | **行内编辑器 (`ItemsEditor`)** | `Enter` → `↑`/`↓`（`j`/`k`）→ `Enter`/`Esc`/`Space` | 抓取当前 Widget、调整位置并放下（也支持 `Shift+↑/↓` 或 `K`/`J` 直接移动） |
 | **行内编辑器 (`ItemsEditor`)** | `←` / `→` | 原地轮换 Widget 类型 |
-| **行内编辑器 (`ItemsEditor`)** | `a` / `d` | 打开可搜索 `WidgetPicker` 添加 Widget（空行按 `Enter` 亦可添加）/ 删除当前 Widget |
+| **行内编辑器 (`ItemsEditor`)** | `a` / `c` / `d` | 打开可搜索 `WidgetPicker` 添加 Widget（空行按 `Enter` 亦可添加）/ 复制当前 Widget 到下方 / 删除当前 Widget |
 | **行内编辑器 (`ItemsEditor`)** | `m` / `r` / `e` | 切换合并模式（`off → merge → merge-no-pad`）/ 切换 `rawValue` / 打开实时同步的 `WidgetConfigModal` |
 | **组件选择器 (`WidgetPicker`)** | 直接键入 / `Tab` / `Shift+Tab` | 实时搜索过滤 / 正向或反向切换分类标签 |
 | **属性配置弹窗 (`WidgetConfigModal`)** | `↑`/`↓` · `←`/`→`/`Space`/`Enter` · `Esc` | 切换字段 · 开关布尔项 / 轮换枚举 / 插入快捷 Emoji · 保留更改并关闭 |
@@ -177,13 +194,13 @@ xsl uninstall all
 ---
 
 <a id="内置-widget"></a>
-## 🧩 内置 Widget 一览（共 47 个）
+## ◈ 内置组件（47）
 
 图例：**🟢 原生字段**（宿主 CLI 直接下发） · **🔵 本地增强**（通过带缓存的本地 Git / Transcript / PR / 额度增强器或有状态 MCP 增量追踪器补齐） · **⚫ 自动隐藏**（无数据时自动省略且不留残余分隔符）。
 
 > **首轮零基线说明**：宿主兼容（`🟢`/`🔵`）的指标类 Widget（`context-bar`、`context-percentage`、`context-usable`、`context-length`、`tokens-input`、`tokens-output`、`tokens-cached`、`tokens-total`、`token-speed`、`cache-rate`、`cache-timer`、`session-cost`、`cost-rate`、`session-clock`、`api-duration`）在首轮完成前会以暗色零基线占位以防止状态栏抖动。在任意组件上设置 `"hideWhenZero": true` 即可在产生非零数据前自动隐藏。
 
-### ✻ 宿主与会话状态（18 个）
+### 宿主与会话状态（18）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -206,7 +223,7 @@ xsl uninstall all
 | `version` | CLI Version | 宿主 CLI 版本号 | 🟢 | 🟢 | 🟢 | 🟢 | `rawValue` |
 | `account` | Account & Plan | 订阅套餐层级与/或账号标识 | ⚫ | 🟢 | ⚫ | 🟢 | `showPlan` (`true`), `showEmail` (`false`) |
 
-### 📊 模型、上下文、Token 与缓存（12 个）
+### 模型、上下文、Token 与缓存（12）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -223,7 +240,7 @@ xsl uninstall all
 | `cache-rate` | Cache Hit Rate | 精确按各宿主语义计算的 Prompt Cache 命中率（`🔥 93% (4m)` / `🧊 74%`） | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt Cache 温/冷状态与剩余 TTL（`🔥 4m` / `🧊 cold`） | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `hideWhenZero` |
 
-### 💰 费用与额度（7 个）
+### 费用与额度（7）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -235,7 +252,7 @@ xsl uninstall all
 | `banked-resets` | Banked Resets | Antigravity 存储的额度重置次数与可领取数量（`↻ 3 (1 ready)`） | ⚫ | 🟢 | ⚫ | ⚫ | `hideWhenZero` (`true`), `showExpiry` (`false`) |
 | `ai-credits` | AI Credits | 剩余 AI 积分（AGY）或已消耗积分（Codex）（`480 cr`） | ⚫ | 🟢 | ⚫ | 🟢 | `lowThreshold` (`20`), `hideWhenZero` (`false`) |
 
-### 📁 工作区与 Git（6 个）
+### 工作区与 Git（6）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -246,7 +263,7 @@ xsl uninstall all
 | `git-remote` | Git Remote | 远程仓库 `owner/repo` 与可点击 HTTPS 链接（`dev/xstatusline`） | 🟢 | 🔵 | 🟢 | 🔵 | `format`: `owner/repo` \| `repo`, `clickable` (`true`), `showIcon` |
 | `pr-status` | PR / MR Status | 当前分支 GitHub PR / GitLab MR 状态 `#142 ✓`（按需惰性缓存查询 `gh`/`glab`，未启用零开销） | 🟢 | 🔵 | 🔵 | 🔵 | `showDraft` (`true`), `showReview` (`true`), `clickable` (`true`), `showIcon` |
 
-### 🧩 布局与自定义（4 个）
+### 布局与自定义（4）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -257,7 +274,7 @@ xsl uninstall all
 
 ---
 
-## 🎨 主题、Powerline 与图标风格
+## ◈ 主题、Powerline 与图标
 
 - **7 套内置主题**：`catppuccin-mocha` *（默认）*、`tokyo-night`、`nord`、`dracula`、`gruvbox`、`default`、`minimal`
 - **5 种 Powerline 分隔字形**：`arrow`（`` / ``）、`round`（`` / ``）、`slant`（`` / ``）、`thin`（`` / ``）、`none` *（纯色胶囊模式，无需 Nerd Font）*
@@ -270,8 +287,8 @@ xsl uninstall all
 
 ---
 
-<a id="cli-参考"></a>
-## 🛠️ CLI 子命令参考
+<a id="cli-参考"></a><a id="cli-子命令参考"></a>
+## ◈ CLI 子命令参考
 
 ```bash
 # 默认入口路由：
@@ -298,7 +315,7 @@ xsl -v | --version                    # 输出 CLI 版本号
 | `mcp` / `serve` | 启动面向 Codex CLI（`>=0.173.0`）的 stdio JSON-RPC 2.0 MCP 状态栏服务，支持 `settings.json` 实时热重载。参数：`--harness <codex>`、`--capture-dir <目录>`（`--capture <目录>`）、`--redact`、`--config <文件>`、`--no-enrich`（`--skip-enrichers`） |
 | `help [subcommand]` | 查看全局帮助或指定子命令帮助（如 `xsl help install`）。 |
 
-### 配置导出与导入示例
+### 导出、分享码与配置迁移
 
 ```bash
 # 1. 导出 / 导入标准 JSON 文件（可直接配合 --config 与 dotfiles 管理）
@@ -331,7 +348,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --force
 ---
 
 <a id="配置与环境变量"></a>
-## ⚙️ 配置文件、Schema 与环境变量
+## ◈ 配置与环境变量
 
 配置文件查找优先级：
 1. `$XSTATUSLINE_CONFIG`（若已设置）
@@ -421,7 +438,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --force
 | `COLUMNS` | 显式覆盖终端列宽 |
 | `TMUX` / `TMUX_PANE` | 在管道非 TTY 环境下启用 `tmux` 当前窗格宽度实时探测 |
 
-### 隐私、本地文件与外部命令说明
+### 隐私、安全与外部命令
 
 - **`custom-command` 安全边界**：`custom-command` 仅从用户个人的全局配置文件（`~/.config/xstatusline/settings.json`）读取并执行，绝不加载代码仓库本地配置，防止不可信项目注入任意 Shell 命令。TUI 实时预览、`xsl doctor` 以及未传 `--allow-custom-commands` 的 `xsl preview` 均默认禁止执行 `custom-command`。导入外部配置或分享码时，`xstatusline` 会全量扫描顶层 `lines` 与各宿主 `overrides` 中的 `custom-command`：CLI 默认拦截写盘并逐条列出待执行命令，需显式传入 `--allow-commands` 放行或 `--strip-commands` 剥离；交互式 TUI 则会弹出安全审查弹窗，确认后才加载至草稿。对外分享配置时，可使用 `--strip-commands`（或在 TUI 中开启 **Strip Custom Commands**）一键移除自定义命令。
 - **Grok 额度增强**：在 Grok 下配置了任意额度 Widget（`rate-limit-5h` 或 `rate-limit-weekly`——注意默认布局包含 `rate-limit-5h`）时，`xstatusline` 会优先调用 `grok usage --json`，若不可用或失败则回退读取 `~/.grok/auth.json`（或 `$GROK_HOME/auth.json`）中的 OAuth/OIDC 凭据请求 `https://cli-chat-proxy.grok.com/v1/billing?format=credits`（缓存于 `~/.grok/.usage-cache.json`，TTL 300 秒）。设置 `XSTATUSLINE_NO_NETWORK=1`、传入 `--no-enrich` 或从 Grok 配置中移除额度 Widget 即可完全关闭。
@@ -432,7 +449,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --force
 ---
 
 <a id="排障与诊断"></a>
-## 🩺 排障与诊断
+## ◈ 排障与诊断
 
 - **优先运行 `xsl doctor`**：一键检查 Node.js `>=20`、配置文件告警、四大宿主 CLI 检测状态与版本、Powerline/Nerd Font 字形展示以及进程内渲染管线耗时（可加 `--json` 输出结构化报告）。
 - **图标乱码或显示 `[?]` 方块**：安装任意 [Nerd Font](https://www.nerdfonts.com/) 并在终端启用；或在 `xsl` → **Powerline & Themes** 中将 `Icon Style` 设为 `emoji`（或 `text`），并将 `Separator Style` 设为 `none`（纯色胶囊）或关闭 `Powerline Mode`。
@@ -448,7 +465,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --force
 
 ---
 
-## 🏗️ 架构概览
+## ◈ 架构概览
 
 `xstatusline` 将轻量级非交互渲染热路径与懒加载 Ink TUI 彻底解耦：
 
@@ -469,8 +486,8 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 
 ---
 
-<a id="贡献新的-harnessadapter"></a>
-## 🤝 贡献新的 `HarnessAdapter`
+<a id="贡献新的-harnessadapter"></a><a id="contributing-a-new-harnessadapter"></a>
+## ◈ 扩展新宿主适配器
 
 `xstatusline` 通过 `HarnessAdapter` 接口（定义于 `src/core/types.ts`）将宿主输入协议与 Widget/渲染引擎彻底解耦。接入新的终端 Coding Agent CLI（如 OpenCode、Gemini CLI、Aider）只需 4 步：
 
@@ -515,7 +532,7 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 ---
 
 <a id="致谢"></a>
-## 🙏 致谢
+## ◈ 致谢
 
 - **[`ccstatusline`](https://github.com/sirmalloc/ccstatusline)** —— 特别感谢其在终端状态栏交互体验上的开创性设计，启发了本项目的键盘驱动配置流程与 Powerline 视觉范式。现有 `ccstatusline`（v1–v3）用户可随时通过 `xsl import --from ccstatusline` 一键导入配置。
 - **[Ink](https://github.com/vadimdemedes/ink) 与 [React](https://react.dev/)** —— 为交互式终端配置 TUI 提供底层驱动。
@@ -524,6 +541,6 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 
 ---
 
-## 📄 开源协议
+## ◈ 开源协议
 
 [MIT](./LICENSE)

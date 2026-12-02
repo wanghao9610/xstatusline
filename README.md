@@ -1,17 +1,47 @@
 <div align="center">
 
-# ✨ xstatusline (`xsl`)
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.svg" />
+    <img src="./assets/banner-dark.svg" alt="xstatusline (xsl)" width="540" />
+  </picture>
+</h1>
 
-**The fast, customizable Cross-CLI multi-harness statusline for Claude Code, Antigravity CLI (`agy`), Grok CLI, and Codex CLI.**
+<p>
+  <strong>One statusline studio for every terminal coding agent.</strong><br />
+  <em>Native support for Claude Code, Antigravity (<code>agy</code>), Grok &amp; Codex · 47 widgets · 7 themes · <code>&lt;50ms</code> hot path</em>
+</p>
 
-English | [简体中文](./README.zh-CN.md)
+<p>
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-[![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Harnesses](https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-89b4fa)](#supported-harnesses)
+<p>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
+  <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
+  <a href="#supported-harnesses"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="Supported Harnesses" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f472b6?style=flat-square&labelColor=1e293b" alt="License: MIT" /></a>
+</p>
 
-[Highlights](#highlights) · [Harnesses](#supported-harnesses) · [Quick Start](#quick-start) · [Interactive TUI](#interactive-tui) · [Widgets (47)](#built-in-widgets) · [CLI Reference](#cli-reference) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Acknowledgments](#acknowledgments)
+<p>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#supported-harnesses">Harnesses</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#interactive-tui">Interactive Studio</a> ·
+  <a href="#built-in-widgets">Widgets (47)</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="#configuration">Config</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
+</p>
+
+<br />
+
+<p>
+  <img src="./assets/demo.gif" alt="xstatusline interactive TUI walkthrough showing multi-harness preview, live widget editing, Powerline themes, and per-harness overrides" width="840" />
+</p>
+
+<p><sub>Live multi-harness preview · 4-harness Compare Mode (<code>v</code>) · searchable Widget Picker · real-time Powerline &amp; themes · Solar Amber per-harness overrides</sub></p>
 
 </div>
 
@@ -19,23 +49,10 @@ English | [简体中文](./README.zh-CN.md)
 
 `xstatusline` (short alias `xsl`) is a fast, keyboard-driven **Cross-CLI** statusline for **every major terminal coding agent CLI**. Maintain a single configuration file to get 47 built-in widgets, 7 curated themes, Powerline pills, per-harness overrides, a live 4-harness Ink TUI, and non-destructive installers — all backed by a sub-50ms hot rendering path.
 
-```text
-   ✻ CLAUDE  Opus 5.5 (high)  ████░░░░░░ 42%        5h 23% (2h14m)  💰$0.18 
-   📂 ~/p/xstatusline   main *+12 -3  #142 ✓  NORMAL 
-
-   ✦ AGY  Gemini 4 Neon  ███░░░░░░░ 28%             5h 21% (1h40m)  💰$0.01 
-   📂 ~/p/xstatusline   main *↓2  🔧 working  INSERT 
-
-   ⊘ GROK  Grok 4.7  ██░░░░░░░░ 18%                        ⏳ 1.4s  💰$0.02 
-   📂 ~/p/xstatusline   main * 
-
-  ❖ Codex MCP (1 line) · GPT-6.2-Sol (xhigh) · 55% · 5h 48% ·  main
-```
-
 ---
 
 <a id="highlights"></a>
-## ✨ Highlights
+## ◈ Highlights
 
 - **One Config, Every Agent CLI**: Configure once in `~/.config/xstatusline/settings.json` and render natively across **Claude Code**, **Antigravity CLI (`agy`)**, **Grok CLI**, **Codex CLI**, plus a **`generic`** fallback adapter for custom JSON-emitting CLIs.
 - **Native Codex CLI MCP Provider**: Includes a built-in stdio JSON-RPC 2.0 MCP server (`xstatusline mcp --harness codex`) implementing `tools/list` and `resources/read` to emit Codex's structured UI Tree with live `settings.json` hot-reload — alongside an optional `--codex-mode legacy` fallback for older builds.
@@ -48,7 +65,7 @@ English | [简体中文](./README.zh-CN.md)
 ---
 
 <a id="supported-harnesses"></a>
-## 🔌 Supported Harnesses
+## ◈ Supported Harnesses
 
 | Harness | Host Config File | Config Key / Section | Protocol | Highlights & Guards |
 | :--- | :--- | :--- | :--- | :--- |
@@ -61,9 +78,9 @@ English | [简体中文](./README.zh-CN.md)
 ---
 
 <a id="quick-start"></a>
-## 🚀 Quick Start
+## ◈ Quick Start
 
-### 1. Launch the Interactive TUI
+### Launch the Interactive Studio
 
 ```bash
 # Run immediately via npx (no global install required)
@@ -81,7 +98,7 @@ pnpm build
 node dist/cli.js
 ```
 
-### 2. Preview & Install Into Your Harnesses
+### Preview & Install Hooks
 
 Preview host config diffs first with `--dry-run`, then install with automatic `.bak` backups:
 
@@ -109,7 +126,7 @@ xsl install claude --mode local --local-bin ./dist/cli.js
 
 If a harness already has a third-party custom statusline command, `install` warns you and creates a timestamped `.bak` backup before updating. Pass `--force` with `install all` to also configure CLIs not currently found on your `PATH`.
 
-### 3. Preview & Verify Your Setup
+### Verify & Diagnose
 
 ```bash
 # Render realistic side-by-side fixture previews for all 4 harnesses
@@ -119,7 +136,7 @@ xsl preview --all --width 100
 xsl doctor
 ```
 
-### 4. Uninstall Safely
+### Safe Uninstall
 
 ```bash
 xsl uninstall claude --dry-run
@@ -131,7 +148,7 @@ Third-party statusline hooks and personal shell scripts are never removed during
 ---
 
 <a id="interactive-tui"></a>
-## 🖥️ Interactive TUI Guide
+## ◈ Interactive Studio
 
 Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal to open the lazy-loaded Ink configurator with a sticky live preview at the top:
 
@@ -142,7 +159,7 @@ Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal
 - **Config Export, Share Codes & Safe Import**: Open `📦 Export / Import Config` from the Main Menu to export your live draft (even before saving) to a JSON file (`./xstatusline-config.json` by default, with overwrite confirmation and `.bak` backup), copy a compact `xsl1:...` share code (falling back to an inline viewer card if the clipboard is unavailable), or copy formatted JSON to the clipboard, with a `🔒 Strip Custom Commands` toggle to sanitize shell commands before sharing. Import from a file (`~` expansion & drag-and-drop quote trimming), system clipboard, or pasted share code/JSON with automatic format detection (`xstatusline` JSON, `xsl1:...`, `ccstatusline` v1–v3). Whenever an imported config contains `custom-command` widgets (including `I` in Install Center), a security review modal prompts you to **Strip custom commands & load preview**, **Trust & keep commands**, or **Cancel**; imported configs load into your live draft for 4-harness preview before saving with `Ctrl+S` (creating an automatic `.bak` backup of your previous `settings.json`).
 - **Smart Input Lock**: While typing in search filters, custom text fields, modal path/paste inputs, or `#RRGGBB` hex inputs, single-key navigation shortcuts (`j`/`k`/`Tab`/`v`/`w`/`1–4`) pause automatically so typing never triggers accidental navigation.
 
-### Keybinding Cheatsheet
+### Keybindings
 
 | Context | Key(s) | Action |
 | :--- | :--- | :--- |
@@ -158,7 +175,7 @@ Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal
 | **Line List (`LineSelector`)** | `a` / `d` | Add a new line / delete selected line (confirms non-empty lines; preserves at least 1 line) |
 | **Edit Widgets (`ItemsEditor`)** | `Enter` → `↑`/`↓` (`j`/`k`) → `Enter`/`Esc`/`Space` | Grab selected widget, reorder, and drop (`Shift+↑/↓` or `K`/`J` also reorder directly) |
 | **Edit Widgets (`ItemsEditor`)** | `←` / `→` | Cycle widget type in place |
-| **Edit Widgets (`ItemsEditor`)** | `a` / `d` | Open searchable `WidgetPicker` (`Enter` on an empty line) / delete widget |
+| **Edit Widgets (`ItemsEditor`)** | `a` / `c` / `d` | Open searchable `WidgetPicker` (`Enter` on an empty line) / duplicate selected widget below / delete widget |
 | **Edit Widgets (`ItemsEditor`)** | `m` / `r` / `e` | Cycle merge mode (`off → merge → merge-no-pad`) / toggle `rawValue` / open live-synced `WidgetConfigModal` |
 | **Widget Picker (`WidgetPicker`)** | Type / `Tab` / `Shift+Tab` | Live filter widgets / cycle category tabs forward or backward |
 | **Widget Options (`WidgetConfigModal`)** | `↑`/`↓` · `←`/`→`/`Space`/`Enter` · `Esc` | Switch field · toggle boolean / cycle enum / pick emoji · keep changes & close |
@@ -177,13 +194,13 @@ Run `xsl` (or `xstatusline`, `xsl tui`, `xsl config`) in an interactive terminal
 ---
 
 <a id="built-in-widgets"></a>
-## 🧩 Built-In Widgets (47 Total)
+## ◈ Built-in Widgets (47)
 
 Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** (populated via cached local Git/transcript/PR/usage enrichers or stateful MCP delta tracker) · **⚫ Auto-hidden** (gracefully omitted with zero orphan separators).
 
 > **Turn-0 Zero-Baseline Behavior**: Compatible (`🟢`/`🔵`) metric widgets (`context-bar`, `context-percentage`, `context-usable`, `context-length`, `tokens-input`, `tokens-output`, `tokens-cached`, `tokens-total`, `token-speed`, `cache-rate`, `cache-timer`, `session-cost`, `cost-rate`, `session-clock`, `api-duration`) render a dimmed zero baseline before the first turn finishes so your statusline layout stays steady. Set `"hideWhenZero": true` on any widget to hide it until non-zero data arrives.
 
-### ✻ Harness & Session (18)
+### Harness & Session (18)
 
 | Widget Type | Name | Description | CC | AGY | GK | CDX | Key Options |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -206,7 +223,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `version` | CLI Version | Host harness CLI version string | 🟢 | 🟢 | 🟢 | 🟢 | `rawValue` |
 | `account` | Account & Plan | Subscription plan tier and/or account identifier | ⚫ | 🟢 | ⚫ | 🟢 | `showPlan` (`true`), `showEmail` (`false`) |
 
-### 📊 Model, Context, Tokens & Cache (12)
+### Model, Context, Tokens & Cache (12)
 
 | Widget Type | Name | Description | CC | AGY | GK | CDX | Key Options |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -223,7 +240,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `cache-rate` | Cache Hit Rate | Prompt cache hit % with per-harness denominator accuracy (`🔥 93% (4m)` / `🧊 74%`) | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt cache warm TTL countdown or cold recache cost (`🔥 4m` / `🧊 cold`) | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `hideWhenZero` |
 
-### 💰 Cost & Quota (7)
+### Cost & Quota (7)
 
 | Widget Type | Name | Description | CC | AGY | GK | CDX | Key Options |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -235,7 +252,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `banked-resets` | Banked Resets | Antigravity banked quota resets remaining and claimable count (`↻ 3 (1 ready)`) | ⚫ | 🟢 | ⚫ | ⚫ | `hideWhenZero` (`true`), `showExpiry` (`false`) |
 | `ai-credits` | AI Credits | Remaining AI credits (AGY) or credits consumed (Codex) (`480 cr`) | ⚫ | 🟢 | ⚫ | 🟢 | `lowThreshold` (`20`), `hideWhenZero` (`false`) |
 
-### 📁 Workspace & Git (6)
+### Workspace & Git (6)
 
 | Widget Type | Name | Description | CC | AGY | GK | CDX | Key Options |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -246,7 +263,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `git-remote` | Git Remote | Repository `owner/repo` with clickable HTTPS link (`dev/xstatusline`) | 🟢 | 🔵 | 🟢 | 🔵 | `format`: `owner/repo` \| `repo`, `clickable` (`true`), `showIcon` |
 | `pr-status` | PR / MR Status | Active GitHub PR / GitLab MR `#142 ✓` (lazy cached `gh`/`glab`; 0ms when unused) | 🟢 | 🔵 | 🔵 | 🔵 | `showDraft` (`true`), `showReview` (`true`), `clickable` (`true`), `showIcon` |
 
-### 🧩 Layout & Custom (4)
+### Layout & Custom (4)
 
 | Widget Type | Name | Description | CC | AGY | GK | CDX | Key Options |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -257,7 +274,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 
 ---
 
-## 🎨 Themes, Powerline & Icon Styles
+## ◈ Themes, Powerline & Icons
 
 - **7 Built-In Themes**: `catppuccin-mocha` *(default)*, `tokyo-night`, `nord`, `dracula`, `gruvbox`, `default`, `minimal`
 - **5 Powerline Styles**: `arrow` (`` / ``), `round` (`` / ``), `slant` (`` / ``), `thin` (`` / ``), `none` *(flat colored pills — zero Nerd Font required)*
@@ -271,7 +288,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 ---
 
 <a id="cli-reference"></a>
-## 🛠️ CLI Subcommands Reference
+## ◈ CLI Reference
 
 ```bash
 # Default entry routing:
@@ -298,7 +315,7 @@ xsl -v | --version                    # Print CLI version
 | `mcp` / `serve` | Run the stdio JSON-RPC 2.0 MCP statusline provider for Codex CLI (`>=0.173.0`) with live `settings.json` hot-reload. Flags: `--harness <codex>`, `--capture-dir <dir>` (`--capture <dir>`), `--redact`, `--config <file>`, `--no-enrich` (`--skip-enrichers`) |
 | `help [subcommand]` | Display top-level help or help for a specific subcommand (e.g. `xsl help install`). |
 
-### Export & Import Examples
+### Export, Share Codes & Migration
 
 ```bash
 # 1. Export / import a clean JSON file (compatible with --config and dotfiles)
@@ -331,7 +348,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --force
 ---
 
 <a id="configuration"></a>
-## ⚙️ Configuration, Schema & Environment Variables
+## ◈ Configuration
 
 Configuration path resolution order:
 1. `$XSTATUSLINE_CONFIG` (if set)
@@ -389,7 +406,7 @@ Configuration path resolution order:
 }
 ```
 
-### Schema Options Reference
+### Schema Options
 
 - **Top-Level & Per-Harness Override Fields** (`overrides.claude | agy | grok | codex | generic`):
   - `theme`: `catppuccin-mocha` \| `tokyo-night` \| `nord` \| `dracula` \| `gruvbox` \| `default` \| `minimal`
@@ -421,7 +438,7 @@ Configuration path resolution order:
 | `COLUMNS` | Explicit terminal column width override |
 | `TMUX` / `TMUX_PANE` | Enables live `tmux` pane width probing when stdio is piped |
 
-### Privacy, Local Files & External Commands
+### Security & Privacy
 
 - **`custom-command` Safety**: `custom-command` widgets are read **exclusively** from your personal user-level configuration (`~/.config/xstatusline/settings.json`), never from project-local repository files, preventing untrusted repositories from executing arbitrary shell commands. Execution is also suppressed during TUI live preview, `xsl doctor`, and `xsl preview` unless `--allow-custom-commands` is explicitly passed. During config import, `xstatusline` scans both global `lines` and per-harness `overrides` for `custom-command` widgets: the CLI refuses to write by default (listing every command) unless `--allow-commands` or `--strip-commands` is passed, and the interactive TUI opens a security review modal before loading them into your draft. When sharing your setup, pass `--strip-commands` (or enable **Strip Custom Commands** in the TUI) to sanitize commands on export.
 - **Grok Quota Enrichment**: When rendering on Grok with any quota widget configured (`rate-limit-5h` or `rate-limit-weekly` — note `rate-limit-5h` is included in the default layout), `xstatusline` first runs `grok usage --json` and, if unavailable or failing, falls back to reading your OAuth/OIDC token from `~/.grok/auth.json` (or `$GROK_HOME/auth.json`) to query `https://cli-chat-proxy.grok.com/v1/billing?format=credits` (cached in `~/.grok/.usage-cache.json`, 300s TTL). Set `XSTATUSLINE_NO_NETWORK=1`, pass `--no-enrich`, or remove quota widgets from your Grok config to disable this completely.
@@ -432,7 +449,7 @@ Configuration path resolution order:
 ---
 
 <a id="troubleshooting"></a>
-## 🩺 Troubleshooting & Diagnostics
+## ◈ Troubleshooting
 
 - **Run `xsl doctor` first**: Checks Node.js `>=20`, active config warnings, all 4 host CLI installations/versions, Powerline/Nerd Font glyph rendering, and in-process render latency (`xsl doctor --json` for machine-readable output).
 - **Garbled icons or `[?]` boxes**: Install a [Nerd Font](https://www.nerdfonts.com/) in your terminal, or open `xsl` → **Powerline & Themes** and set `Icon Style` to `emoji` (or `text`) and `Separator Style` to `none` (flat colored pills) or disable `Powerline Mode`.
@@ -448,7 +465,7 @@ Configuration path resolution order:
 
 ---
 
-## 🏗️ Architecture
+## ◈ Architecture
 
 `xstatusline` cleanly isolates the lightweight non-interactive hot path from the lazy-loaded Ink TUI:
 
@@ -470,7 +487,7 @@ src/cli.ts  (zero static react/ink/smol-toml imports)
 ---
 
 <a id="contributing-a-new-harnessadapter"></a>
-## 🤝 Contributing a New `HarnessAdapter`
+## ◈ Extending
 
 `xstatusline` decouples host CLI protocols from widgets and renderers via the `HarnessAdapter` interface (`src/core/types.ts`). Adding a new terminal coding agent CLI (such as OpenCode, Gemini CLI, or Aider) takes 4 steps:
 
@@ -515,7 +532,7 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 ---
 
 <a id="acknowledgments"></a>
-## 🙏 Acknowledgments
+## ◈ Acknowledgments
 
 - **[`ccstatusline`](https://github.com/sirmalloc/ccstatusline)** — Special thanks for pioneering and inspiring the clean, keyboard-driven terminal statusline configuration experience and Powerline ergonomics. Existing `ccstatusline` (v1–v3) users can migrate their configuration anytime via `xsl import --from ccstatusline`.
 - **[Ink](https://github.com/vadimdemedes/ink) & [React](https://react.dev/)** — Powering the interactive terminal configuration TUI.
@@ -524,6 +541,6 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 
 ---
 
-## 📄 License
+## ◈ License
 
 [MIT](./LICENSE)
