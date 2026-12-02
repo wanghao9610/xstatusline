@@ -174,6 +174,7 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
         <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
           <InstallMenu
             homeDir={tmpHome}
+            envPath=""
             configPath={path.join(tmpHome, '.config', 'xstatusline', 'settings.json')}
             onImportConfig={() => {}}
             onNotify={(t) => notifications.push(t.text)}
@@ -360,6 +361,7 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
           <InstallMenu
             config={legacyCodexCfg}
             homeDir={tmpHome}
+            envPath=""
             configPath={path.join(tmpHome, '.config', 'xstatusline', 'settings.json')}
             onImportConfig={(cfg) => {
               importedCfg = cfg;

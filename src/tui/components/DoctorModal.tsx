@@ -15,6 +15,7 @@ import { GradientText } from './GradientText.js';
 
 export interface DoctorModalProps {
   homeDir?: string;
+  envPath?: string;
   configPath?: string;
   width?: number;
   compact?: boolean;
@@ -30,6 +31,7 @@ const VERSION_COL_WIDTH = 15;
 
 export function DoctorModal({
   homeDir,
+  envPath,
   configPath,
   width = 76,
   compact = false,
@@ -56,7 +58,7 @@ export function DoctorModal({
     let cancelled = false;
     async function run() {
       try {
-        const res = await collectDoctorReport({ homeDir, configPath });
+        const res = await collectDoctorReport({ homeDir, configPath, envPath });
         if (!cancelled) {
           setReport(res);
         }
@@ -70,7 +72,7 @@ export function DoctorModal({
     return () => {
       cancelled = true;
     };
-  }, [homeDir, configPath]);
+  }, [homeDir, configPath, envPath]);
 
   const kvRow = (key: string, value: string, marginTop = 0, valueColor?: string) => (
     <AlignedRow

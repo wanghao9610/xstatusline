@@ -686,6 +686,7 @@ describe('InstallMenu [I] ccstatusline Security Review & Full App Integration', 
       <InstallMenu
         config={createDefaultConfig()}
         homeDir={tmpHome}
+        envPath=""
         onImportConfig={(cfg) => {
           importedCfg = cfg;
         }}

@@ -41,6 +41,7 @@ import { KeyHintBar } from './KeyHintBar.js';
 export interface InstallMenuProps {
   config?: StatuslineConfig;
   homeDir?: string;
+  envPath?: string;
   configPath?: string;
   width?: number;
   compact?: boolean;
@@ -67,6 +68,7 @@ const TABLE_COL_GAP = 2;
 export function InstallMenu({
   config,
   homeDir,
+  envPath,
   configPath,
   width = 76,
   compact = false,
@@ -105,7 +107,7 @@ export function InstallMenu({
       setLoading(true);
     }
     try {
-      const detected = await detectAllHarnesses({ homeDir });
+      const detected = await detectAllHarnesses({ homeDir, envPath });
       if (mountedRef.current) {
         setStatuses(detected);
         onStatusesUpdated?.(detected);
@@ -122,7 +124,7 @@ export function InstallMenu({
         setLoading(false);
       }
     }
-  }, [homeDir, onNotify, onStatusesUpdated]);
+  }, [homeDir, envPath, onNotify, onStatusesUpdated]);
 
   useEffect(() => {
     void refreshStatuses();
@@ -407,6 +409,7 @@ export function InstallMenu({
     return (
       <DoctorModal
         homeDir={homeDir}
+        envPath={envPath}
         configPath={configPath}
         compact={tokens.compact}
         layout={tokens}

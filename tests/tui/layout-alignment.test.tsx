@@ -56,12 +56,40 @@ import {
 
 const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function waitForFrame(
+  getFrame: () => string | undefined,
+  predicate: (plain: string) => boolean,
+  timeoutMs = 5000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const plain = stripAnsiCodes(getFrame() ?? '');
+    if (predicate(plain)) {
+      return plain;
+    }
+    await tick(25);
+  }
+  return stripAnsiCodes(getFrame() ?? '');
+}
+
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function writeFakeBinary(binDir: string, name: string, versionOutput: string): string {
+  fs.mkdirSync(binDir, { recursive: true });
+  if (process.platform === 'win32') {
+    const binPath = path.join(binDir, `${name}.cmd`);
+    fs.writeFileSync(binPath, `@echo off\r\necho ${versionOutput}\r\n`, 'utf8');
+    return binPath;
+  }
+  const binPath = path.join(binDir, name);
+  fs.writeFileSync(binPath, `#!/bin/sh\necho "${versionOutput}"\n`, { mode: 0o755 });
+  return binPath;
 }
 
 afterEach(() => {
@@ -754,6 +782,13 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
 
   it('aligns header and all 4 harness rows (with ✻/✦/⊘/❖ icons & 🟢/🟡/⚪ badges) identically in InstallMenu', async () => {
     const tmpHome = makeTempDir('xsl-align-install-');
+    const tmpBin = makeTempDir('xsl-align-bin-');
+    // Provide deterministic binaries in an isolated PATH so status badges do not depend on the host machine:
+    // claude/agy/grok are detected; codex is deliberately absent (-> ⚫ Not Detected).
+    writeFakeBinary(tmpBin, 'claude', '2.1.0');
+    writeFakeBinary(tmpBin, 'agy', '1.5.0');
+    writeFakeBinary(tmpBin, 'grok', '0.4.2');
+
     // Claude: installed
     fs.mkdirSync(path.join(tmpHome, '.claude'), { recursive: true });
     fs.writeFileSync(
@@ -770,7 +805,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
       JSON.stringify({ statusLine: { type: 'command', command: 'echo custom' } }),
       'utf8',
     );
-    // Grok: not-configured (config dir exists, no status_line)
+    // Grok: not-configured (binary detected in tmpBin, config exists without status_line)
     fs.mkdirSync(path.join(tmpHome, '.grok'), { recursive: true });
     fs.writeFileSync(path.join(tmpHome, '.grok', 'config.toml'), 'model = "grok-4.7"\n', 'utf8');
 
@@ -779,6 +814,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
       wrap(
         <InstallMenu
           homeDir={tmpHome}
+          envPath={tmpBin}
           width={100}
           layout={layout}
           onImportConfig={() => {}}
@@ -787,9 +823,10 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
         />,
       ),
     );
-    await tick(450);
-
-    const plain = stripAnsiCodes(lastFrame() ?? '');
+    const plain = await waitForFrame(
+      lastFrame,
+      (frame) => frame.includes('Claude Code') && frame.includes('Codex CLI'),
+    );
     const lines = plain.split('\n');
 
     expect(plain).toContain('✻  Claude Code');
@@ -797,12 +834,13 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
     expect(plain).toContain('⊘  Grok CLI');
     expect(plain).toContain('❖  Codex CLI');
 
-    // Status column: header "Status" must align with all harness status badges
+    // Status column: header "Status" must align with all 4 harness status badges
     const statusCols = [
       { row: 'Header', col: findColumnOf(lines, 'Target Config', 'Status') },
       { row: 'Claude Code', col: findColumnOf(lines, 'Claude Code', '🟢 Installed') },
       { row: 'Antigravity CLI', col: findColumnOf(lines, 'Antigravity CLI', '🟡 Custom Hook') },
       { row: 'Grok CLI', col: findColumnOf(lines, 'Grok CLI', '⚪ Not Configured') },
+      { row: 'Codex CLI', col: findColumnOf(lines, 'Codex CLI', '⚫ Not Detected') },
     ];
     assertIdenticalColumns(statusCols);
 
@@ -1052,6 +1090,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
       wrap(
         <DoctorModal
           homeDir={tmpHome}
+          envPath=""
           configPath={path.join(tmpHome, 'settings.json')}
           width={100}
           layout={layout}
@@ -1059,9 +1098,10 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
         />,
       ),
     );
-    await tick(450);
-
-    const plain = stripAnsiCodes(lastFrame() ?? '');
+    const plain = await waitForFrame(
+      lastFrame,
+      (frame) => frame.includes('Claude Code') && frame.includes('Emojis'),
+    );
     const lines = plain.split('\n');
     expect(plain).toContain('✻  Claude Code');
     expect(plain).toContain('✦  Antigravity CLI');
