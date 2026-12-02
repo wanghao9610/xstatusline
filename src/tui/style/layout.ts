@@ -20,21 +20,24 @@ export interface LayoutTokens {
 }
 
 export const TUI_COLORS = {
-  brand: '#c4b5fd',
-  brandSparkle: '#f8d275',
-  brandVersion: '#f1f5f9',
+  brand: '#a78bfa',
+  brandSparkle: '#38bdf8',
+  brandSparkleOverride: '#fbbf24',
+  brandVersion: '#e2e8f0',
   accent: '#7dd3fc',
-  selected: '#6ee7b7',
-  muted: '#8e96a8',
-  border: '#566074',
+  selected: '#5eead4',
+  keycap: '#cbd5e1',
+  dividerSubtle: '#3b4659',
+  muted: '#8b95a8',
+  border: '#4b5870',
   borderActive: '#60a5fa',
-  borderWarn: '#f3c677',
+  borderWarn: '#eab354',
   borderDanger: '#f28b9c',
-  success: '#86efac',
-  warn: '#f3c677',
+  success: '#6ee7b7',
+  warn: '#fbbf24',
   danger: '#f28b9c',
   scopeGlobal: '#7dd3fc',
-  scopeOverride: '#f3c677',
+  scopeOverride: '#fbbf24',
   compatNative: '#86efac',
   compatEnriched: '#93c5fd',
   compatHidden: '#646d7e',
@@ -43,6 +46,29 @@ export const TUI_COLORS = {
 export const COMPACT_ROW_BREAKPOINT = 26;
 export const ROOMY_ROW_BREAKPOINT = 32;
 export const SPACIOUS_ROW_BREAKPOINT = 36;
+
+export const HERO_EXPANDED_MIN_WIDTH = 74;
+export const HERO_EXPANDED_MIN_ROWS = 28;
+export type BrandHeroMode = 'auto' | 'expanded' | 'compact';
+
+/**
+ * Resolve whether `BrandBanner` renders the expanded 3-row Geometric Half-Block wordmark
+ * or the compact 1-row Aurora brand bar for the current viewport and screen mode.
+ */
+export function resolveHeroRows(
+  heroMode: BrandHeroMode,
+  cardTotalWidth: number,
+  terminalRows: number,
+  compareAll = false,
+): 1 | 3 {
+  if (heroMode === 'compact' || compareAll || cardTotalWidth < HERO_EXPANDED_MIN_WIDTH) {
+    return 1;
+  }
+  if (heroMode === 'expanded') {
+    return 3;
+  }
+  return terminalRows >= HERO_EXPANDED_MIN_ROWS ? 3 : 1;
+}
 
 /**
  * Compute adaptive spacing & sizing tokens from current terminal dimensions.
@@ -120,14 +146,15 @@ export function makeDivider(width: number, char = '─'): string {
 }
 
 /**
- * Estimate the rendered vertical height of `StatusLinePreview` so sub-screens
- * (PowerlineSetup, WidgetPicker, WidgetConfigModal) can size row gaps and virtual
+ * Estimate the rendered vertical height of `StatusLinePreview` so screens
+ * (MainMenu, PowerlineSetup, WidgetPicker, WidgetConfigModal) can size row gaps and virtual
  * windows accurately without clipping under the live preview card.
  */
 export function estimatePreviewCardRows(
   tokens: LayoutTokens,
   previewLineCount = 2,
   compareAll = false,
+  heroRows: 1 | 3 = 1,
 ): number {
   const safeLines = Math.max(1, previewLineCount);
   if (compareAll) {
@@ -146,7 +173,13 @@ export function estimatePreviewCardRows(
   }
   const lineGaps = Math.max(0, safeLines - 1) * tokens.previewLineGap;
   return (
-    4 + tokens.previewHeaderGap + tokens.sectionGap + tokens.cardPaddingY * 2 + safeLines + lineGaps
+    heroRows +
+    3 +
+    tokens.previewHeaderGap +
+    tokens.sectionGap +
+    tokens.cardPaddingY * 2 +
+    safeLines +
+    lineGaps
   );
 }
 

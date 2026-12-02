@@ -21,7 +21,12 @@ import { InputLockProvider, useSafeInput } from './hooks/useSafeInput.js';
 import { useTerminalSize } from './hooks/useTerminalSize.js';
 import { HARNESS_META, resetHarnessOverride } from './state/scope-helpers.js';
 import { createInitialTuiState, tuiReducer, type ToastMessage } from './state/store.js';
-import { getLayoutTokens, getToastStyle } from './style/layout.js';
+import {
+  getLayoutTokens,
+  getToastStyle,
+  resolveHeroRows,
+  type BrandHeroMode,
+} from './style/layout.js';
 
 export interface AppProps {
   initialConfig?: StatuslineConfig;
@@ -250,6 +255,8 @@ function AppShell({
 
   const hasModal = exitConfirmOpen || resetScopeConfirmOpen;
   const contentWidth = layout.maxContentWidth;
+  const heroMode: BrandHeroMode = state.screen.name === 'main' ? 'auto' : 'compact';
+  const heroRows = resolveHeroRows(heroMode, contentWidth, rows, state.compareAll);
   const toastStyle = state.toast ? getToastStyle(state.toast.kind) : null;
   const colorsReturnTo =
     state.screen.name === 'colors' ? (state.screen.returnTo ?? 'main') : 'main';
@@ -267,6 +274,7 @@ function AppShell({
           isDirty={state.isDirty}
           compact={layout.compact}
           layout={layout}
+          heroMode={heroMode}
         />
 
         {state.toast && toastStyle ? (
@@ -325,6 +333,7 @@ function AppShell({
               width={contentWidth}
               compact={layout.compact}
               layout={layout}
+              heroRows={heroRows}
               isActive={!hasModal}
               onSelect={handleMainMenuSelect}
               onReturnGlobal={() => dispatch({ type: 'SET_SCOPE', scope: 'global' })}

@@ -7,8 +7,15 @@ import { APP_VERSION } from '../../core/version.js';
 import { displayWidth, padRight, stripOsc8Codes, truncateAnsi } from '../../render/width.js';
 import { HARNESS_META, getScopeBadgeInfo, type ConfigScope } from '../state/scope-helpers.js';
 import type { PreviewWidthMode } from '../state/store.js';
-import { TUI_COLORS, resolveLayoutTokens, type LayoutTokens } from '../style/layout.js';
+import {
+  TUI_COLORS,
+  resolveHeroRows,
+  resolveLayoutTokens,
+  type BrandHeroMode,
+  type LayoutTokens,
+} from '../style/layout.js';
 import { GRADIENT_PALETTES } from '../style/gradient.js';
+import { BrandBanner } from './BrandBanner.js';
 import { GradientText } from './GradientText.js';
 
 export interface StatusLinePreviewProps {
@@ -22,6 +29,7 @@ export interface StatusLinePreviewProps {
   compact?: boolean;
   layout?: LayoutTokens;
   version?: string;
+  heroMode?: BrandHeroMode;
 }
 
 const PREVIEW_TABS: Array<{ id: PrimaryHarnessId; keyNum: string; label: string }> = [
@@ -45,76 +53,6 @@ function sanitizePreviewLine(line: string, maxWidth: number): string {
   return displayWidth(noOsc8) > maxWidth ? truncateAnsi(noOsc8, maxWidth) : noOsc8;
 }
 
-interface BrandTitleParts {
-  sparkle: string;
-  gradientText: string;
-  divider: string;
-  versionText: string;
-  totalWidth: number;
-}
-
-/**
- * Progressively fit the `ccstatusline`-inspired gradient brand header into `maxWidth` columns
- * without ever wrapping or clipping the right-hand scope/save status badges.
- */
-function resolveBrandTitleParts(version: string, maxWidth: number): BrandTitleParts {
-  const ver = `v${version}`;
-  const candidates: Array<Omit<BrandTitleParts, 'totalWidth'>> = [
-    {
-      sparkle: '✨ ',
-      gradientText: 'xstatusline Configuration',
-      divider: ' │ ',
-      versionText: ver,
-    },
-    {
-      sparkle: '✨ ',
-      gradientText: 'xstatusline',
-      divider: ' │ ',
-      versionText: ver,
-    },
-    {
-      sparkle: '✨ ',
-      gradientText: 'xstatusline',
-      divider: ' ',
-      versionText: ver,
-    },
-    {
-      sparkle: '✨ ',
-      gradientText: 'xstatusline',
-      divider: '',
-      versionText: '',
-    },
-  ];
-
-  for (const candidate of candidates) {
-    const plain = `${candidate.sparkle}${candidate.gradientText}${candidate.divider}${candidate.versionText}`;
-    const totalWidth = displayWidth(plain);
-    if (totalWidth <= maxWidth) {
-      return { ...candidate, totalWidth };
-    }
-  }
-
-  if (maxWidth >= 4) {
-    const truncated = truncateAnsi('xstatusline', maxWidth - 3);
-    return {
-      sparkle: '✨ ',
-      gradientText: truncated,
-      divider: '',
-      versionText: '',
-      totalWidth: displayWidth(`✨ ${truncated}`),
-    };
-  }
-
-  const truncated = truncateAnsi('xstatusline', Math.max(0, maxWidth));
-  return {
-    sparkle: '',
-    gradientText: truncated,
-    divider: '',
-    versionText: '',
-    totalWidth: displayWidth(truncated),
-  };
-}
-
 export function StatusLinePreview({
   draftConfig,
   activeScope,
@@ -126,6 +64,7 @@ export function StatusLinePreview({
   compact = false,
   layout,
   version = APP_VERSION,
+  heroMode = 'auto',
 }: StatusLinePreviewProps): React.ReactElement {
   const tokens = resolveLayoutTokens(layout, Math.max(20, terminalColumns - 4), compact);
   const cardChromeX = tokens.pagePaddingX * 2 + 2 + tokens.cardPaddingX * 2;
@@ -218,6 +157,7 @@ export function StatusLinePreview({
   const pad = ' '.repeat(tokens.cardPaddingX);
   const boxInnerWidth = cardInnerWidth + tokens.cardPaddingX * 2;
   const cardTotalWidth = boxInnerWidth + 2;
+  const heroRows = resolveHeroRows(heroMode, cardTotalWidth, tokens.terminalRows, compareAll);
 
   const renderBlankRow = (key: string) => (
     <Text key={key}>
@@ -226,40 +166,6 @@ export function StatusLinePreview({
       <Text color={rightBorderColor}>│</Text>
     </Text>
   );
-
-  // Hero brand header row (above the preview card, ccstatusline-inspired):
-  // gradient `xstatusline Configuration │ vX.Y.Z` on left, [scope] + save badge on right.
-  const fullScopeLabel = scopeBadge.label;
-  const shortScopeLabel = scopeBadge.shortName;
-  const statusText = isDirty ? '❗ unsaved' : '✅ saved';
-
-  let scopeDisplayLabel = fullScopeLabel;
-  let showScope = true;
-  let showStatus = true;
-  const measureHeaderRight = (hasScope: boolean, label: string, hasStatus: boolean): number => {
-    const scopeW = hasScope ? displayWidth(`[${scopeBadge.emoji} ${label}]`) : 0;
-    const statusW = hasStatus ? displayWidth(statusText) : 0;
-    return scopeW + (hasScope && hasStatus ? 2 : 0) + statusW;
-  };
-  let headerRightWidth = measureHeaderRight(showScope, scopeDisplayLabel, showStatus);
-  if (cardTotalWidth - 1 - headerRightWidth < 8) {
-    scopeDisplayLabel = shortScopeLabel;
-    headerRightWidth = measureHeaderRight(showScope, scopeDisplayLabel, showStatus);
-  }
-  if (cardTotalWidth - 1 - headerRightWidth < 6) {
-    showScope = false;
-    headerRightWidth = measureHeaderRight(showScope, scopeDisplayLabel, showStatus);
-  }
-  if (cardTotalWidth - 1 - headerRightWidth < 4) {
-    showStatus = false;
-    headerRightWidth = 0;
-  }
-  const hasHeaderRight = showScope || showStatus;
-  const maxBrandWidth = hasHeaderRight
-    ? Math.max(0, cardTotalWidth - 1 - headerRightWidth)
-    : cardTotalWidth;
-  const brandTitle = resolveBrandTitleParts(version, maxBrandWidth);
-  const headerGap = Math.max(0, cardTotalWidth - brandTitle.totalWidth - headerRightWidth);
 
   // Preview card header row: harness tabs (or Compare Mode title) on left, Width + [v] toggle on right
   const fullWidthInfo = `Width: ${widthLabel}`;
@@ -382,50 +288,15 @@ export function StatusLinePreview({
 
   return (
     <Box flexDirection="column" width={cardTotalWidth}>
-      {/* Hero brand header bar (ccstatusline-style gradient banner + crisp version + scope/save badges) */}
-      <Box marginBottom={tokens.previewHeaderGap}>
-        <Text>
-          {brandTitle.sparkle ? (
-            <Text color={TUI_COLORS.brandSparkle} bold>
-              {brandTitle.sparkle}
-            </Text>
-          ) : null}
-          {brandTitle.gradientText ? (
-            <GradientText text={brandTitle.gradientText} palette="retro" bold />
-          ) : null}
-          {brandTitle.divider ? <Text color={TUI_COLORS.border}>{brandTitle.divider}</Text> : null}
-          {brandTitle.versionText ? (
-            <Text color={TUI_COLORS.brandVersion} bold>
-              {brandTitle.versionText}
-            </Text>
-          ) : null}
-          {' '.repeat(headerGap)}
-          {showScope ? (
-            <Text
-              color={scopeBadge.isOverride ? TUI_COLORS.scopeOverride : TUI_COLORS.scopeGlobal}
-              bold
-            >
-              [
-              {scopeBadge.accentColor ? (
-                <Text color={scopeBadge.accentColor}>{scopeBadge.emoji}</Text>
-              ) : (
-                scopeBadge.emoji
-              )}{' '}
-              {scopeDisplayLabel}]
-            </Text>
-          ) : null}
-          {showScope && showStatus ? '  ' : null}
-          {showStatus ? (
-            isDirty ? (
-              <Text color={TUI_COLORS.warn} bold>
-                {statusText}
-              </Text>
-            ) : (
-              <Text color={TUI_COLORS.success}>{statusText}</Text>
-            )
-          ) : null}
-        </Text>
-      </Box>
+      {/* Adaptive Aurora Prism brand banner (3-row geometric half-block hero or 1-row compact bar) */}
+      <BrandBanner
+        width={cardTotalWidth}
+        version={version}
+        scopeBadge={scopeBadge}
+        isDirty={isDirty}
+        heroRows={heroRows}
+        marginBottom={tokens.previewHeaderGap}
+      />
 
       {/* Top gradient rounded border */}
       <GradientText text={`╭${'─'.repeat(boxInnerWidth)}╮`} palette={borderPalette} maxSteps={24} />
@@ -483,8 +354,19 @@ export function StatusLinePreview({
         </Text>
       ) : null}
 
-      {/* Gap between header and rendered live statusline preview */}
-      {Array.from({ length: tokens.sectionGap }, (_, i) => renderBlankRow(`sec-gap-${i}`))}
+      {/* Subtle interior hairline divider (plus any extra gap rows) between header and live preview */}
+      {tokens.sectionGap >= 1 ? (
+        <Text key="sec-hairline">
+          <Text color={leftBorderColor}>│</Text>
+          {pad}
+          <Text color={TUI_COLORS.dividerSubtle}>{'─'.repeat(cardInnerWidth)}</Text>
+          {pad}
+          <Text color={rightBorderColor}>│</Text>
+        </Text>
+      ) : null}
+      {Array.from({ length: Math.max(0, tokens.sectionGap - 1) }, (_, i) =>
+        renderBlankRow(`sec-gap-${i}`),
+      )}
 
       {/* Rendered live statusline preview rows */}
       {bodyRows}

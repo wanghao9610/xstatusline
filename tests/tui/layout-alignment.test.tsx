@@ -10,6 +10,14 @@ import type { StatuslineConfig } from '../../src/config/schema.js';
 import { QUICK_EMOJIS } from '../../src/render/themes.js';
 import { displayWidth, stripAnsiCodes } from '../../src/render/width.js';
 import { normalizeTuiIcon } from '../../src/tui/components/AlignedRow.js';
+import {
+  BRAND_MARK_X_ROWS,
+  BRAND_TAGLINE_FULL,
+  BRAND_TAGLINE_SHORT,
+  BRAND_WORDMARK_WIDTH,
+  BRAND_WORD_ROWS,
+  BrandBanner,
+} from '../../src/tui/components/BrandBanner.js';
 import { ColorMenu } from '../../src/tui/components/ColorMenu.js';
 import { WIDGET_REGISTRY, listWidgetDefinitions } from '../../src/widgets/registry.js';
 import { DoctorModal } from '../../src/tui/components/DoctorModal.js';
@@ -17,6 +25,7 @@ import { GlobalOverridesMenu } from '../../src/tui/components/GlobalOverridesMen
 import { HarnessOverridesMenu } from '../../src/tui/components/HarnessOverridesMenu.js';
 import { InstallMenu } from '../../src/tui/components/InstallMenu.js';
 import { ItemsEditor } from '../../src/tui/components/ItemsEditor.js';
+import { KeyHintBar } from '../../src/tui/components/KeyHintBar.js';
 import { LineSelector } from '../../src/tui/components/LineSelector.js';
 import { MainMenu, type MainMenuActionId } from '../../src/tui/components/MainMenu.js';
 import { PowerlineSetup } from '../../src/tui/components/PowerlineSetup.js';
@@ -26,14 +35,24 @@ import { TransferMenu } from '../../src/tui/components/TransferMenu.js';
 import { WidgetConfigModal } from '../../src/tui/components/WidgetConfigModal.js';
 import { WidgetPicker } from '../../src/tui/components/WidgetPicker.js';
 import { InputLockProvider } from '../../src/tui/hooks/useSafeInput.js';
+import { getScopeBadgeInfo } from '../../src/tui/state/scope-helpers.js';
 import {
   GRADIENT_PALETTES,
+  buildGradient2DSpans,
   buildGradientSpans,
   parseHexColor,
   rgbToHex,
   sampleGradientHex,
+  sampleGradientOklabHex,
 } from '../../src/tui/style/gradient.js';
-import { getLayoutTokens } from '../../src/tui/style/layout.js';
+import {
+  HERO_EXPANDED_MIN_ROWS,
+  HERO_EXPANDED_MIN_WIDTH,
+  TUI_COLORS,
+  estimatePreviewCardRows,
+  getLayoutTokens,
+  resolveHeroRows,
+} from '../../src/tui/style/layout.js';
 
 const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -147,6 +166,7 @@ describe('TUI LayoutTokens & Vertical Spacing Budget', () => {
               isDirty={true}
               compact={layout.compact}
               layout={layout}
+              version="0.1.0"
             />
             <MainMenu
               config={cfg}
@@ -175,27 +195,45 @@ describe('TUI LayoutTokens & Vertical Spacing Budget', () => {
       expect(plain).toContain('❖[4:Codex]');
       expect(plain).toContain('Export / Import Config');
 
-      if (rows >= 36) {
+      if (rows === 24) {
+        // Compact 1-row Aurora bar at 24 rows
+        expect(plain).toContain('◈ X STATUSLINE');
+        expect(plain).toContain('◉ unsaved');
+        expect(plain).not.toContain(BRAND_MARK_X_ROWS[0]);
+      }
+
+      if (rows >= 28) {
+        // Expanded 3-row Geometric Half-Block Hero wordmark & Aurora Main Menu heading
+        expect(plain).toContain(BRAND_MARK_X_ROWS[0]);
+        expect(plain).toContain(BRAND_WORD_ROWS[0]);
+        expect(plain).toContain('v0.1.0 · xsl');
+        expect(plain).toContain(BRAND_TAGLINE_FULL);
+        expect(plain).toContain('◈ Main Menu');
+        expect(plain).toContain('◉ unsaved');
+      }
+
+      if (rows >= 40) {
         // Verify airy row spacing: blank line separates "Edit Lines" and "Edit Colors"
         const editLinesIdx = lines.findIndex((l) => l.includes('Edit Lines'));
         const editColorsIdx = lines.findIndex((l) => l.includes('Edit Colors'));
         expect(editColorsIdx - editLinesIdx).toBe(2);
         expect(lines[editLinesIdx + 1].trim()).toBe('');
 
-        // Verify adaptive groupGap: 1 blank line at 36 rows, 2 blank lines at 40 rows
+        // Verify adaptive groupGap = 1 at 40 rows with the 3-row Hero active
         const globalIdx = lines.findIndex((l) => l.includes('Global Overrides'));
         const harnessIdx = lines.findIndex((l) => l.includes('Harness Overrides'));
-        expect(harnessIdx - globalIdx).toBe(rows >= 40 ? 3 : 2);
+        expect(harnessIdx - globalIdx).toBe(2);
+        expect(lines[globalIdx + 1].trim()).toBe('');
       }
 
       if (rows >= 38) {
-        // Verify breathing room between hero brand header bar and preview card top border
-        const titleIdx = lines.findIndex((l) => l.includes('xstatusline Configuration'));
+        // Verify breathing room between Row 2 of the 3-row Hero and preview card top border
+        const heroBottomIdx = lines.findIndex((l) => l.includes(BRAND_MARK_X_ROWS[2]));
         const topBorderIdx = lines.findIndex((l) => l.trim().startsWith('╭'));
         const tabsIdx = lines.findIndex((l) => l.includes('✻[1:Claude]*'));
-        expect(titleIdx).toBeGreaterThan(-1);
-        expect(topBorderIdx - titleIdx).toBe(2);
-        expect(lines[titleIdx + 1].trim()).toBe('');
+        expect(heroBottomIdx).toBeGreaterThan(-1);
+        expect(topBorderIdx - heroBottomIdx).toBe(2);
+        expect(lines[heroBottomIdx + 1].trim()).toBe('');
         expect(tabsIdx).toBeGreaterThan(topBorderIdx);
       }
 
@@ -220,6 +258,7 @@ describe('TUI LayoutTokens & Vertical Spacing Budget', () => {
           isDirty={false}
           compact={layout.compact}
           layout={layout}
+          heroMode="compact"
         />
       );
 
@@ -1088,6 +1127,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
       expectedCardPadX: number,
       expectSymmetricCaps: boolean,
       expectExactLineMargins: boolean,
+      expectedHeroRows?: 1 | 3,
     ) => {
       expect(rawFrame, `${label}: must contain zero raw OSC 8 escapes`).not.toContain('\u001B]8;;');
       const plain = stripAnsiCodes(rawFrame);
@@ -1099,10 +1139,17 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
 
       const expectedRowWidth = displayWidth(lines[topIdx]!);
       expect(topIdx, `${label}: missing hero brand header above card`).toBeGreaterThan(0);
-      expect(
-        displayWidth(lines[topIdx - 1]!),
-        `${label}: hero brand row width drifted from ${expectedRowWidth} cols: "${lines[topIdx - 1]}"`,
-      ).toBe(expectedRowWidth);
+      if (expectedHeroRows !== undefined) {
+        expect(topIdx, `${label}: expected ${expectedHeroRows} hero brand row(s)`).toBe(
+          expectedHeroRows,
+        );
+      }
+      for (let i = 0; i < topIdx; i += 1) {
+        expect(
+          displayWidth(lines[i]!),
+          `${label}: hero brand row ${i} width drifted from ${expectedRowWidth} cols: "${lines[i]}"`,
+        ).toBe(expectedRowWidth);
+      }
       expect(displayWidth(lines[bottomIdx]!), `${label}: bottom border width mismatch`).toBe(
         expectedRowWidth,
       );
@@ -1183,6 +1230,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
           layout.cardPaddingX,
           true,
           true,
+          3,
         );
         unmount();
       }
@@ -1207,7 +1255,14 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
           ),
         );
         await tick(100);
-        assertIntactCard(lastFrame() ?? '', `rich-single-${cols}`, layout.cardPaddingX, true, true);
+        assertIntactCard(
+          lastFrame() ?? '',
+          `rich-single-${cols}`,
+          layout.cardPaddingX,
+          true,
+          true,
+          3,
+        );
         unmount();
       }
 
@@ -1232,20 +1287,18 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
         );
         await tick(120);
         const compareRaw = lastFrame() ?? '';
-        assertIntactCard(compareRaw, `rich-compare-${cols}`, layout.cardPaddingX, true, true);
-        const comparePlainLines = stripAnsiCodes(compareRaw)
-          .split('\n')
-          .filter((l) => l.trim().length > 0);
-        const cmpBrandIdx = comparePlainLines.findIndex((l) =>
-          l.includes('xstatusline Configuration'),
-        );
+        assertIntactCard(compareRaw, `rich-compare-${cols}`, layout.cardPaddingX, true, true, 1);
+        const comparePlain = stripAnsiCodes(compareRaw);
+        expect(comparePlain).not.toContain(BRAND_MARK_X_ROWS[0]);
+        const comparePlainLines = comparePlain.split('\n').filter((l) => l.trim().length > 0);
+        const cmpBrandIdx = comparePlainLines.findIndex((l) => l.includes('◈ X STATUSLINE │ v'));
         const cmpTitleIdx = comparePlainLines.findIndex((l) =>
           l.includes('Preview: All Harnesses (Compare Mode)'),
         );
         const cmpSubIdx = comparePlainLines.findIndex((l) =>
           l.includes('Showing live mock payloads across all 4 CLI harnesses'),
         );
-        expect(cmpBrandIdx).toBeGreaterThan(-1);
+        expect(cmpBrandIdx).toBe(0);
         expect(cmpTitleIdx).toBeGreaterThan(cmpBrandIdx);
         expect(cmpSubIdx - cmpTitleIdx).toBe(1);
         unmount();
@@ -1280,6 +1333,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
           layout.cardPaddingX,
           false,
           false,
+          1,
         );
         unmount();
       }
@@ -1454,61 +1508,432 @@ describe('TUI Gradient Brand Header & OKLab Utilities', () => {
     );
   });
 
-  it('adapts the hero xstatusline brand bar cleanly across wide, medium, and narrow widths without losing alignment', async () => {
+  it('samples 2D diagonal OKLab gradients with top-to-bottom lightness bevel, whitespace preservation, and Override palettes', () => {
+    const relativeLuma = (hex: string): number => {
+      const rgb = parseHexColor(hex);
+      expect(rgb, `Expected valid hex color, got "${hex}"`).not.toBeNull();
+      return 0.2126 * rgb!.r + 0.7152 * rgb!.g + 0.0722 * rgb!.b;
+    };
+
+    // sampleGradientOklabHex endpoints, parity at delta=0, lightness bevel, and clamping
+    const aurora = GRADIENT_PALETTES.aurora;
+    expect(sampleGradientOklabHex(aurora, 0, 0)).toBe(aurora[0]);
+    expect(sampleGradientOklabHex(aurora, 1, 0)).toBe(aurora[aurora.length - 1]);
+    expect(sampleGradientOklabHex(aurora, 0.5, 0)).toBe(sampleGradientHex(aurora, 0.5));
+
+    const brighterMid = sampleGradientOklabHex(aurora, 0.5, 0.045);
+    const neutralMid = sampleGradientOklabHex(aurora, 0.5, 0);
+    const darkerMid = sampleGradientOklabHex(aurora, 0.5, -0.045);
+    expect(relativeLuma(brighterMid)).toBeGreaterThan(relativeLuma(neutralMid));
+    expect(relativeLuma(neutralMid)).toBeGreaterThan(relativeLuma(darkerMid));
+
+    // Clamping OKLab L to [0, 1] saturates chromatic colors while reaching #ffffff/#000000 on achromatic stops
+    const clampedHigh = sampleGradientOklabHex(aurora, 0.5, 10);
+    const clampedLow = sampleGradientOklabHex(aurora, 0.5, -10);
+    expect(clampedHigh).toBe(sampleGradientOklabHex(aurora, 0.5, 1));
+    expect(clampedLow).toBe(sampleGradientOklabHex(aurora, 0.5, -1));
+    expect(relativeLuma(clampedHigh)).toBeGreaterThan(relativeLuma(brighterMid));
+    expect(relativeLuma(clampedLow)).toBeLessThan(relativeLuma(darkerMid));
+    expect(sampleGradientOklabHex(['#808080', '#808080'], 0.5, 10)).toBe('#ffffff');
+    expect(sampleGradientOklabHex(['#808080', '#808080'], 0.5, -10)).toBe('#000000');
+
+    // Wordmark geometry invariants: 5 + 2 + 42 === 49 cols across every row
+    expect(BRAND_WORDMARK_WIDTH).toBe(49);
+    for (const row of BRAND_MARK_X_ROWS) {
+      expect(displayWidth(row)).toBe(5);
+    }
+    for (const row of BRAND_WORD_ROWS) {
+      expect(displayWidth(row)).toBe(42);
+    }
+
+    // 2D Aurora Prism diagonal progression & whitespace preservation
+    const word2D = buildGradient2DSpans(BRAND_WORD_ROWS, 'aurora');
+    expect(word2D).toHaveLength(3);
+    for (let r = 0; r < BRAND_WORD_ROWS.length; r += 1) {
+      expect(word2D[r]!.map((s) => s.text).join('')).toBe(BRAND_WORD_ROWS[r]);
+      expect(word2D[r]!.some((s) => /^\s+$/.test(s.text) && s.color === undefined)).toBe(true);
+      expect(word2D[r]!.filter((s) => s.color !== undefined).every((s) => !/\s/.test(s.text))).toBe(
+        true,
+      );
+    }
+
+    const row0Colored = word2D[0]!.filter((s) => s.color !== undefined);
+    const row2Colored = word2D[2]!.filter((s) => s.color !== undefined);
+    expect(row0Colored[0]?.color).not.toBe(row0Colored[row0Colored.length - 1]?.color);
+    expect(row0Colored[0]?.color).not.toBe(row2Colored[0]?.color);
+
+    const allAuroraColors = new Set(
+      word2D.flatMap((row) => row.filter((s) => s.color !== undefined).map((s) => s.color!)),
+    );
+    expect(allAuroraColors.size).toBeGreaterThanOrEqual(30);
+
+    // Top row (row 0) is strictly brighter than bottom row (row 2)
+    expect(relativeLuma(row0Colored[0]!.color!)).toBeGreaterThan(
+      relativeLuma(row2Colored[0]!.color!),
+    );
+    const avgLuma = (spans: Array<{ color?: string }>): number => {
+      const vals = spans.map((s) => relativeLuma(s.color!));
+      return vals.reduce((acc, v) => acc + v, 0) / vals.length;
+    };
+    expect(avgLuma(row0Colored)).toBeGreaterThan(avgLuma(row2Colored));
+
+    // Override palettes (Solar Amber Aurora + Override Mark)
+    const overrideWord2D = buildGradient2DSpans(BRAND_WORD_ROWS, 'auroraOverride');
+    expect(overrideWord2D).toHaveLength(3);
+    for (let r = 0; r < BRAND_WORD_ROWS.length; r += 1) {
+      expect(overrideWord2D[r]!.map((s) => s.text).join('')).toBe(BRAND_WORD_ROWS[r]);
+    }
+    const overrideRow0First = overrideWord2D[0]!.find((s) => s.color !== undefined)!.color!;
+    const overrideRow2First = overrideWord2D[2]!.find((s) => s.color !== undefined)!.color!;
+    expect(relativeLuma(overrideRow0First)).toBeGreaterThan(relativeLuma(overrideRow2First));
+
+    const auroraTopRgb = parseHexColor(row0Colored[0]!.color!)!;
+    const overrideTopRgb = parseHexColor(overrideRow0First)!;
+    expect(auroraTopRgb.b).toBeGreaterThan(auroraTopRgb.r);
+    expect(overrideTopRgb.r).toBeGreaterThan(overrideTopRgb.b);
+
+    const globalMark2D = buildGradient2DSpans(BRAND_MARK_X_ROWS, 'auroraMark');
+    const overrideMark2D = buildGradient2DSpans(BRAND_MARK_X_ROWS, 'auroraOverrideMark');
+    expect(overrideMark2D).toHaveLength(3);
+    for (let r = 0; r < BRAND_MARK_X_ROWS.length; r += 1) {
+      expect(overrideMark2D[r]!.map((s) => s.text).join('')).toBe(BRAND_MARK_X_ROWS[r]);
+      expect(overrideMark2D[r]!.some((s) => /^\s+$/.test(s.text) && s.color === undefined)).toBe(
+        true,
+      );
+    }
+    expect(overrideMark2D[0]![0]?.color).not.toBe(globalMark2D[0]![0]?.color);
+  });
+
+  it('resolves hero row mode and preview height budgets accurately for 1-row vs 3-row Hero banners', () => {
+    expect(HERO_EXPANDED_MIN_WIDTH).toBe(74);
+    expect(HERO_EXPANDED_MIN_ROWS).toBe(28);
+
+    expect(resolveHeroRows('auto', 74, 28, false)).toBe(3);
+    expect(resolveHeroRows('auto', 96, 36, false)).toBe(3);
+    expect(resolveHeroRows('auto', 73, 36, false)).toBe(1);
+    expect(resolveHeroRows('auto', 96, 27, false)).toBe(1);
+    expect(resolveHeroRows('auto', 96, 36, true)).toBe(1);
+    expect(resolveHeroRows('compact', 116, 40, false)).toBe(1);
+    expect(resolveHeroRows('expanded', 74, 24, false)).toBe(3);
+    expect(resolveHeroRows('expanded', 73, 40, false)).toBe(1);
+    expect(resolveHeroRows('expanded', 96, 40, true)).toBe(1);
+
+    for (const rows of [24, 30, 36, 40]) {
+      const tokens = getLayoutTokens(100, rows);
+      expect(estimatePreviewCardRows(tokens, 2, false)).toBe(
+        estimatePreviewCardRows(tokens, 2, false, 1),
+      );
+      expect(
+        estimatePreviewCardRows(tokens, 2, false, 3) - estimatePreviewCardRows(tokens, 2, false, 1),
+      ).toBe(2);
+      // Compare Mode always collapses to 1-row bar regardless of heroRows argument
+      expect(estimatePreviewCardRows(tokens, 2, true, 3)).toBe(
+        estimatePreviewCardRows(tokens, 2, true, 1),
+      );
+    }
+  });
+
+  it('adapts the hero xstatusline brand banner cleanly across expanded 3-row Hero, sub-screen compact, and narrow widths without losing alignment', async () => {
     const cfg = createDefaultConfig();
 
-    // Wide (100 cols): full `✨ xstatusline Configuration │ v0.1.0`
+    // 1. Wide 100x36 Global (heroMode="auto"): 3-row Geometric Half-Block Hero + full right metadata
     {
       const layout = getLayoutTokens(100, 36);
       const { lastFrame, unmount } = render(
         wrap(
-          <Box flexDirection="column" paddingX={layout.pagePaddingX} width={100}>
-            <StatusLinePreview
-              draftConfig={cfg}
-              activeScope="global"
-              previewHarness="claude"
-              compareAll={false}
-              previewWidthMode="auto"
-              terminalColumns={100}
-              isDirty={false}
-              compact={layout.compact}
-              layout={layout}
-              version="0.1.0"
-            />
-          </Box>,
+          <StatusLinePreview
+            draftConfig={cfg}
+            activeScope="global"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={100}
+            isDirty={false}
+            compact={layout.compact}
+            layout={layout}
+            heroMode="auto"
+            version="0.1.0"
+          />,
         ),
       );
       await tick(80);
       const plain = stripAnsiCodes(lastFrame() ?? '');
-      expect(plain).toContain('✨ xstatusline Configuration │ v0.1.0');
+      const lines = plain.split('\n').filter((l) => l.trim().length > 0);
+      const topIdx = lines.findIndex((l) => l.startsWith('╭'));
+      expect(topIdx).toBe(3);
+      expect(lines[0]).toContain(BRAND_MARK_X_ROWS[0]);
+      expect(lines[0]).toContain(BRAND_WORD_ROWS[0]);
+      expect(lines[0]).toContain('[🌐 Global]  ● saved');
+      expect(lines[1]).toContain(BRAND_MARK_X_ROWS[1]);
+      expect(lines[1]).toContain(BRAND_WORD_ROWS[1]);
+      expect(lines[1]).toContain('v0.1.0 · xsl');
+      expect(lines[2]).toContain(BRAND_MARK_X_ROWS[2]);
+      expect(lines[2]).toContain(BRAND_WORD_ROWS[2]);
+      expect(lines[2]).toContain(BRAND_TAGLINE_FULL);
+      for (let r = 0; r < 3; r += 1) {
+        expect(displayWidth(lines[r]!)).toBe(96);
+      }
+      expect(displayWidth(lines[topIdx]!)).toBe(96);
       unmount();
     }
 
-    // Medium override dirty (60 cols): collapses to `✨ xstatusline │ v0.1.0` cleanly
+    // 2. Standard 80x30 Override dirty (heroMode="auto"): 3-row Hero at cardTotalWidth=76 with short scope & tagline fallbacks
+    {
+      const layout = getLayoutTokens(80, 30);
+      const { lastFrame, unmount } = render(
+        wrap(
+          <StatusLinePreview
+            draftConfig={cfg}
+            activeScope="claude"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={80}
+            isDirty={true}
+            compact={layout.compact}
+            layout={layout}
+            heroMode="auto"
+            version="0.1.0"
+          />,
+        ),
+      );
+      await tick(80);
+      const plain = stripAnsiCodes(lastFrame() ?? '');
+      const lines = plain.split('\n').filter((l) => l.trim().length > 0);
+      const topIdx = lines.findIndex((l) => l.startsWith('╭'));
+      expect(topIdx).toBe(3);
+      expect(lines[0]).toContain(BRAND_MARK_X_ROWS[0]);
+      expect(lines[0]).toContain(BRAND_WORD_ROWS[0]);
+      expect(lines[0]).toContain('[✻ Claude]');
+      expect(lines[0]).toContain('◉ unsaved');
+      expect(lines[1]).toContain('v0.1.0 · xsl');
+      expect(lines[2]).toContain(BRAND_TAGLINE_SHORT);
+      expect(lines[2]).not.toContain(BRAND_TAGLINE_FULL);
+      for (let r = 0; r < 3; r += 1) {
+        expect(displayWidth(lines[r]!)).toBe(76);
+      }
+      expect(displayWidth(lines[topIdx]!)).toBe(76);
+      unmount();
+    }
+
+    // 3. Sub-screen 100x36 (heroMode="compact"): 1-row Aurora bar
+    {
+      const layout = getLayoutTokens(100, 36);
+      const { lastFrame, unmount } = render(
+        wrap(
+          <StatusLinePreview
+            draftConfig={cfg}
+            activeScope="global"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={100}
+            isDirty={false}
+            compact={layout.compact}
+            layout={layout}
+            heroMode="compact"
+            version="0.1.0"
+          />,
+        ),
+      );
+      await tick(80);
+      const plain = stripAnsiCodes(lastFrame() ?? '');
+      const lines = plain.split('\n').filter((l) => l.trim().length > 0);
+      const topIdx = lines.findIndex((l) => l.startsWith('╭'));
+      expect(topIdx).toBe(1);
+      expect(lines[0]).toContain('◈ X STATUSLINE │ v0.1.0');
+      expect(lines[0]).toContain('[🌐 Global]  ● saved');
+      expect(plain).not.toContain(BRAND_MARK_X_ROWS[0]);
+      expect(displayWidth(lines[0]!)).toBe(96);
+      unmount();
+    }
+
+    // 4. Medium narrow 60x24 Override dirty (cardTotalWidth=58): 1-row Aurora bar with full scope badge + ◉ unsaved
     {
       const layout = getLayoutTokens(60, 24);
       const { lastFrame, unmount } = render(
         wrap(
-          <Box flexDirection="column" paddingX={layout.pagePaddingX} width={60}>
-            <StatusLinePreview
-              draftConfig={cfg}
-              activeScope="claude"
-              previewHarness="claude"
-              compareAll={false}
-              previewWidthMode="auto"
-              terminalColumns={60}
-              isDirty={true}
-              compact={layout.compact}
-              layout={layout}
-              version="0.1.0"
-            />
-          </Box>,
+          <StatusLinePreview
+            draftConfig={cfg}
+            activeScope="claude"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={60}
+            isDirty={true}
+            compact={layout.compact}
+            layout={layout}
+            version="0.1.0"
+          />,
         ),
       );
       await tick(80);
       const plain = stripAnsiCodes(lastFrame() ?? '');
-      expect(plain).toContain('✨ xstatusline │ v0.1.0');
-      expect(plain).toContain('[✻ Claude Override]');
+      const lines = plain.split('\n').filter((l) => l.trim().length > 0);
+      const topIdx = lines.findIndex((l) => l.startsWith('╭'));
+      expect(topIdx).toBe(1);
+      expect(lines[0]).toContain('◈ X STATUSLINE │ v0.1.0');
+      expect(lines[0]).toContain('[✻ Claude Override]');
+      expect(lines[0]).toContain('◉ unsaved');
+      expect(displayWidth(lines[0]!)).toBe(58);
+      unmount();
+    }
+
+    // 5. Ultra-narrow 40x24 Override dirty (cardTotalWidth=38): collapses cleanly to ◈ XSTATUSLINE + [✻ Claude] + ◉ unsaved
+    {
+      const layout = getLayoutTokens(40, 24);
+      const { lastFrame, unmount } = render(
+        wrap(
+          <StatusLinePreview
+            draftConfig={cfg}
+            activeScope="claude"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={40}
+            isDirty={true}
+            compact={layout.compact}
+            layout={layout}
+            version="0.1.0"
+          />,
+        ),
+      );
+      await tick(80);
+      const plain = stripAnsiCodes(lastFrame() ?? '');
+      const lines = plain.split('\n').filter((l) => l.trim().length > 0);
+      const topIdx = lines.findIndex((l) => l.startsWith('╭'));
+      expect(topIdx).toBe(1);
+      expect(lines[0]).toContain('◈ XSTATUSLINE');
+      expect(lines[0]).toContain('[✻ Claude]');
+      expect(lines[0]).toContain('◉ unsaved');
+      expect(displayWidth(lines[0]!)).toBe(38);
+      unmount();
+    }
+
+    // 6. Direct BrandBanner compact progressive fallbacks (◈ XSTATUSLINE │ v0.1.0 at 53 cols; ◈ XSL at 31 cols)
+    {
+      const claudeBadge = getScopeBadgeInfo('claude');
+      const mid = render(
+        <BrandBanner
+          width={53}
+          version="0.1.0"
+          scopeBadge={claudeBadge}
+          isDirty={true}
+          heroRows={1}
+        />,
+      );
+      await tick(40);
+      const midPlain = stripAnsiCodes(mid.lastFrame() ?? '');
+      expect(midPlain).toContain('◈ XSTATUSLINE │ v0.1.0');
+      expect(midPlain).toContain('[✻ Claude Override]');
+      expect(midPlain).toContain('◉ unsaved');
+      expect(displayWidth(midPlain)).toBe(53);
+      mid.unmount();
+
+      const tight = render(
+        <BrandBanner
+          width={31}
+          version="0.1.0"
+          scopeBadge={claudeBadge}
+          isDirty={true}
+          heroRows={1}
+        />,
+      );
+      await tick(40);
+      const tightPlain = stripAnsiCodes(tight.lastFrame() ?? '');
+      expect(tightPlain).toContain('◈ XSL');
+      expect(tightPlain).toContain('[✻ Claude]');
+      expect(tightPlain).toContain('◉ unsaved');
+      expect(displayWidth(tightPlain)).toBe(31);
+      tight.unmount();
+    }
+  });
+
+  it('renders KeyHintBar with dual-tone keycap styling while preserving exact plain-text content without wrapping', async () => {
+    const hints =
+      '↑↓/jk Navigate · Enter Select · Tab/1-4 Preview · v Compare All · w Width · ^S Save';
+    const layout = getLayoutTokens(100, 36);
+
+    // 1. Verify dual-tone React <Text> styling tokens unconditionally (even under non-TTY / NO_COLOR)
+    const tree = KeyHintBar({ hints, width: 96, compact: false, layout });
+    const styledRuns: Array<{ text: string; color?: string; bold?: boolean }> = [];
+    const collectTextRuns = (node: React.ReactNode): void => {
+      if (node === null || node === undefined || typeof node === 'boolean') return;
+      if (Array.isArray(node)) {
+        for (const child of node) collectTextRuns(child);
+        return;
+      }
+      if (!React.isValidElement(node)) return;
+      const props = node.props as {
+        children?: React.ReactNode;
+        color?: string;
+        bold?: boolean;
+      };
+      if (typeof props.children === 'string') {
+        styledRuns.push({ text: props.children, color: props.color, bold: props.bold });
+        return;
+      }
+      collectTextRuns(props.children);
+    };
+    collectTextRuns(tree);
+
+    expect(styledRuns[0]).toEqual({
+      text: '─'.repeat(96),
+      color: TUI_COLORS.dividerSubtle,
+      bold: undefined,
+    });
+    const hintRuns = styledRuns.slice(1);
+    expect(hintRuns.map((r) => r.text).join('')).toBe(hints);
+    expect(hintRuns).toContainEqual({ text: '↑↓/jk', color: TUI_COLORS.keycap, bold: true });
+    expect(hintRuns).toContainEqual({
+      text: ' Navigate',
+      color: TUI_COLORS.muted,
+      bold: undefined,
+    });
+    expect(hintRuns).toContainEqual({ text: ' · ', color: TUI_COLORS.border, bold: undefined });
+    expect(hintRuns).toContainEqual({ text: 'Enter', color: TUI_COLORS.keycap, bold: true });
+    expect(hintRuns).toContainEqual({ text: ' Select', color: TUI_COLORS.muted, bold: undefined });
+    expect(hintRuns).toContainEqual({ text: '^S', color: TUI_COLORS.keycap, bold: true });
+    expect(hintRuns).toContainEqual({ text: ' Save', color: TUI_COLORS.muted, bold: undefined });
+
+    // 2. Render via Ink at full width: exact plain-text parity, zero wrapping
+    {
+      const { lastFrame, unmount } = render(
+        wrap(<KeyHintBar hints={hints} width={96} compact={false} layout={layout} />),
+      );
+      await tick(60);
+      const raw = lastFrame() ?? '';
+      const plain = stripAnsiCodes(raw);
+      const lines = plain.split('\n').filter((l) => l.length > 0);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toBe('─'.repeat(96));
+      expect(lines[1]).toBe(hints);
+      expect(displayWidth(lines[1]!)).toBeLessThanOrEqual(96);
+
+      // When ANSI output is active (TTY / FORCE_COLOR), assert dual-tone SGR transitions on the hint line
+      if (raw !== plain) {
+        const rawLines = raw.split('\n').filter((l) => stripAnsiCodes(l).length > 0);
+        const sgrCodes = rawLines[1]?.match(/\u001B\[[0-9;]*m/g) ?? [];
+        expect(new Set(sgrCodes).size).toBeGreaterThanOrEqual(3);
+      }
+      unmount();
+    }
+
+    // 3. Narrow width: pre-truncates cleanly onto a single non-wrapping line
+    {
+      const { lastFrame, unmount } = render(
+        wrap(
+          <KeyHintBar hints={hints} width={34} compact={true} layout={getLayoutTokens(40, 24)} />,
+        ),
+      );
+      await tick(60);
+      const lines = stripAnsiCodes(lastFrame() ?? '')
+        .split('\n')
+        .filter((l) => l.length > 0);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toBe('─'.repeat(34));
+      expect(displayWidth(lines[1]!)).toBeLessThanOrEqual(34);
+      expect(lines[1]).toContain('↑↓/jk Navigate');
       unmount();
     }
   });

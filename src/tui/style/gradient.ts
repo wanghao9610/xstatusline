@@ -23,17 +23,33 @@ export interface GradientSpan {
   color?: `#${string}`;
 }
 
+export interface Gradient2DOptions {
+  xWeight?: number;
+  yWeight?: number;
+  verticalLightnessShift?: number;
+}
+
 /**
- * Curated TUI gradient palettes inspired by `ccstatusline`'s signature `<Gradient name="retro">`
- * banner, calibrated in OKLab for vivid legibility on both dark and light terminal themes.
+ * Curated TUI gradient palettes calibrated in OKLab for vivid legibility on both dark and light
+ * terminal themes, including the Aurora Prism brand palette and legacy `retro` sweep.
  */
 export const GRADIENT_PALETTES = {
   /** Iconic indigo -> violet -> orchid -> rose -> coral -> tangerine -> warm gold brand sweep. */
   retro: ['#5c7cfa', '#7c6af6', '#9f67e8', '#c368c8', '#e16c9d', '#f28272', '#f5a568', '#f8d275'],
-  /** Electric sky -> indigo -> violet -> luminous orchid frame for Global scope preview cards. */
-  borderGlobal: ['#60a5fa', '#818cf8', '#a78bfa', '#c084fc'],
-  /** Warm gold -> sunlit amber -> tangerine frame for Harness Override scope preview cards. */
-  borderOverride: ['#f3c677', '#fbbf24', '#fb923c'],
+  /** Aurora Prism sky -> glacial blue -> periwinkle -> lavender -> orchid -> rose sweep. */
+  aurora: ['#38bdf8', '#60a5fa', '#818cf8', '#a78bfa', '#d977f2', '#f472b6'],
+  /** Starlight cyan highlight for the leading `X` cross-CLI emblem in Global scope. */
+  auroraMark: ['#a5f3fc', '#38bdf8', '#22d3ee'],
+  /** Solar Amber Aurora champagne -> gold -> amber -> rose sweep for Harness Override scope. */
+  auroraOverride: ['#fde68a', '#fbbf24', '#fb923c', '#f472b6'],
+  /** Sunlit champagne-gold highlight for the leading `X` emblem in Harness Override scope. */
+  auroraOverrideMark: ['#fef9c3', '#fde047', '#f59e0b'],
+  /** Focused Aurora Prism accent sweep for menu headings and callouts. */
+  auroraAccent: ['#38bdf8', '#818cf8', '#c084fc'],
+  /** Calm slate-aurora frame for Global scope preview cards. */
+  borderGlobal: ['#547aa5', '#636fa3', '#7a6aa3', '#8f6899'],
+  /** Refined warm champagne-amber frame for Harness Override scope preview cards. */
+  borderOverride: ['#d4a359', '#d9924c', '#db7e46'],
   /** Cool sky -> indigo -> orchid sweep for Compare Mode header accent. */
   compareAccent: ['#38bdf8', '#818cf8', '#c084fc'],
 } as const satisfies Record<string, readonly `#${string}`[]>;
@@ -128,15 +144,29 @@ export function resolveGradientStops(
 }
 
 /**
- * Sample a multi-stop hex palette at normalized position `t` in `[0, 1]` using OKLab interpolation.
+ * Sample a multi-stop hex palette at normalized position `t` in `[0, 1]` using OKLab interpolation,
+ * with an optional OKLab lightness shift (`lightnessDelta`) clamped to `[0, 1]`.
  */
-export function sampleGradientHex(stops: readonly string[], t: number): `#${string}` {
+export function sampleGradientOklabHex(
+  stops: readonly string[],
+  t: number,
+  lightnessDelta = 0,
+): `#${string}` {
   const valid = stops.map((s) => parseHexColor(s)).filter((rgb): rgb is RgbColor => rgb !== null);
   if (valid.length === 0) {
-    return GRADIENT_PALETTES.retro[0];
+    const fallback = parseHexColor(GRADIENT_PALETTES.retro[0]);
+    if (!fallback || lightnessDelta === 0) {
+      return GRADIENT_PALETTES.retro[0];
+    }
+    const lab = rgbToOklab(fallback);
+    return rgbToHex(oklabToRgb({ L: clamp01(lab.L + lightnessDelta), a: lab.a, b: lab.b }));
   }
   if (valid.length === 1) {
-    return rgbToHex(valid[0]);
+    if (lightnessDelta === 0) {
+      return rgbToHex(valid[0]);
+    }
+    const lab = rgbToOklab(valid[0]);
+    return rgbToHex(oklabToRgb({ L: clamp01(lab.L + lightnessDelta), a: lab.a, b: lab.b }));
   }
 
   const clamped = clamp01(t);
@@ -148,11 +178,18 @@ export function sampleGradientHex(stops: readonly string[], t: number): `#${stri
   const labB = rgbToOklab(valid[idx + 1]);
   return rgbToHex(
     oklabToRgb({
-      L: labA.L + (labB.L - labA.L) * frac,
+      L: clamp01(labA.L + (labB.L - labA.L) * frac + lightnessDelta),
       a: labA.a + (labB.a - labA.a) * frac,
       b: labA.b + (labB.b - labA.b) * frac,
     }),
   );
+}
+
+/**
+ * Sample a multi-stop hex palette at normalized position `t` in `[0, 1]` using OKLab interpolation.
+ */
+export function sampleGradientHex(stops: readonly string[], t: number): `#${string}` {
+  return sampleGradientOklabHex(stops, t, 0);
 }
 
 /**
@@ -214,4 +251,62 @@ export function buildGradientSpans(
   }
 
   return spans;
+}
+
+/**
+ * Split a multi-row block wordmark into 2D diagonally shaded OKLab gradient spans with a subtle
+ * top-to-bottom OKLab lightness bevel.
+ *
+ * - Whitespace graphemes are preserved uncolored (`color: undefined`) and adjacent whitespace or
+ *   identical-color graphemes are coalesced into single spans.
+ * - Non-whitespace coordinates use the full 2D grid `(row, col)` so vertical strokes align cleanly
+ *   across rows.
+ */
+export function buildGradient2DSpans(
+  lines: readonly string[],
+  palette: GradientPaletteName | readonly string[] = 'aurora',
+  options: Gradient2DOptions = {},
+): GradientSpan[][] {
+  if (lines.length === 0) {
+    return [];
+  }
+
+  const { xWeight = 0.78, yWeight = 0.22, verticalLightnessShift = 0.045 } = options;
+  const stops = resolveGradientStops(palette);
+  const rowGraphemes = lines.map((line) =>
+    Array.from(GRAPHEME_SEGMENTER.segment(line), (s) => s.segment),
+  );
+  const maxCols = rowGraphemes.reduce((max, row) => Math.max(max, row.length), 0);
+
+  return rowGraphemes.map((graphemes, r) => {
+    const ny = lines.length <= 1 ? 0 : r / (lines.length - 1);
+    const lightnessDelta = lines.length <= 1 ? 0 : (0.5 - ny) * 2 * verticalLightnessShift;
+    const spans: GradientSpan[] = [];
+
+    for (let c = 0; c < graphemes.length; c += 1) {
+      const grapheme = graphemes[c];
+      if (/\s/.test(grapheme)) {
+        const prev = spans[spans.length - 1];
+        if (prev && prev.color === undefined) {
+          prev.text += grapheme;
+        } else {
+          spans.push({ text: grapheme });
+        }
+        continue;
+      }
+
+      const nx = maxCols <= 1 ? 0 : c / (maxCols - 1);
+      const t = clamp01(xWeight * nx + yWeight * ny);
+      const color = sampleGradientOklabHex(stops, t, lightnessDelta);
+
+      const prev = spans[spans.length - 1];
+      if (prev && prev.color === color) {
+        prev.text += grapheme;
+      } else {
+        spans.push({ text: grapheme, color });
+      }
+    }
+
+    return spans;
+  });
 }

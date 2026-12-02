@@ -14,10 +14,12 @@ import {
 import {
   TUI_COLORS,
   estimatePreviewCardRows,
+  resolveHeroRows,
   resolveLayoutTokens,
   type LayoutTokens,
 } from '../style/layout.js';
 import { AlignedRow, computeColumnWidth, formatIconLabel } from './AlignedRow.js';
+import { GradientText } from './GradientText.js';
 import { KeyHintBar } from './KeyHintBar.js';
 
 export type MainMenuActionId =
@@ -43,6 +45,7 @@ export interface MainMenuProps {
   width?: number;
   compact?: boolean;
   layout?: LayoutTokens;
+  heroRows?: 1 | 3;
   isActive?: boolean;
   onSelect: (action: MainMenuActionId) => void;
   onReturnGlobal?: () => void;
@@ -63,6 +66,7 @@ export function MainMenu({
   width = 76,
   compact = false,
   layout,
+  heroRows,
   isActive = true,
   onSelect,
   onReturnGlobal,
@@ -235,7 +239,8 @@ export function MainMenu({
 
   // Adaptive rowGap & groupGap so the 10-item dirty MainMenu fits cleanly under StatusLinePreview
   // across 24, 30, 32, 36, and 40 row terminals without clipping.
-  const previewCardRows = estimatePreviewCardRows(tokens);
+  const effectiveHeroRows = heroRows ?? resolveHeroRows('auto', width, tokens.terminalRows);
+  const previewCardRows = estimatePreviewCardRows(tokens, 2, false, effectiveHeroRows);
   const chromeRows =
     2 * tokens.pagePaddingY +
     previewCardRows +
@@ -306,7 +311,12 @@ export function MainMenu({
               <Text color={scopeBadge.accentColor}>{scopeBadge.emoji}</Text> {scopeBadge.label} Menu
             </>
           ) : (
-            '✨ Main Menu'
+            <>
+              <Text color={TUI_COLORS.brandSparkle} bold>
+                ◈
+              </Text>{' '}
+              <GradientText text="Main Menu" palette="auroraAccent" bold />
+            </>
           )}
         </Text>
         {scopeBadge.isOverride ? (

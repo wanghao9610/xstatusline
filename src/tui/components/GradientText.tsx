@@ -1,6 +1,44 @@
 import React, { useMemo } from 'react';
 import { Text } from 'ink';
-import { buildGradientSpans, type GradientPaletteName } from '../style/gradient.js';
+import {
+  buildGradientSpans,
+  type GradientPaletteName,
+  type GradientSpan,
+} from '../style/gradient.js';
+
+export interface GradientSpansProps {
+  spans: readonly GradientSpan[];
+  bold?: boolean;
+  dimColor?: boolean;
+}
+
+/**
+ * Lightweight inline renderer for precomputed `GradientSpan[]` arrays (such as 2D OKLab
+ * multi-row wordmarks) inside a single `<Text>` node without extra Ink wrappers.
+ */
+export function GradientSpans({
+  spans,
+  bold = false,
+  dimColor = false,
+}: GradientSpansProps): React.ReactElement | null {
+  if (spans.length === 0) {
+    return null;
+  }
+
+  return (
+    <Text bold={bold} dimColor={dimColor}>
+      {spans.map((span, idx) =>
+        span.color ? (
+          <Text key={idx} color={span.color}>
+            {span.text}
+          </Text>
+        ) : (
+          <React.Fragment key={idx}>{span.text}</React.Fragment>
+        ),
+      )}
+    </Text>
+  );
+}
 
 export interface GradientTextProps {
   text: string;
@@ -28,21 +66,5 @@ export function GradientText({
     [text, palette, maxSteps],
   );
 
-  if (spans.length === 0) {
-    return null;
-  }
-
-  return (
-    <Text bold={bold} dimColor={dimColor}>
-      {spans.map((span, idx) =>
-        span.color ? (
-          <Text key={idx} color={span.color}>
-            {span.text}
-          </Text>
-        ) : (
-          <React.Fragment key={idx}>{span.text}</React.Fragment>
-        ),
-      )}
-    </Text>
-  );
+  return <GradientSpans spans={spans} bold={bold} dimColor={dimColor} />;
 }
