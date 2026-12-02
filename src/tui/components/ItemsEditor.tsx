@@ -216,6 +216,10 @@ export function ItemsEditor({
 
   useSafeInput(
     (input, key) => {
+      if (key.ctrl || (key.meta && !key.escape)) {
+        return;
+      }
+
       if (moving) {
         if (key.return || key.escape || input === ' ') {
           setIsMoving(false);
@@ -303,6 +307,20 @@ export function ItemsEditor({
       if (input === 'a') {
         setIsMoving(false);
         setSubMode('picker');
+        return;
+      }
+
+      // Duplicate selected widget directly below with a fresh unique ID
+      if (input === 'c' && line.length > 0) {
+        const cloned: WidgetConfig = {
+          ...structuredClone(line[safeSelected]),
+          id: createNextWidgetId(allLines),
+        };
+        const insertAt = safeSelected + 1;
+        const next = [...line];
+        next.splice(insertAt, 0, cloned);
+        commitLine(next);
+        setSelectedIndex(insertAt);
         return;
       }
 
@@ -519,7 +537,7 @@ export function ItemsEditor({
         hints={
           moving
             ? '⇅ Moving widget · ↑↓/jk Reorder · Enter/Esc Drop'
-            : '↑↓/jk Select · Enter Move · ←→ Type · a Add · d Del · m Merge · r Raw · e Edit · Esc Back'
+            : '↑↓/jk Select · Enter Move · ←→ Type · a Add · c Copy · d Del · m Merge · r Raw · e Edit · Esc Back'
         }
         width={width}
         compact={tokens.compact}

@@ -262,7 +262,7 @@ describe('ItemsEditor + WidgetPicker (ink-testing-library)', () => {
 
     // While moving, destructive/type-cycling/modal keys MUST be ignored
     const snapshotBeforeBlockedKeys = JSON.stringify(latestConfig.lines[0]);
-    for (const blocked of ['d', '\u001B[C', '\u001B[D', 'a', 'm', 'r', 'e']) {
+    for (const blocked of ['d', '\u001B[C', '\u001B[D', 'a', 'c', 'm', 'r', 'e']) {
       stdin.write(blocked);
       await tick();
     }
@@ -389,6 +389,140 @@ describe('ItemsEditor + WidgetPicker (ink-testing-library)', () => {
     expect(onBack).toHaveBeenCalledTimes(1);
 
     shrinkRender.unmount();
+  });
+
+  it('duplicates selected widget directly below with fresh unique ID on c, selects clone, ignores Ctrl+C and empty lines, and isolates override scope', async () => {
+    const initialConfig: StatuslineConfig = {
+      ...createDefaultConfig(),
+      lines: [
+        [
+          {
+            id: '2',
+            type: 'custom-text',
+            text: 'hello',
+            fg: '#89b4fa',
+            bg: '#313244',
+            bold: true,
+            merge: 'merge',
+            rawValue: true,
+            metadata: { tag: 'v1' },
+          },
+          { id: '5', type: 'model' },
+        ],
+        [{ id: '12', type: 'cwd' }],
+      ],
+    };
+    let latestConfig = structuredClone(initialConfig);
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => structuredClone(initialConfig));
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <ItemsEditor
+            config={cfg}
+            scope="global"
+            lineIndex={0}
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+
+    expect(lastFrame()).toContain('c Copy');
+
+    // Press 'c' on widget 0 -> inserts deep clone directly below (index 1) with ID > max across all lines ('13')
+    stdin.write('c');
+    await tick();
+    expect(latestConfig.lines[0]).toHaveLength(3);
+    expect(latestConfig.lines[0][0].id).toBe('2');
+    expect(latestConfig.lines[0][1]).toEqual({
+      ...latestConfig.lines[0][0],
+      id: '13',
+    });
+    expect(latestConfig.lines[0][1].metadata).not.toBe(latestConfig.lines[0][0].metadata);
+    expect(latestConfig.lines[0][2].id).toBe('5');
+
+    // Selection moved to newly inserted duplicate (index 1): 'r' toggles rawValue ONLY on index 1
+    stdin.write('r');
+    await tick();
+    expect(latestConfig.lines[0][0].rawValue).toBe(true);
+    expect(latestConfig.lines[0][1].rawValue).toBe(false);
+
+    // Pressing 'c' again duplicates index 1 to index 2 with next unique ID ('14')
+    stdin.write('c');
+    await tick();
+    expect(latestConfig.lines[0]).toHaveLength(4);
+    expect(latestConfig.lines[0][2].id).toBe('14');
+    expect(latestConfig.lines[0][2].rawValue).toBe(false);
+
+    // Ctrl+C must NOT trigger duplication
+    stdin.write('\u0003');
+    await tick();
+    expect(latestConfig.lines[0]).toHaveLength(4);
+
+    unmount();
+
+    // Empty line: pressing 'c' is a safe no-op
+    const onEmptyChange = vi.fn();
+    const emptyRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <ItemsEditor
+          config={{ ...createDefaultConfig(), lines: [[]] }}
+          scope="global"
+          lineIndex={0}
+          onChangeConfig={onEmptyChange}
+          onBack={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+    emptyRender.stdin.write('c');
+    await tick();
+    expect(onEmptyChange).not.toHaveBeenCalled();
+    emptyRender.unmount();
+
+    // Override scope ('codex'): duplicating writes only to overrides.codex.lines and leaves Global untouched
+    let overrideConfig = createDefaultConfig();
+    const originalGlobalLen = overrideConfig.lines[0].length;
+    function OverrideHarness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => createDefaultConfig());
+      return (
+        <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+          <ItemsEditor
+            config={cfg}
+            scope="codex"
+            lineIndex={0}
+            onChangeConfig={(next) => {
+              overrideConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+    const overrideRender = render(<OverrideHarness />);
+    await tick();
+    overrideRender.stdin.write('c');
+    await tick();
+    expect(overrideConfig.lines[0]).toHaveLength(originalGlobalLen);
+    expect(overrideConfig.overrides.codex?.lines?.[0]).toHaveLength(originalGlobalLen + 1);
+    expect(overrideConfig.overrides.codex?.lines?.[0][1].type).toBe(
+      overrideConfig.overrides.codex?.lines?.[0][0].type,
+    );
+    expect(overrideConfig.overrides.codex?.lines?.[0][1].id).not.toBe(
+      overrideConfig.overrides.codex?.lines?.[0][0].id,
+    );
+    overrideRender.unmount();
   });
 });
 
