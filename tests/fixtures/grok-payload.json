@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "version": "2.0.7",
+  "cwd": "/Users/dev/projects/xstatusline",
+  "session_id": "grok-sess-8e1f03a4",
+  "session_name": "perf-profiling",
+  "prompt_id": "prompt-21",
+  "transcript_path": "/tmp/grok-updates-8e1f03a4.jsonl",
+  "trigger": "state",
+  "model": {
+    "id": "grok-4.7",
+    "display_name": "Grok 4.7"
+  },
+  "workspace": {
+    "current_dir": "/Users/dev/projects/xstatusline",
+    "repo_root": "/Users/dev/projects/xstatusline",
+    "branch": "feat/multi-harness",
+    "repo": {
+      "host": "github.com",
+      "owner": "dev",
+      "name": "xstatusline"
+    }
+  },
+  "cost": {
+    "total_duration_ms": 1345000,
+    "total_cost_usd": 0.624,
+    "total_api_duration_ms": 198400
+  },
+  "context_window": {
+    "context_window_size": 256000,
+    "context_tokens": 189440,
+    "session_input_tokens": 312800,
+    "session_output_tokens": 41200,
+    "used_percentage": 74,
+    "remaining_percentage": 26,
+    "session_usage": {
+      "input_tokens": 312800,
+      "output_tokens": 41200,
+      "cache_creation_input_tokens": 18400,
+      "cache_read_input_tokens": 142000
+    },
+    "auto_compact_threshold_percent": 85
+  },
+  "effort": {
+    "level": "medium"
+  },
+  "turn": {
+    "started_at_ms": 1796198395800
+  },
+  "worktree": {
+    "name": "perf-wt",
+    "path": "/Users/dev/projects/xstatusline-perf",
+    "branch": "feat/multi-harness",
+    "main_worktree_root": "/Users/dev/projects/xstatusline"
+  }
+}

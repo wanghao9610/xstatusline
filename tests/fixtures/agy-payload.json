@@ -1,0 +1,98 @@
+{
+  "cwd": "/Users/dev/projects/xstatusline",
+  "session_id": "agy-sess-4b2c1d9e",
+  "conversation_id": "conv-77a1f02e-9c44",
+  "conversation_title": "Unified Statusline Engine",
+  "version": "1.5.21",
+  "product": "antigravity-cli",
+  "exceeds_200k_tokens": false,
+  "transcript_path": "/tmp/agy-transcript-4b2c1d9e.jsonl",
+  "model": {
+    "id": "gemini-4-neon",
+    "display_name": "Gemini 4 Neon",
+    "effort": "high"
+  },
+  "workspace": {
+    "current_dir": "/Users/dev/projects/xstatusline",
+    "project_dir": "/Users/dev/projects/xstatusline"
+  },
+  "context_window": {
+    "total_input_tokens": 184200,
+    "total_output_tokens": 28600,
+    "context_window_size": 1000000,
+    "used_percentage": 61.0,
+    "remaining_percentage": 39.0,
+    "current_usage": {
+      "input_tokens": 124000,
+      "output_tokens": 6400,
+      "cache_creation_input_tokens": 46000,
+      "cache_read_input_tokens": 440000
+    }
+  },
+  "cost": {
+    "total_usd": 0.314,
+    "subagent_usd": 0.042,
+    "estimated": false
+  },
+  "quota": {
+    "gemini-5h": {
+      "remaining_fraction": 0.72,
+      "reset_time": "2026-12-02T10:15:00Z",
+      "reset_in_seconds": 8100,
+      "disabled": false
+    },
+    "gemini-weekly": {
+      "remaining_fraction": 0.81,
+      "reset_time": "2026-12-07T00:00:00Z",
+      "reset_in_seconds": 403200,
+      "disabled": false
+    },
+    "ai_credits": {
+      "remaining_amount": 480,
+      "disabled": false
+    }
+  },
+  "banked_resets": {
+    "total_remaining": 2,
+    "claimable_count": 1,
+    "soonest_expire_time": "2026-12-10T00:00:00Z"
+  },
+  "vcs": {
+    "type": "git",
+    "branch": "feat/multi-harness",
+    "dirty": true
+  },
+  "agent": {
+    "name": "antigravity"
+  },
+  "agent_state": "working",
+  "cycle_mode": "auto",
+  "sandbox": {
+    "enabled": true,
+    "allow_network": true
+  },
+  "subagents": [
+    {
+      "name": "qa-bot",
+      "role": "qa",
+      "model": "gemini-4-hydrogen",
+      "status": "running"
+    },
+    {
+      "name": "ui-bot",
+      "role": "ui",
+      "model": "gemini-4-neon",
+      "status": "done"
+    }
+  ],
+  "vim": {
+    "mode": "INSERT"
+  },
+  "plan_tier": "Google AI Pro",
+  "email": "dev@example.com",
+  "artifact_count": 3,
+  "pending_input_count": 0,
+  "tool_confirmation_pending": false,
+  "task_count": 4,
+  "terminal_width": 120
+}

@@ -1,0 +1,348 @@
+import crypto from 'node:crypto';
+import { detectModelFamily } from '../adapters/shared.js';
+import type { NormalizedStatusContext, QuotaBucket } from '../core/types.js';
+import { deepEqual } from '../installers/json-editor.js';
+import { readCacheEntry, writeCache } from './cache.js';
+
+const STARTUP_CACHE_NAMESPACE = 'startup';
+const DEFAULT_STARTUP_CACHE_TTL_MS = 900_000; // 15 minutes
+const MIN_HEARTBEAT_REWRITE_MS = 60_000;
+const MAX_CACHED_MODELS = 10;
+const MAX_QUOTA_SCOPES = 8;
+const ELIGIBLE_HARNESSES = new Set(['claude', 'agy', 'codex']);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeObjectKey(key: string | undefined): key is string {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_KEYS.has(key);
+}
+
+export interface StartupCacheOptions {
+  cacheDir?: string;
+  now?: number;
+  ttlMs?: number;
+}
+
+interface CachedQuotaPair {
+  fiveHour?: QuotaBucket;
+  weekly?: QuotaBucket;
+}
+
+interface StartupCacheRecord {
+  /** Legacy/account-default quota cache (Claude/Codex, or AGY when model family is unknown). */
+  quotas?: CachedQuotaPair;
+  /** Per-scope quota cache (prevents AGY cross-model-family or cross-account quota bleed). */
+  quotasByScope?: Record<string, CachedQuotaPair>;
+  maxTokensByModel?: Record<string, number>;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function getQuotaScopeKey(status: NormalizedStatusContext): string {
+  const email = status.harness.accountEmail?.trim().toLowerCase();
+  const acctSuffix = email
+    ? `:${crypto.createHash('sha256').update(email).digest('hex').slice(0, 8)}`
+    : '';
+  if (status.harness.id === 'agy') {
+    const family =
+      detectModelFamily([status.model?.id, status.model?.displayName].filter(Boolean).join(' ')) ??
+      'default';
+    return `${family}${acctSuffix}`;
+  }
+  return `default${acctSuffix}`;
+}
+
+function upsertScopedQuotas(
+  existing: Record<string, CachedQuotaPair> | undefined,
+  scopeKey: string,
+  pair: CachedQuotaPair,
+): Record<string, CachedQuotaPair> {
+  const next: Record<string, CachedQuotaPair> = {};
+  if (existing) {
+    for (const [k, v] of Object.entries(existing)) {
+      if (isSafeObjectKey(k) && k !== scopeKey && v && (v.fiveHour || v.weekly)) {
+        next[k] = v;
+      }
+    }
+  }
+  if (isSafeObjectKey(scopeKey)) {
+    next[scopeKey] = pair;
+  }
+
+  const keys = Object.keys(next);
+  if (keys.length > MAX_QUOTA_SCOPES) {
+    const overflow = keys.length - MAX_QUOTA_SCOPES;
+    for (let i = 0; i < overflow; i += 1) {
+      delete next[keys[i]!];
+    }
+  }
+  return next;
+}
+
+function isBucketStillValid(bucket: QuotaBucket | undefined, now: number): bucket is QuotaBucket {
+  if (!bucket || !Number.isFinite(bucket.usedPercent)) {
+    return false;
+  }
+  const resetsAt = bucket.resetsAt;
+  if (resetsAt === undefined || resetsAt === null) {
+    return true;
+  }
+  if (typeof resetsAt === 'number') {
+    if (!Number.isFinite(resetsAt) || resetsAt <= 0) {
+      return false;
+    }
+    const targetMs = resetsAt < 10_000_000_000 ? resetsAt * 1_000 : resetsAt;
+    return targetMs > now;
+  }
+  const trimmed = resetsAt.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return parsed > now;
+    }
+  }
+  return true;
+}
+
+function getModelCacheKey(status: NormalizedStatusContext): string | undefined {
+  return status.model?.id?.trim() || status.model?.displayName?.trim() || undefined;
+}
+
+function lookupCachedMaxTokens(
+  map: Record<string, number> | undefined,
+  status: NormalizedStatusContext,
+): number | undefined {
+  if (!map) {
+    return undefined;
+  }
+  const id = status.model?.id?.trim();
+  if (
+    isSafeObjectKey(id) &&
+    Object.prototype.hasOwnProperty.call(map, id) &&
+    typeof map[id] === 'number' &&
+    Number.isFinite(map[id]) &&
+    map[id] > 0
+  ) {
+    return map[id];
+  }
+  const name = status.model?.displayName?.trim();
+  if (
+    isSafeObjectKey(name) &&
+    Object.prototype.hasOwnProperty.call(map, name) &&
+    typeof map[name] === 'number' &&
+    Number.isFinite(map[name]) &&
+    map[name] > 0
+  ) {
+    return map[name];
+  }
+  return undefined;
+}
+
+function upsertModelMaxTokens(
+  existing: Record<string, number> | undefined,
+  modelKey: string,
+  maxTokens: number,
+): Record<string, number> {
+  const next: Record<string, number> = {};
+  if (existing) {
+    for (const [k, v] of Object.entries(existing)) {
+      if (
+        isSafeObjectKey(k) &&
+        k !== modelKey &&
+        typeof v === 'number' &&
+        Number.isFinite(v) &&
+        v > 0
+      ) {
+        next[k] = v;
+      }
+    }
+  }
+  if (isSafeObjectKey(modelKey)) {
+    next[modelKey] = maxTokens;
+  }
+
+  const keys = Object.keys(next);
+  if (keys.length > MAX_CACHED_MODELS) {
+    const overflow = keys.length - MAX_CACHED_MODELS;
+    for (let i = 0; i < overflow; i += 1) {
+      delete next[keys[i]!];
+    }
+  }
+  return next;
+}
+
+/**
+ * Persist and hydrate short-lived startup telemetry (quotas + per-model `contextWindow.maxTokens`)
+ * for Claude Code, AGY, and Codex so turn-0 / startup frame 1 renders stable layout immediately
+ * before async host quota and model metadata finish loading. Never overwrites live data and never throws.
+ */
+export async function enrichStartupCache(
+  status: NormalizedStatusContext,
+  options?: StartupCacheOptions,
+): Promise<NormalizedStatusContext> {
+  try {
+    if (!ELIGIBLE_HARNESSES.has(status.harness.id)) {
+      return status;
+    }
+
+    const now = options?.now ?? Date.now();
+    const ttlMs = options?.ttlMs ?? DEFAULT_STARTUP_CACHE_TTL_MS;
+    const cacheOpts = { cacheDir: options?.cacheDir, now };
+    const cacheKey = `startup-${status.harness.id}`;
+
+    const cachedEntry = readCacheEntry<StartupCacheRecord>(
+      STARTUP_CACHE_NAMESPACE,
+      cacheKey,
+      ttlMs,
+      cacheOpts,
+    );
+    const cached = cachedEntry?.value ?? null;
+    const modelKey = getModelCacheKey(status);
+    const quotaScopeKey = getQuotaScopeKey(status);
+
+    // Read cached quotas for the active model-family / account scope (falling back to
+    // legacy top-level `cached.quotas` only when scope is `'default'`).
+    const scopedCachedQuotas =
+      (cached?.quotasByScope &&
+      isSafeObjectKey(quotaScopeKey) &&
+      Object.prototype.hasOwnProperty.call(cached.quotasByScope, quotaScopeKey)
+        ? cached.quotasByScope[quotaScopeKey]
+        : undefined) ?? (quotaScopeKey === 'default' ? cached?.quotas : undefined);
+
+    const liveFiveHour = status.quotas?.fiveHour;
+    const liveWeekly = status.quotas?.weekly;
+    const liveMaxTokens =
+      status.contextWindow?.maxTokens !== undefined &&
+      Number.isFinite(status.contextWindow.maxTokens) &&
+      status.contextWindow.maxTokens > 0
+        ? status.contextWindow.maxTokens
+        : undefined;
+
+    // 1. Persist any fresh live quotas or model maxTokens (skipping redundant rewrites when
+    //    structurally identical and recently written to avoid disk thrashing on 1Hz MCP polls).
+    if (liveFiveHour || liveWeekly || (liveMaxTokens !== undefined && modelKey)) {
+      const mergedFiveHour =
+        liveFiveHour ??
+        (isBucketStillValid(scopedCachedQuotas?.fiveHour, now)
+          ? scopedCachedQuotas!.fiveHour
+          : undefined);
+      const mergedWeekly =
+        liveWeekly ??
+        (isBucketStillValid(scopedCachedQuotas?.weekly, now)
+          ? scopedCachedQuotas!.weekly
+          : undefined);
+
+      const mergedPair: CachedQuotaPair | undefined =
+        mergedFiveHour || mergedWeekly
+          ? {
+              ...(mergedFiveHour ? { fiveHour: mergedFiveHour } : {}),
+              ...(mergedWeekly ? { weekly: mergedWeekly } : {}),
+            }
+          : undefined;
+
+      const mergedQuotasByScope = mergedPair
+        ? upsertScopedQuotas(cached?.quotasByScope, quotaScopeKey, mergedPair)
+        : cached?.quotasByScope;
+
+      const mergedMaxTokensByModel =
+        liveMaxTokens !== undefined && modelKey
+          ? upsertModelMaxTokens(cached?.maxTokensByModel, modelKey, liveMaxTokens)
+          : cached?.maxTokensByModel;
+
+      const recordToSave: StartupCacheRecord = {
+        ...(quotaScopeKey === 'default' && mergedPair
+          ? { quotas: mergedPair }
+          : cached?.quotas
+            ? { quotas: cached.quotas }
+            : {}),
+        ...(mergedQuotasByScope && Object.keys(mergedQuotasByScope).length > 0
+          ? { quotasByScope: mergedQuotasByScope }
+          : {}),
+        ...(mergedMaxTokensByModel && Object.keys(mergedMaxTokensByModel).length > 0
+          ? { maxTokensByModel: mergedMaxTokensByModel }
+          : {}),
+      };
+
+      const heartbeatIntervalMs = Math.min(MIN_HEARTBEAT_REWRITE_MS, ttlMs / 2);
+      const shouldWrite =
+        !cachedEntry ||
+        !deepEqual(cachedEntry.value, recordToSave) ||
+        now - cachedEntry.createdAt >= heartbeatIntervalMs;
+
+      if (shouldWrite) {
+        writeCache(STARTUP_CACHE_NAMESPACE, cacheKey, recordToSave, ttlMs, cacheOpts);
+      }
+    }
+
+    if (!cached) {
+      return status;
+    }
+
+    // 2. Hydrate missing quotas from valid (unexpired) entries in the matching scope
+    let nextQuotas = status.quotas;
+    const hydratedFiveHour =
+      !liveFiveHour && isBucketStillValid(scopedCachedQuotas?.fiveHour, now)
+        ? scopedCachedQuotas!.fiveHour
+        : undefined;
+    const hydratedWeekly =
+      !liveWeekly && isBucketStillValid(scopedCachedQuotas?.weekly, now)
+        ? scopedCachedQuotas!.weekly
+        : undefined;
+
+    if (hydratedFiveHour || hydratedWeekly) {
+      nextQuotas = {
+        ...(status.quotas ?? {}),
+        ...(hydratedFiveHour ? { fiveHour: hydratedFiveHour } : {}),
+        ...(hydratedWeekly ? { weekly: hydratedWeekly } : {}),
+      };
+    }
+
+    // 3. Hydrate missing contextWindow.maxTokens for the active model
+    let nextContextWindow = status.contextWindow;
+    if (liveMaxTokens === undefined) {
+      const cachedMaxTokens = lookupCachedMaxTokens(cached.maxTokensByModel, status);
+      if (cachedMaxTokens !== undefined) {
+        const existingCw = status.contextWindow;
+        const usedTokens = existingCw?.usedTokens;
+        let usedPercent = existingCw?.usedPercent;
+        if (usedPercent === undefined && usedTokens !== undefined && Number.isFinite(usedTokens)) {
+          usedPercent =
+            usedTokens <= 0
+              ? 0
+              : Math.round((Math.max(0, usedTokens) / cachedMaxTokens) * 1000) / 10;
+        }
+        const remainingPercent =
+          existingCw?.remainingPercent ??
+          (usedPercent !== undefined
+            ? clamp(Math.round((100 - usedPercent) * 10) / 10, 0, 100)
+            : undefined);
+        const usablePercent =
+          existingCw?.usablePercent ??
+          (usedPercent !== undefined
+            ? clamp(Math.round((usedPercent / 80) * 1000) / 10, 0, 100)
+            : undefined);
+
+        nextContextWindow = {
+          ...(existingCw ?? {}),
+          maxTokens: cachedMaxTokens,
+          ...(usedPercent !== undefined ? { usedPercent } : {}),
+          ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+          ...(usablePercent !== undefined ? { usablePercent } : {}),
+        };
+      }
+    }
+
+    if (nextQuotas === status.quotas && nextContextWindow === status.contextWindow) {
+      return status;
+    }
+
+    return {
+      ...status,
+      ...(nextQuotas !== undefined ? { quotas: nextQuotas } : {}),
+      ...(nextContextWindow !== undefined ? { contextWindow: nextContextWindow } : {}),
+    };
+  } catch {
+    return status;
+  }
+}

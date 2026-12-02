@@ -1,0 +1,490 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AGY_CHROME_MARGIN,
+  AGY_HORIZONTAL_INSET,
+  applyAgyChromeMargin,
+  computeAgyHorizontalInset,
+  parseAgyPayload,
+} from '../src/adapters/agy.js';
+import { createDefaultConfig } from '../src/config/defaults.js';
+import { resolveConfigForHarness } from '../src/config/store.js';
+import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
+import { enrichStartupCache } from '../src/enrichers/startup-cache.js';
+import { getIconSet, getTheme } from '../src/render/themes.js';
+import {
+  parseTmuxPaneWidthOutput,
+  probeLiveTerminalWidth,
+  probeTmuxPaneWidth,
+} from '../src/render/width.js';
+import { contextLengthWidget } from '../src/widgets/context.js';
+
+const tempDirs: string[] = [];
+
+function makeTempCacheDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-startup-cache-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('tmux pane width probing (src/render/width.ts)', () => {
+  it('parses valid tmux pane width strings and rejects invalid values', () => {
+    expect(parseTmuxPaneWidthOutput('184\n')).toBe(184);
+    expect(parseTmuxPaneWidthOutput('  96  ')).toBe(96);
+    expect(parseTmuxPaneWidthOutput('')).toBeUndefined();
+    expect(parseTmuxPaneWidthOutput('0')).toBeUndefined();
+    expect(parseTmuxPaneWidthOutput('-12')).toBeUndefined();
+    expect(parseTmuxPaneWidthOutput('120 40')).toBeUndefined();
+    expect(parseTmuxPaneWidthOutput('not-a-number')).toBeUndefined();
+    expect(parseTmuxPaneWidthOutput('99999')).toBeUndefined();
+  });
+
+  it('probes tmux pane width via execFn when TMUX & TMUX_PANE are set and falls back safely', () => {
+    const seenPanes: string[] = [];
+    const width = probeTmuxPaneWidth(
+      { TMUX: '/tmp/tmux-501/default,1234,0', TMUX_PANE: '%12' },
+      (paneId) => {
+        seenPanes.push(paneId);
+        return '172\n';
+      },
+    );
+    expect(width).toBe(172);
+    expect(seenPanes).toEqual(['%12']);
+
+    // Absent TMUX or TMUX_PANE -> never calls execFn
+    let called = false;
+    expect(
+      probeTmuxPaneWidth({ TMUX_PANE: '%12' }, () => {
+        called = true;
+        return '100';
+      }),
+    ).toBeUndefined();
+    expect(
+      probeTmuxPaneWidth({ TMUX: '/tmp/tmux-501/default,1234,0' }, () => {
+        called = true;
+        return '100';
+      }),
+    ).toBeUndefined();
+    expect(called).toBe(false);
+
+    // Malformed TMUX_PANE rejected safely
+    expect(
+      probeTmuxPaneWidth(
+        { TMUX: '/tmp/tmux-501/default,1234,0', TMUX_PANE: '%12;rm -rf /' },
+        () => {
+          called = true;
+          return '100';
+        },
+      ),
+    ).toBeUndefined();
+    expect(called).toBe(false);
+
+    // Timeout / thrown error / invalid output -> undefined (never throws)
+    expect(
+      probeTmuxPaneWidth({ TMUX: '/tmp/tmux', TMUX_PANE: '%3' }, () => {
+        throw new Error('ETIMEDOUT');
+      }),
+    ).toBeUndefined();
+    expect(
+      probeTmuxPaneWidth({ TMUX: '/tmp/tmux', TMUX_PANE: '%3' }, () => 'bad-output'),
+    ).toBeUndefined();
+  });
+
+  it('prioritizes tmux pane width over /dev/tty and falls back cleanly when tmux fails', () => {
+    expect(
+      probeLiveTerminalWidth({
+        platform: 'darwin',
+        probeTmuxPane: () => 154,
+        probeControllingTty: () => 80,
+      }),
+    ).toBe(154);
+
+    expect(
+      probeLiveTerminalWidth({
+        platform: 'darwin',
+        probeTmuxPane: () => {
+          throw new Error('tmux unavailable');
+        },
+        probeControllingTty: () => 118,
+      }),
+    ).toBe(118);
+  });
+});
+
+describe('AGY chrome margin & tmux width guard (src/adapters/agy.ts)', () => {
+  it('uses symmetric AGY_HORIZONTAL_INSET (2 cols each side => AGY_CHROME_MARGIN = 4) with a safe 40-col floor', () => {
+    expect(AGY_HORIZONTAL_INSET).toBe(2);
+    expect(AGY_CHROME_MARGIN).toBe(4);
+    expect(applyAgyChromeMargin(120)).toBe(116);
+    expect(applyAgyChromeMargin(96)).toBe(92);
+    expect(applyAgyChromeMargin(44)).toBe(40);
+    expect(applyAgyChromeMargin(42)).toBe(40);
+    expect(applyAgyChromeMargin(41)).toBe(40);
+    expect(applyAgyChromeMargin(24)).toBe(40);
+
+    expect(computeAgyHorizontalInset(120)).toBe(2);
+    expect(computeAgyHorizontalInset(44)).toBe(2);
+    expect(computeAgyHorizontalInset(43)).toBe(1);
+    expect(computeAgyHorizontalInset(42)).toBe(1);
+    expect(computeAgyHorizontalInset(41)).toBe(0);
+    expect(computeAgyHorizontalInset(40)).toBe(0);
+    expect(computeAgyHorizontalInset(24)).toBe(0);
+  });
+
+  it('preserves explicit options.terminalWidth verbatim without inset, guards tmux stale widths, and applies symmetric 2-col AGY margins', () => {
+    const tmuxEnv = { TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%7' };
+
+    // 1. Explicit options.terminalWidth always preserved verbatim with no inset (TUI previews / --width)
+    const explicit = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 180 },
+      { terminalWidth: 100, env: tmuxEnv, probeTmuxPane: () => 90 },
+    );
+    expect(explicit.terminal.width).toBe(100);
+    expect(explicit.terminal.insetLeft).toBeUndefined();
+
+    // 2. Non-tmux payload terminal_width reserves 2 left + 2 right cols (120 -> 116 inner, insetLeft 2)
+    const nonTmux = parseAgyPayload({ cwd: '/repo', terminal_width: 120 }, { env: {} });
+    expect(nonTmux.terminal.width).toBe(116);
+    expect(nonTmux.terminal.insetLeft).toBe(2);
+
+    // 3. Tmux startup-before-SIGWINCH bug: payload sends 80 while zoomed tmux pane is 184 -> trusts 184 - 4 = 180
+    const stale80 = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 80 },
+      { env: tmuxEnv, probeTmuxPane: () => 184 },
+    );
+    expect(stale80.terminal.width).toBe(180);
+    expect(stale80.terminal.insetLeft).toBe(2);
+
+    // 4. Tmux pre-unzoom stale-oversize bug: payload sends 184 while split tmux pane is 92 -> trusts 92 - 4 = 88
+    const staleOversize = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 184 },
+      { env: tmuxEnv, probeTmuxPane: () => 92 },
+    );
+    expect(staleOversize.terminal.width).toBe(88);
+    expect(staleOversize.terminal.insetLeft).toBe(2);
+
+    // 5. Tmux narrower viewport payload: payload (132 or 138) < tmux pane (140) -> reserves 4 cols symmetrically
+    const preTrimmedInTmux = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 132 },
+      { env: tmuxEnv, probeTmuxPane: () => 140 },
+    );
+    expect(preTrimmedInTmux.terminal.width).toBe(128);
+    expect(preTrimmedInTmux.terminal.insetLeft).toBe(2);
+
+    const exactInnerInTmux = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 138 },
+      { env: tmuxEnv, probeTmuxPane: () => 140 },
+    );
+    expect(exactInnerInTmux.terminal.width).toBe(134);
+    expect(exactInnerInTmux.terminal.insetLeft).toBe(2);
+
+    // 5b. Tmux full pane width: payload equals tmux pane (140) -> 136 inner + 2 left + 2 right
+    const rawOuterInTmux = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 140 },
+      { env: tmuxEnv, probeTmuxPane: () => 140 },
+    );
+    expect(rawOuterInTmux.terminal.width).toBe(136);
+    expect(rawOuterInTmux.terminal.insetLeft).toBe(2);
+
+    // 6. Tmux with missing payload terminal_width -> uses tmux width (150 - 4 = 146)
+    const missingInTmux = parseAgyPayload(
+      { cwd: '/repo' },
+      { env: tmuxEnv, probeTmuxPane: () => 150, detectWidth: () => 120 },
+    );
+    expect(missingInTmux.terminal.width).toBe(146);
+    expect(missingInTmux.terminal.insetLeft).toBe(2);
+
+    // 7. Non-tmux with missing payload terminal_width -> uses detectLiveTerminalWidth fallback (136 - 4 = 132)
+    const missingNonTmux = parseAgyPayload({ cwd: '/repo' }, { env: {}, detectWidth: () => 136 });
+    expect(missingNonTmux.terminal.width).toBe(132);
+    expect(missingNonTmux.terminal.insetLeft).toBe(2);
+
+    // 8. Ultra-narrow panes gracefully shrink/omit inset so output never overflows the 40-col floor
+    const narrow42 = parseAgyPayload({ cwd: '/repo', terminal_width: 42 }, { env: {} });
+    expect(narrow42.terminal.width).toBe(40);
+    expect(narrow42.terminal.insetLeft).toBe(1);
+
+    const narrow40 = parseAgyPayload({ cwd: '/repo', terminal_width: 40 }, { env: {} });
+    expect(narrow40.terminal.width).toBe(40);
+    expect(narrow40.terminal.insetLeft).toBeUndefined();
+  });
+});
+
+describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', () => {
+  const NOW = 1_796_200_000_000;
+
+  function makeBaseStatus(
+    overrides: Partial<NormalizedStatusContext> = {},
+  ): NormalizedStatusContext {
+    return {
+      harness: { id: 'agy', displayName: 'AGY' },
+      session: { id: 'sess-startup' },
+      model: {
+        id: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon (XHigh)',
+        reasoningEffort: 'xhigh',
+      },
+      workspace: { cwd: '/repo' },
+      terminal: { width: 120, colorLevel: 3 },
+      rawPayload: {},
+      ...overrides,
+    };
+  }
+
+  it('persists quotas & per-model maxTokens and hydrates Turn-0 startup frame so context-length renders 0/1.05M', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    // Frame N from previous run: full live quotas + 1.05M context window
+    const liveStatus = makeBaseStatus({
+      contextWindow: {
+        usedTokens: 42_000,
+        maxTokens: 1_050_000,
+        usedPercent: 4,
+        remainingPercent: 96,
+      },
+      quotas: {
+        fiveHour: {
+          label: 'gemini-5h',
+          usedPercent: 28,
+          remainingPercent: 72,
+          resetsAt: NOW + 2 * 3_600_000,
+        },
+        weekly: {
+          label: 'gemini-weekly',
+          usedPercent: 19,
+          remainingPercent: 81,
+          resetsAt: NOW + 4 * 86_400_000,
+        },
+      },
+    });
+
+    const persisted = await enrichStartupCache(liveStatus, { cacheDir, now: NOW });
+    expect(persisted).toEqual(liveStatus);
+
+    // Next session Turn-0 Frame 1: quotas missing, contextWindow missing maxTokens (usedTokens: 0)
+    const turn0Status = makeBaseStatus({
+      contextWindow: { usedTokens: 0 },
+      quotas: undefined,
+    });
+
+    const hydrated = await enrichStartupCache(turn0Status, { cacheDir, now: NOW + 5_000 });
+    expect(hydrated.quotas?.fiveHour?.label).toBe('gemini-5h');
+    expect(hydrated.quotas?.fiveHour?.usedPercent).toBe(28);
+    expect(hydrated.quotas?.weekly?.label).toBe('gemini-weekly');
+    expect(hydrated.quotas?.weekly?.usedPercent).toBe(19);
+    expect(hydrated.contextWindow?.maxTokens).toBe(1_050_000);
+    expect(hydrated.contextWindow?.usedPercent).toBe(0);
+
+    // Verify context-length widget immediately displays "0/1.05M" on Frame 1
+    const config = resolveConfigForHarness(createDefaultConfig(), 'agy');
+    const widgetCtx: WidgetContext = {
+      status: hydrated,
+      config,
+      theme: getTheme(config.theme),
+      icons: getIconSet(config.iconStyle),
+      now: NOW + 5_000,
+    };
+    const seg = await contextLengthWidget.render({ id: 'cl1', type: 'context-length' }, widgetCtx);
+    expect(seg?.text).toBe('0/1.05M');
+
+    // Also hydrates when contextWindow is completely undefined on Frame 1
+    const noCwStatus = makeBaseStatus({ contextWindow: undefined, quotas: undefined });
+    const hydratedNoCw = await enrichStartupCache(noCwStatus, { cacheDir, now: NOW + 6_000 });
+    expect(hydratedNoCw.contextWindow?.maxTokens).toBe(1_050_000);
+    const seg2 = await contextLengthWidget.render(
+      { id: 'cl2', type: 'context-length' },
+      { ...widgetCtx, status: hydratedNoCw },
+    );
+    expect(seg2?.text).toBe('0/1.05M');
+  });
+
+  it('filters expired resetsAt buckets while hydrating unexpired ones, and never overwrites fresh live values', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+        contextWindow: { usedTokens: 50_000, maxTokens: 200_000 },
+        quotas: {
+          fiveHour: {
+            label: '5h',
+            usedPercent: 40,
+            resetsAt: NOW + 30_000, // expires in 30s
+          },
+          weekly: {
+            label: '7d',
+            usedPercent: 25,
+            resetsAt: NOW + 3 * 86_400_000, // still valid in 60s
+          },
+        },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    // 60 seconds later: fiveHour has expired (resetsAt <= now), weekly is still valid!
+    const afterExpiry = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+        contextWindow: undefined,
+        quotas: undefined,
+      }),
+      { cacheDir, now: NOW + 60_000 },
+    );
+    expect(afterExpiry.quotas?.fiveHour).toBeUndefined();
+    expect(afterExpiry.quotas?.weekly?.usedPercent).toBe(25);
+    expect(afterExpiry.contextWindow?.maxTokens).toBe(200_000);
+
+    // Fresh live data MUST NOT be overwritten by cached values
+    const freshLive = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+        contextWindow: { usedTokens: 10_000, maxTokens: 1_000_000, usedPercent: 1 },
+        quotas: {
+          weekly: { label: '7d', usedPercent: 99, resetsAt: NOW + 5 * 86_400_000 },
+        },
+      }),
+      { cacheDir, now: NOW + 65_000 },
+    );
+    expect(freshLive.contextWindow?.maxTokens).toBe(1_000_000);
+    expect(freshLive.quotas?.weekly?.usedPercent).toBe(99);
+  });
+
+  it('caps maxTokensByModel at 10 entries, skips grok/generic harnesses, and respects TTL', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    // Write 12 distinct models -> oldest 2 (m0, m1) should be evicted
+    for (let i = 0; i < 12; i += 1) {
+      await enrichStartupCache(
+        makeBaseStatus({
+          model: { id: `model-${i}`, displayName: `Model ${i}` },
+          contextWindow: { maxTokens: 100_000 + i * 1_000 },
+        }),
+        { cacheDir, now: NOW + i * 100 },
+      );
+    }
+
+    const evicted = await enrichStartupCache(
+      makeBaseStatus({
+        model: { id: 'model-0', displayName: 'Model 0' },
+        contextWindow: undefined,
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    expect(evicted.contextWindow?.maxTokens).toBeUndefined();
+
+    const kept = await enrichStartupCache(
+      makeBaseStatus({
+        model: { id: 'model-11', displayName: 'Model 11' },
+        contextWindow: undefined,
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    expect(kept.contextWindow?.maxTokens).toBe(111_000);
+
+    // Expired TTL (> 15 min) does not hydrate
+    const expiredTtl = await enrichStartupCache(
+      makeBaseStatus({
+        model: { id: 'model-11', displayName: 'Model 11' },
+        contextWindow: undefined,
+      }),
+      { cacheDir, now: NOW + 20 * 60_000 },
+    );
+    expect(expiredTtl.contextWindow?.maxTokens).toBeUndefined();
+
+    // Grok and generic harnesses are skipped cleanly
+    const grokStatus = makeBaseStatus({
+      harness: { id: 'grok', displayName: 'Grok' },
+      contextWindow: { maxTokens: 256_000 },
+    });
+    expect(await enrichStartupCache(grokStatus, { cacheDir, now: NOW })).toBe(grokStatus);
+
+    const genericStatus = makeBaseStatus({
+      harness: { id: 'generic', displayName: 'Generic' },
+      contextWindow: { maxTokens: 128_000 },
+    });
+    expect(await enrichStartupCache(genericStatus, { cacheDir, now: NOW })).toBe(genericStatus);
+  });
+
+  it('isolates AGY startup quotas by model family & account email and skips redundant disk rewrites', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    // Persist Gemini quotas on AGY
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+        contextWindow: { maxTokens: 1_000_000 },
+        quotas: {
+          fiveHour: { label: 'gemini-5h', usedPercent: 30, resetsAt: NOW + 3_600_000 },
+        },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    // Switching to Claude model family on AGY Turn-0 must NOT hydrate Gemini quotas
+    const claudeTurn0 = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+        quotas: undefined,
+      }),
+      { cacheDir, now: NOW + 2_000 },
+    );
+    expect(claudeTurn0.quotas?.fiveHour).toBeUndefined();
+
+    // Switching account email on same model family must NOT hydrate Alice's quotas for Bob
+    const bobTurn0 = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'bob@example.com' },
+        model: { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+        quotas: undefined,
+      }),
+      { cacheDir, now: NOW + 3_000 },
+    );
+    expect(bobTurn0.quotas?.fiveHour).toBeUndefined();
+
+    // Same model family + same account hydrates cleanly
+    const aliceTurn0 = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+        quotas: undefined,
+      }),
+      { cacheDir, now: NOW + 4_000 },
+    );
+    expect(aliceTurn0.quotas?.fiveHour?.label).toBe('gemini-5h');
+
+    // Consecutive identical live frame within heartbeat interval (< 60s) skips redundant disk rewrite
+    const cacheFiles = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.json'));
+    expect(cacheFiles).toHaveLength(1);
+    const cacheFilePath = path.join(cacheDir, cacheFiles[0]!);
+    const beforeContent = fs.readFileSync(cacheFilePath, 'utf8');
+
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+        contextWindow: { maxTokens: 1_000_000 },
+        quotas: {
+          fiveHour: { label: 'gemini-5h', usedPercent: 30, resetsAt: NOW + 3_600_000 },
+        },
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    const afterContent = fs.readFileSync(cacheFilePath, 'utf8');
+    // createdAt timestamp inside JSON envelope stayed unchanged because rewrite was skipped!
+    expect(afterContent).toBe(beforeContent);
+  });
+});

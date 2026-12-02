@@ -1,0 +1,1591 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { agyAdapter, parseAgyPayload } from '../src/adapters/agy.js';
+import { claudeAdapter } from '../src/adapters/claude.js';
+import { applyCodexChromeMargin, codexAdapter } from '../src/adapters/codex.js';
+import { MOCK_RAW_PAYLOADS, getMockStatusContext } from '../src/adapters/fixtures.js';
+import { genericAdapter } from '../src/adapters/generic.js';
+import { grokAdapter } from '../src/adapters/grok.js';
+import {
+  ADAPTER_REGISTRY,
+  getAdapter,
+  listAdapters,
+  parsePayload,
+} from '../src/adapters/registry.js';
+import { detectHarnessFromPayload } from '../src/core/detect.js';
+import { PRIMARY_HARNESS_IDS } from '../src/core/types.js';
+import {
+  clearCache,
+  getDefaultCacheDir,
+  getTempFallbackCacheDir,
+  isSecureCacheDir,
+  readCache,
+  readCacheEntry,
+  writeCache,
+} from '../src/enrichers/cache.js';
+import { enrichGit, parseGitRemoteUrl, probeGitStatus } from '../src/enrichers/git.js';
+import {
+  detectReviewProvider,
+  enrichReview,
+  parseGitHubPrJson,
+  parseGitLabMrJson,
+  parseSshConfigHostMap,
+} from '../src/enrichers/review.js';
+import { enrichStartupCache } from '../src/enrichers/startup-cache.js';
+import { enrichTranscript, resolveTranscriptPath } from '../src/enrichers/transcript.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_DIR = path.join(__dirname, 'fixtures');
+
+function loadFixture(name: string): unknown {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, name), 'utf8'));
+}
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('detectHarnessFromPayload', () => {
+  it('detects all 4 verified harness fixture payloads accurately', () => {
+    expect(detectHarnessFromPayload(loadFixture('claude-payload.json'))).toBe('claude');
+    expect(detectHarnessFromPayload(loadFixture('agy-payload.json'))).toBe('agy');
+    expect(detectHarnessFromPayload(loadFixture('grok-payload.json'))).toBe('grok');
+    expect(detectHarnessFromPayload(loadFixture('codex-state.json'))).toBe('codex');
+  });
+
+  it('disambiguates AGY from Claude even when shared fields are present', () => {
+    expect(
+      detectHarnessFromPayload({
+        session_id: 's1',
+        exceeds_200k_tokens: false,
+        workspace: { current_dir: '/a', project_dir: '/a' },
+        conversation_id: 'conv-1',
+      }),
+    ).toBe('agy');
+
+    expect(
+      detectHarnessFromPayload({
+        session_id: 's1',
+        cost: { total_usd: 0.42 },
+      }),
+    ).toBe('agy');
+
+    expect(
+      detectHarnessFromPayload({
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon', effort: 'high' },
+      }),
+    ).toBe('agy');
+
+    expect(
+      detectHarnessFromPayload({
+        quota: { 'gemini-5h': { remaining_fraction: 0.5 } },
+      }),
+    ).toBe('agy');
+  });
+
+  it('disambiguates Grok from Claude via verified Grok-only keys', () => {
+    expect(
+      detectHarnessFromPayload({
+        session_id: 's1',
+        cost: { total_cost_usd: 0.1, total_duration_ms: 1000 },
+        trigger: 'state',
+      }),
+    ).toBe('grok');
+
+    expect(
+      detectHarnessFromPayload({
+        schema_version: 1,
+        cwd: '/repo',
+      }),
+    ).toBe('grok');
+
+    expect(
+      detectHarnessFromPayload({
+        workspace: { current_dir: '/repo', repo_root: '/repo' },
+      }),
+    ).toBe('grok');
+
+    expect(
+      detectHarnessFromPayload({
+        turn: { started_at_ms: 1796198000000 },
+      }),
+    ).toBe('grok');
+  });
+
+  it('detects minimal Claude payloads and falls back to generic for unknown shapes', () => {
+    expect(
+      detectHarnessFromPayload({
+        session_id: 's1',
+        workspace: { current_dir: '/a', project_dir: '/a' },
+        cost: { total_cost_usd: 0.05 },
+      }),
+    ).toBe('claude');
+
+    expect(detectHarnessFromPayload({})).toBe('generic');
+    expect(detectHarnessFromPayload({ foo: 'bar' })).toBe('generic');
+    expect(detectHarnessFromPayload(null)).toBe('generic');
+    expect(detectHarnessFromPayload('not-an-object')).toBe('generic');
+    expect(detectHarnessFromPayload([1, 2, 3])).toBe('generic');
+  });
+});
+
+describe('ClaudeAdapter', () => {
+  it('parses all verified Claude Code 2.1.334 fields accurately', () => {
+    const raw = loadFixture('claude-payload.json');
+    const ctx = claudeAdapter.parse(raw, { terminalWidth: 100, colorLevel: 3 });
+
+    expect(ctx.harness).toEqual({
+      id: 'claude',
+      displayName: 'Claude',
+      version: '2.1.334',
+    });
+    expect(ctx.session.id).toBe('cc-sess-9f3a81b2');
+    expect(ctx.session.name).toBe('multi-harness-engine');
+    expect(ctx.session.effort).toBe('high');
+    expect(ctx.session.fastMode).toBe(false);
+    expect(ctx.session.vimMode).toBe('NORMAL');
+    expect(ctx.session.durationMs).toBe(814000);
+    expect(ctx.session.transcriptPath).toBe('/tmp/claude-transcript-9f3a81b2.jsonl');
+    expect(ctx.session.agentState).toBeUndefined();
+
+    expect(ctx.model).toEqual({
+      id: 'claude-opus-5-5',
+      displayName: 'Claude Opus 5.5',
+      reasoningEffort: 'high',
+    });
+
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 84000, // 14800 + 9200 + 60000
+      maxTokens: 200000,
+      usedPercent: 42,
+      remainingPercent: 58,
+      usablePercent: 52.5,
+    });
+
+    expect(ctx.tokens).toEqual({
+      input: 118400,
+      output: 19250,
+      cachedRead: 60000,
+      cachedWrite: 9200,
+      total: 137650,
+      turnInput: 14800,
+      turnOutput: 3120,
+      turnCachedRead: 60000,
+      turnCachedWrite: 9200,
+    });
+    expect(ctx.session.apiDurationMs).toBe(146200);
+    expect(ctx.session.outputStyle).toBe('default');
+    expect(ctx.session.thinkingEnabled).toBe(true);
+    expect(ctx.session.exceeds200k).toBe(false);
+    expect(ctx.promptCache).toEqual({
+      hitRatio: 0.928,
+      warm: true,
+      ttlSeconds: 300,
+      expiresAt: 1796198700 * 1000,
+      requests: 14,
+      misses: 1,
+      recacheTokensIfCold: 69200,
+    });
+    expect(ctx.speed).toEqual({
+      outputTokPerSec: 131.67,
+      inputTokPerSec: 809.85,
+      totalTokPerSec: 941.52,
+      source: 'api-duration',
+    });
+
+    expect(ctx.cost).toEqual({
+      totalUsd: 0.4825,
+      linesAdded: 142,
+      linesRemoved: 38,
+    });
+
+    // Unix seconds converted to epoch ms + rolling windowSeconds
+    expect(ctx.quotas?.fiveHour).toEqual({
+      label: '5h',
+      usedPercent: 36.5,
+      remainingPercent: 63.5,
+      resetsAt: 1796205600 * 1000,
+      windowSeconds: 18_000,
+    });
+    expect(ctx.quotas?.weekly).toEqual({
+      label: '7d',
+      usedPercent: 24,
+      remainingPercent: 76,
+      resetsAt: 1796544000 * 1000,
+      windowSeconds: 604_800,
+    });
+    expect(ctx.quotas?.extra?.spend_limit?.usedPercent).toBe(18.2);
+
+    expect(ctx.workspace).toEqual({
+      cwd: '/Users/dev/projects/xstatusline',
+      projectDir: '/Users/dev/projects/xstatusline',
+    });
+    expect(ctx.vcs).toEqual({
+      type: 'git',
+      branch: 'feat/multi-harness',
+      worktree: 'feat-statusline',
+      remoteHost: 'github.com',
+      remoteOwner: 'dev',
+      remoteRepo: 'xstatusline',
+      pr: {
+        number: 142,
+        url: 'https://github.com/dev/xstatusline/pull/142',
+        reviewState: 'APPROVED',
+      },
+    });
+    expect(ctx.terminal).toEqual({ width: 100, colorLevel: 3 });
+  });
+
+  it('computes additive promptCache fallback and guards speed < 500ms on Claude', () => {
+    const ctx = claudeAdapter.parse({
+      cwd: '/tmp',
+      cost: { total_api_duration_ms: 400 },
+      context_window: {
+        total_input_tokens: 10_000,
+        total_output_tokens: 2_000,
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 8_000,
+          cache_creation_input_tokens: 1_000,
+        },
+      },
+    });
+    // Additive: 8000 / (1000 + 8000 + 1000) = 0.8
+    expect(ctx.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+    // apiDurationMs < 500ms -> speed omitted
+    expect(ctx.speed).toBeUndefined();
+  });
+
+  it('handles null current_usage and null used_percentage gracefully', () => {
+    const ctx = claudeAdapter.parse({
+      cwd: '/tmp',
+      context_window: {
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        context_window_size: 200000,
+        current_usage: null,
+        used_percentage: null,
+        remaining_percentage: null,
+      },
+    });
+    expect(ctx.contextWindow?.maxTokens).toBe(200000);
+    expect(ctx.contextWindow?.usedTokens).toBeUndefined();
+    expect(ctx.contextWindow?.usedPercent).toBeUndefined();
+  });
+});
+
+describe('AgyAdapter', () => {
+  it('parses all verified Antigravity CLI 1.5.21 fields accurately', () => {
+    const raw = loadFixture('agy-payload.json');
+    const ctx = parseAgyPayload(raw, { colorLevel: 3, env: {} });
+
+    expect(ctx.harness).toEqual({
+      id: 'agy',
+      displayName: 'AGY',
+      version: '1.5.21',
+      planTier: 'Google AI Pro',
+      accountEmail: 'dev@example.com',
+    });
+    expect(ctx.session.id).toBe('agy-sess-4b2c1d9e');
+    expect(ctx.session.name).toBe('Unified Statusline Engine');
+    expect(ctx.session.agentState).toBe('working');
+    expect(ctx.session.effort).toBe('high');
+    expect(ctx.session.vimMode).toBe('INSERT');
+
+    expect(ctx.model).toEqual({
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon',
+      reasoningEffort: 'high',
+    });
+
+    expect(ctx.cost).toEqual({
+      totalUsd: 0.314,
+      subagentUsd: 0.042,
+      estimated: false,
+    });
+    expect(ctx.session.cycleMode).toBe('auto');
+    expect(ctx.session.toolConfirmationPending).toBe(false);
+    expect(ctx.session.pendingInputCount).toBe(0);
+    expect(ctx.session.exceeds200k).toBe(false);
+    // AGY additive cache ratio: 440000 / (124000 + 440000 + 46000) = 440000 / 610000
+    expect(ctx.promptCache?.hitRatio).toBeCloseTo(440000 / 610000, 5);
+    expect(ctx.sandbox).toEqual({ enabled: true, allowNetwork: true });
+    expect(ctx.agents).toEqual({
+      activeName: 'antigravity',
+      subagents: [
+        { name: 'qa-bot', role: 'qa', model: 'gemini-4-hydrogen', status: 'running' },
+        { name: 'ui-bot', role: 'ui', model: 'gemini-4-neon', status: 'done' },
+      ],
+      backgroundTasks: 4,
+      artifacts: 3,
+    });
+
+    // remaining_fraction 0.72 -> usedPercent 28, remainingPercent 72
+    expect(ctx.quotas?.fiveHour).toEqual({
+      label: 'gemini-5h',
+      usedPercent: 28,
+      remainingPercent: 72,
+      resetsAt: Date.parse('2026-12-02T10:15:00Z'),
+      windowSeconds: 18_000,
+    });
+    expect(ctx.quotas?.weekly).toEqual({
+      label: 'gemini-weekly',
+      usedPercent: 19,
+      remainingPercent: 81,
+      resetsAt: Date.parse('2026-12-07T00:00:00Z'),
+      windowSeconds: 604_800,
+    });
+    expect(ctx.quotas?.credits).toEqual({ remaining: 480 });
+    expect(ctx.quotas?.bankedResets).toEqual({
+      totalRemaining: 2,
+      claimableCount: 1,
+      soonestExpireAt: Date.parse('2026-12-10T00:00:00Z'),
+    });
+
+    expect(ctx.vcs).toEqual({
+      type: 'git',
+      branch: 'feat/multi-harness',
+      worktree: undefined,
+      dirty: true,
+    });
+    // Reserves symmetric 2-col left + 2-col right horizontal inset on payload terminal_width when options.terminalWidth is omitted
+    expect(ctx.terminal.width).toBe(116);
+    expect(ctx.terminal.insetLeft).toBe(2);
+  });
+
+  it('converts reset_in_seconds, skips disabled buckets, and prefers active model-family quota', () => {
+    const now = 1_796_200_000_000;
+    const ctx = parsePayload(
+      {
+        cwd: '/tmp',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        quota: {
+          disabled_bucket: { remaining_fraction: 0.1, disabled: true },
+          'claude-5h': { remaining_fraction: 0.9, reset_in_seconds: 3600 },
+          'gemini-4-neon': { remaining_fraction: 0.35, reset_in_seconds: 3600 },
+          'gpt-weekly': { remaining_fraction: 0.95, reset_in_seconds: 300_000 },
+          'gemini-weekly': { remaining_fraction: 0.55, reset_in_seconds: 300_000 },
+          g1_credits: { remaining_amount: 120 },
+        },
+        vcs: { type: 'jj', branch: 'my-change', client: 'ws-1', dirty: false },
+        terminal_width: 90,
+      },
+      { harness: 'agy', now, terminalWidth: 80 },
+    );
+
+    // Matches gemini family (+100) over claude/gpt buckets
+    expect(ctx.quotas?.fiveHour).toEqual({
+      label: 'gemini-4-neon',
+      usedPercent: 65,
+      remainingPercent: 35,
+      resetsAt: now + 3_600_000,
+      windowSeconds: 18_000,
+    });
+    expect(ctx.quotas?.weekly?.label).toBe('gemini-weekly');
+    expect(ctx.quotas?.weekly?.usedPercent).toBe(45);
+    expect(ctx.quotas?.credits).toEqual({ remaining: 120 });
+    expect(ctx.quotas?.extra?.disabled_bucket).toBeUndefined();
+    expect(ctx.vcs).toEqual({
+      type: 'jj',
+      branch: 'my-change',
+      worktree: 'ws-1',
+      dirty: false,
+    });
+    // Explicit options.terminalWidth takes priority over payload terminal_width
+    expect(ctx.terminal.width).toBe(80);
+  });
+
+  it('normalizes AGY effort to lowercase from both model.effort and parenthesized model.display_name', () => {
+    const withBoth = parseAgyPayload(
+      {
+        cwd: '/tmp',
+        model: {
+          id: 'Gemini 4 Neon (XHigh)',
+          display_name: 'Gemini 4 Neon (XHigh)',
+          effort: 'XHigh',
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(withBoth.model).toEqual({
+      id: 'Gemini 4 Neon (XHigh)',
+      displayName: 'Gemini 4 Neon',
+      reasoningEffort: 'xhigh',
+    });
+    expect(withBoth.session.effort).toBe('xhigh');
+
+    const embeddedOnly = parseAgyPayload(
+      {
+        cwd: '/tmp',
+        model: {
+          id: 'Claude Opus 5.5 (Medium)',
+          display_name: 'Claude Opus 5.5 (Medium)',
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(embeddedOnly.model).toEqual({
+      id: 'Claude Opus 5.5 (Medium)',
+      displayName: 'Claude Opus 5.5',
+      reasoningEffort: 'medium',
+    });
+    expect(embeddedOnly.session.effort).toBe('medium');
+
+    const explicitOnlyUpper = parseAgyPayload(
+      {
+        cwd: '/tmp',
+        model: {
+          id: 'gemini-4-neon',
+          display_name: 'Gemini 4 Neon',
+          effort: 'HIGH',
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(explicitOnlyUpper.model).toEqual({
+      id: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon',
+      reasoningEffort: 'high',
+    });
+    expect(explicitOnlyUpper.session.effort).toBe('high');
+
+    const nonEffortSuffix = parseAgyPayload(
+      {
+        cwd: '/tmp',
+        model: {
+          id: 'gemini-4-neon-preview',
+          display_name: 'Gemini 4 Neon (Preview)',
+          effort: 'High',
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(nonEffortSuffix.model).toEqual({
+      id: 'gemini-4-neon-preview',
+      displayName: 'Gemini 4 Neon (Preview)',
+      reasoningEffort: 'high',
+    });
+
+    const multiParens = parseAgyPayload(
+      {
+        cwd: '/tmp',
+        model: {
+          id: 'claude-opus-5-5-1m',
+          display_name: 'Claude Opus 5.5 (1M) (Max)',
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(multiParens.model).toEqual({
+      id: 'claude-opus-5-5-1m',
+      displayName: 'Claude Opus 5.5 (1M)',
+      reasoningEffort: 'max',
+    });
+    expect(multiParens.session.effort).toBe('max');
+  });
+});
+
+describe('GrokAdapter', () => {
+  it('parses all verified Grok CLI 2.0.7 fields and computes turnDurationMs', () => {
+    const raw = loadFixture('grok-payload.json');
+    const now = 1_796_198_400_000; // 4200ms after turn.started_at_ms (1796198395800)
+    const ctx = parsePayload(raw, { now, terminalWidth: 110, colorLevel: 2 });
+
+    expect(ctx.harness).toEqual({
+      id: 'grok',
+      displayName: 'Grok',
+      version: '2.0.7',
+    });
+    expect(ctx.session.id).toBe('grok-sess-8e1f03a4');
+    expect(ctx.session.name).toBe('perf-profiling');
+    expect(ctx.session.effort).toBe('medium');
+    expect(ctx.session.durationMs).toBe(1345000);
+    expect(ctx.session.turnDurationMs).toBe(4200);
+
+    expect(ctx.model).toEqual({
+      id: 'grok-4.7',
+      displayName: 'Grok 4.7',
+      reasoningEffort: 'medium',
+    });
+
+    // usablePercent normalized against auto_compact_threshold_percent (85): 74 / 85 * 100 = 87.1
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 189440,
+      maxTokens: 256000,
+      usedPercent: 74,
+      remainingPercent: 26,
+      usablePercent: 87.1,
+    });
+
+    expect(ctx.tokens).toEqual({
+      input: 312800,
+      output: 41200,
+      cachedRead: 142000,
+      cachedWrite: 18400,
+      total: 354000,
+    });
+
+    expect(ctx.cost).toEqual({ totalUsd: 0.624 });
+    expect(ctx.session.apiDurationMs).toBe(198400);
+    // Grok speed from cost.total_api_duration_ms
+    expect(ctx.speed).toEqual({
+      outputTokPerSec: 207.66,
+      inputTokPerSec: 1576.61,
+      totalTokPerSec: 1784.27,
+      source: 'api-duration',
+    });
+    // Grok inclusive session_usage (312800 < 312800 + 142000 + 18400 -> denom = 312800)
+    expect(ctx.promptCache?.hitRatio).toBeCloseTo(142000 / 312800, 5);
+    expect(ctx.workspace).toEqual({
+      cwd: '/Users/dev/projects/xstatusline',
+      projectDir: '/Users/dev/projects/xstatusline',
+    });
+    expect(ctx.vcs).toEqual({
+      type: 'git',
+      branch: 'feat/multi-harness',
+      worktree: 'perf-wt',
+      remoteHost: 'github.com',
+      remoteOwner: 'dev',
+      remoteRepo: 'xstatusline',
+    });
+  });
+
+  it('clamps future turn.started_at_ms to 0 and leaves turnDurationMs undefined between turns', () => {
+    const futureCtx = parsePayload(
+      { trigger: 'state', cwd: '/repo', turn: { started_at_ms: 2_000_000_000_000 } },
+      { now: 1_900_000_000_000 },
+    );
+    expect(futureCtx.session.turnDurationMs).toBe(0);
+
+    const idleCtx = grokAdapter.parse({ trigger: 'refresh_interval', cwd: '/repo' });
+    expect(idleCtx.session.turnDurationMs).toBeUndefined();
+  });
+});
+
+describe('CodexAdapter', () => {
+  it('parses all verified Codex 0.173.0 StatuslineState fields accurately', () => {
+    const raw = loadFixture('codex-state.json');
+    const ctx = codexAdapter.parse(raw, { terminalWidth: 120, colorLevel: 3 });
+
+    expect(ctx.harness).toEqual({
+      id: 'codex',
+      displayName: 'Codex',
+      version: '0.173.0',
+      planTier: 'Pro',
+    });
+    expect(ctx.session).toEqual({
+      id: 'thr_0196f8b2a1c4',
+      name: 'Codex MCP Footer',
+      agentState: 'thinking',
+      effort: 'xhigh',
+      fastMode: undefined,
+      cycleMode: 'on-request',
+    });
+    expect(ctx.model).toEqual({
+      id: 'gpt-6.2-sol',
+      displayName: 'GPT-6.2-Sol',
+      reasoningEffort: 'xhigh',
+    });
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 110000,
+      maxTokens: 200000,
+      usedPercent: 55,
+      remainingPercent: 45,
+      usablePercent: 68.8,
+    });
+    expect(ctx.tokens).toEqual({
+      input: 225400,
+      output: 27900,
+      cachedRead: 134000,
+      cachedWrite: 12800,
+      total: 253300,
+    });
+    // CRITICAL: Codex `total_input_tokens` is INCLUSIVE (134000 / 225400, NOT additive!)
+    expect(ctx.promptCache?.hitRatio).toBeCloseTo(134000 / 225400, 5);
+    expect(ctx.speed).toBeUndefined();
+    expect(ctx.cost).toEqual({ totalUsd: 0.295 });
+    expect(ctx.sandbox).toEqual({
+      enabled: true,
+      allowNetwork: false,
+      profileName: 'Workspace Write',
+    });
+    expect(ctx.quotas?.fiveHour).toEqual({
+      label: '5h',
+      usedPercent: 48,
+      remainingPercent: 52,
+      resetsAt: 1796209200 * 1000,
+      windowSeconds: 18_000,
+    });
+    expect(ctx.quotas?.weekly).toEqual({
+      label: '7d',
+      usedPercent: 31,
+      remainingPercent: 69,
+      resetsAt: 1796630400 * 1000,
+      windowSeconds: 604_800,
+    });
+    expect(ctx.quotas?.credits).toEqual({ used: 42 });
+    expect(ctx.workspace).toEqual({ cwd: '/Users/dev/projects/xstatusline' });
+  });
+
+  it('preserves Codex rate limit used_percent exceeding 100', () => {
+    const ctx = codexAdapter.parse({
+      app: { cli_version: '0.173.0', display_mode: 'standard' },
+      account: {
+        rate_limits: [
+          {
+            limit_id: 'main',
+            limit_name: null,
+            primary_limit: { used_percent: 115, window_minutes: 300, resets_at: 1796209200 },
+            secondary_limit: null,
+          },
+        ],
+      },
+      thread: { id: 't1', name: null, workspace: { cwd: '/tmp' } },
+    });
+
+    expect(ctx.quotas?.fiveHour?.usedPercent).toBe(115);
+    expect(ctx.quotas?.fiveHour?.remainingPercent).toBe(0);
+  });
+});
+
+describe('Adapter Registry, GenericAdapter & Fixtures', () => {
+  it('registers all 5 adapters and parses JSON strings safely', () => {
+    expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual([
+      'agy',
+      'claude',
+      'codex',
+      'generic',
+      'grok',
+    ]);
+    expect(listAdapters()).toHaveLength(5);
+    expect(getAdapter('agy')).toBe(agyAdapter);
+    expect(getAdapter('generic')).toBe(genericAdapter);
+
+    const parsedFromStr = parsePayload(JSON.stringify({ model: 'custom-llm', cwd: '/work' }));
+    expect(parsedFromStr.harness.id).toBe('generic');
+    expect(parsedFromStr.model?.displayName).toBe('custom-llm');
+    expect(parsedFromStr.workspace.cwd).toBe('/work');
+
+    // Malformed JSON never throws
+    const bad = parsePayload('{invalid json');
+    expect(bad.harness.id).toBe('generic');
+    expect(bad.workspace.cwd).toBe('');
+  });
+
+  it('provides rich mock raw payloads and status contexts for all 4 primary harnesses', () => {
+    for (const harnessId of PRIMARY_HARNESS_IDS) {
+      expect(MOCK_RAW_PAYLOADS[harnessId]).toBeDefined();
+      expect(detectHarnessFromPayload(MOCK_RAW_PAYLOADS[harnessId])).toBe(harnessId);
+
+      const ctx = getMockStatusContext(harnessId, { terminalWidth: 100, colorLevel: 3 });
+      expect(ctx.harness.id).toBe(harnessId);
+      expect(ctx.model?.displayName).toBeTruthy();
+      expect(ctx.contextWindow?.usedPercent).toBeGreaterThan(0);
+      expect(ctx.vcs?.branch).toBeTruthy();
+      expect(ctx.terminal).toEqual({ width: 100, colorLevel: 3 });
+    }
+    expect(getMockStatusContext('grok').session.turnDurationMs).toBeGreaterThan(0);
+    expect(getMockStatusContext('agy').session.agentState).toBe('working');
+    expect(getMockStatusContext('codex').session.agentState).toBe('thinking');
+  });
+});
+
+describe('Enrichers (cache, git, transcript)', () => {
+  it('reads/writes atomic TTL cache entries and expires stale entries', () => {
+    const cacheDir = createTempDir('xsl-cache-test-');
+    writeCache('git', '/repo/a', { branch: 'main' }, 2000, { cacheDir, now: 10_000 });
+    expect(readCache('git', '/repo/a', 2000, { cacheDir, now: 11_500 })).toEqual({
+      branch: 'main',
+    });
+    expect(readCache('git', '/repo/a', 2000, { cacheDir, now: 12_500 })).toBeNull();
+
+    clearCache('git', { cacheDir });
+    expect(readCache('git', '/repo/a', 2000, { cacheDir, now: 10_500 })).toBeNull();
+  });
+
+  it('enriches real temporary git repository status without overwriting native fields', async () => {
+    const repoDir = createTempDir('xsl-git-test-');
+    const cacheDir = createTempDir('xsl-git-cache-');
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'line1\nline2\n', 'utf8');
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    // Create staged, unstaged, and untracked changes
+    fs.writeFileSync(path.join(repoDir, 'staged.txt'), 'hello\nworld\n', 'utf8');
+    execFileSync('git', ['add', 'staged.txt'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'line1\nchanged\nline3\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'new\n', 'utf8');
+
+    const baseCtx = parsePayload({ cwd: repoDir }, { harness: 'claude' });
+    const enriched = await enrichGit(baseCtx, { timeoutMs: 2000, cacheTtlMs: 5000, cacheDir });
+
+    expect(enriched.vcs?.type).toBe('git');
+    expect(enriched.vcs?.branch).toBe('main');
+    expect(enriched.vcs?.dirty).toBe(true);
+    expect(enriched.vcs?.staged).toBe(1);
+    expect(enriched.vcs?.unstaged).toBe(1);
+    expect(enriched.vcs?.untracked).toBe(1);
+    expect(enriched.vcs?.insertions).toBeGreaterThanOrEqual(3);
+    expect(enriched.vcs?.deletions).toBeGreaterThanOrEqual(1);
+
+    // Preserves native branch when already present
+    const withNativeBranch = {
+      ...baseCtx,
+      vcs: { type: 'git' as const, branch: 'native-branch', dirty: false },
+    };
+    const merged = await enrichGit(withNativeBranch, {
+      timeoutMs: 2000,
+      cacheTtlMs: 5000,
+      cacheDir,
+    });
+    expect(merged.vcs?.branch).toBe('native-branch');
+    expect(merged.vcs?.dirty).toBe(false);
+    expect(merged.vcs?.staged).toBe(1);
+
+    // Preserves jj VCS untouched without overwriting with git
+    const jjCtx = {
+      ...baseCtx,
+      vcs: { type: 'jj' as const, branch: 'jj-bookmark', dirty: false },
+    };
+    expect(await enrichGit(jjCtx, { timeoutMs: 2000, cacheDir })).toEqual(jjCtx);
+
+    // Linked git worktree detection
+    const wtDir = path.join(createTempDir('xsl-git-wt-parent-'), 'linked-wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    const wtProbed = await probeGitStatus(wtDir, { timeoutMs: 2000, cacheTtlMs: 0, cacheDir });
+    expect(wtProbed?.branch).toBe('wt-branch');
+    expect(wtProbed?.worktree).toBe('linked-wt');
+
+    // Non-git directory gracefully returns original context
+    const nonGitDir = createTempDir('xsl-nongit-test-');
+    expect(await probeGitStatus(nonGitDir, { timeoutMs: 2000, cacheDir })).toBeNull();
+    const nonGitCtx = parsePayload({ cwd: nonGitDir }, { harness: 'claude' });
+    expect(await enrichGit(nonGitCtx, { timeoutMs: 2000, cacheDir })).toEqual(nonGitCtx);
+  });
+
+  it('enriches missing tokens and duration from transcript JSONL tail safely', async () => {
+    const dir = createTempDir('xsl-transcript-test-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+
+    const records = [
+      JSON.stringify({
+        timestamp: '2026-12-02T01:00:00.000Z',
+        type: 'user',
+        content: 'start',
+      }),
+      // Padding filler lines to exceed small maxTailBytes so head+tail reading is tested
+      ...Array.from({ length: 40 }, (_, i) =>
+        JSON.stringify({
+          timestamp: `2026-12-02T01:00:${String(i + 1).padStart(2, '0')}.000Z`,
+          note: 'x'.repeat(200),
+        }),
+      ),
+      'not valid json line',
+      JSON.stringify({
+        timestamp: '2026-12-02T01:05:00.000Z',
+        message: {
+          id: 'msg-1',
+          usage: {
+            input_tokens: 1200,
+            output_tokens: 450,
+            cache_read_input_tokens: 8000,
+            cache_creation_input_tokens: 1000,
+          },
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-02T01:10:00.000Z',
+        message: {
+          id: 'msg-2',
+          usage: {
+            input_tokens: 1800,
+            output_tokens: 550,
+            cache_read_input_tokens: 10000,
+            cache_creation_input_tokens: 200,
+          },
+        },
+      }),
+    ];
+    fs.writeFileSync(transcriptPath, `${records.join('\n')}\n`, 'utf8');
+
+    const baseCtx = parsePayload(
+      {
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: { context_window_size: 200000 },
+      },
+      { harness: 'claude' },
+    );
+
+    const enriched = await enrichTranscript(baseCtx, { maxTailBytes: 2048 });
+    expect(enriched.session.durationMs).toBe(10 * 60 * 1000);
+    expect(enriched.tokens).toEqual({
+      input: 3000,
+      output: 1000,
+      cachedRead: 18000,
+      cachedWrite: 1200,
+      total: 4000,
+    });
+    // Latest assistant context window: 1800 + 10000 + 200 = 12000
+    expect(enriched.contextWindow?.usedTokens).toBe(12000);
+    expect(enriched.contextWindow?.usedPercent).toBe(6);
+
+    // Does not overwrite native duration or token fields when already present
+    const nativeCtx = {
+      ...baseCtx,
+      session: { ...baseCtx.session, durationMs: 99_000 },
+      tokens: { input: 500, output: 100, cachedRead: 200, cachedWrite: 50, total: 600 },
+      contextWindow: { usedTokens: 750, maxTokens: 200000, usedPercent: 0.4 },
+    };
+    const untouched = await enrichTranscript(nativeCtx, { maxTailBytes: 2048 });
+    expect(untouched).toEqual(nativeCtx);
+
+    // Missing transcript file never throws
+    const missingCtx = parsePayload(
+      { cwd: dir, transcript_path: path.join(dir, 'does-not-exist.jsonl') },
+      { harness: 'claude' },
+    );
+    expect(await enrichTranscript(missingCtx)).toEqual(missingCtx);
+  });
+
+  it('parses git remote URLs, exposes sha and remote origin in probeGitStatus', async () => {
+    expect(parseGitRemoteUrl('https://github.com/dev/xstatusline.git')).toEqual({
+      host: 'github.com',
+      owner: 'dev',
+      repo: 'xstatusline',
+    });
+    expect(parseGitRemoteUrl('git@gitlab.com:org/sub/my-repo.git')).toEqual({
+      host: 'gitlab.com',
+      owner: 'org/sub',
+      repo: 'my-repo',
+    });
+    expect(parseGitRemoteUrl('ssh://git@github.com:22/dev/repo')).toEqual({
+      host: 'github.com',
+      owner: 'dev',
+      repo: 'repo',
+    });
+
+    const repoDir = createTempDir('xsl-git-remote-');
+    const cacheDir = createTempDir('xsl-git-remote-cache-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:dev/xstatusline.git'], {
+      cwd: repoDir,
+    });
+    fs.writeFileSync(path.join(repoDir, 'f.txt'), 'hi\n', 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const probed = await probeGitStatus(repoDir, { timeoutMs: 2000, cacheDir });
+    expect(probed?.sha).toMatch(/^[0-9a-f]{7}$/);
+    expect(probed?.conflicts).toBe(0);
+    expect(probed?.remoteHost).toBe('github.com');
+    expect(probed?.remoteOwner).toBe('dev');
+    expect(probed?.remoteRepo).toBe('xstatusline');
+  });
+
+  it('resolves AGY legacy brain transcript paths and computes active-turn speed, turns, and compactions', async () => {
+    const fakeHome = createTempDir('xsl-agy-home-');
+    const convId = 'conv-abc-123';
+    const actualPath = path.join(
+      fakeHome,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    fs.mkdirSync(path.dirname(actualPath), { recursive: true });
+
+    const lines = [
+      JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-02T01:00:00.000Z' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T01:00:05.000Z',
+        input_tokens: 20_000,
+        output_tokens: 500,
+        cache_read_tokens: 80_000,
+        cache_write_tokens: 0,
+      }),
+      // Tiny <1% glitch call should NOT count as compaction
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T01:00:06.000Z',
+        input_tokens: 200,
+        output_tokens: 50,
+      }),
+      JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-02T01:01:00.000Z' }),
+      // >40% context drop (100k -> 30k) counts as 1 compaction, explicit duration_ms = 4000
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T01:01:04.000Z',
+        duration_ms: 4000,
+        input_tokens: 10_000,
+        output_tokens: 450,
+        cache_read_tokens: 20_000,
+      }),
+    ];
+    fs.writeFileSync(actualPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const legacyPayloadPath = path.join(
+      fakeHome,
+      '.gemini',
+      'antigravity',
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    expect(resolveTranscriptPath(legacyPayloadPath, { homeDir: fakeHome })).toBe(actualPath);
+
+    const agyCtx = parsePayload(
+      {
+        cwd: '/repo',
+        conversation_id: convId,
+        transcript_path: legacyPayloadPath,
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+      },
+      { harness: 'agy' },
+    );
+
+    const enriched = await enrichTranscript(agyCtx, { homeDir: fakeHome });
+    expect(enriched.session.turnCount).toBe(2);
+    expect(enriched.session.compactionCount).toBe(1);
+    expect(enriched.speed?.source).toBe('transcript');
+    // activeDuration = 5000 + 1000 + 4000 = 10000ms (10s), measuredOutput = 500 + 50 + 450 = 1000 => 100 tok/s
+    expect(enriched.speed?.outputTokPerSec).toBe(100);
+    expect(enriched.session.apiDurationMs).toBe(10_000);
+  });
+
+  it('enriches PR/MR status via review enricher with SSH alias resolution and pos/neg TTL cache', async () => {
+    const sshMap = parseSshConfigHostMap(`
+      Host gh-work
+        HostName github.com
+      Host gl-corp
+        HostName gitlab.corp.example
+    `);
+    expect(sshMap.get('gh-work')).toBe('github.com');
+    expect(sshMap.get('gl-corp')).toBe('gitlab.corp.example');
+
+    expect(
+      parseGitHubPrJson(
+        JSON.stringify({
+          number: 88,
+          title: 'Add widgets v2',
+          url: 'https://github.com/dev/xstatusline/pull/88',
+          isDraft: false,
+          reviewDecision: 'APPROVED',
+        }),
+      ),
+    ).toEqual({
+      number: 88,
+      title: 'Add widgets v2',
+      url: 'https://github.com/dev/xstatusline/pull/88',
+      isDraft: false,
+      reviewState: 'APPROVED',
+    });
+
+    expect(
+      parseGitLabMrJson(
+        JSON.stringify({
+          iid: 19,
+          title: 'WIP: MR',
+          web_url: 'https://gitlab.com/org/repo/-/merge_requests/19',
+          draft: true,
+          state: 'opened',
+        }),
+      ),
+    ).toEqual({
+      number: 19,
+      title: 'WIP: MR',
+      url: 'https://gitlab.com/org/repo/-/merge_requests/19',
+      isDraft: true,
+      reviewState: 'OPENED',
+    });
+
+    const cacheDir = createTempDir('xsl-review-cache-');
+    let execCalls = 0;
+    const baseCtx = parsePayload({ cwd: '/repo' }, { harness: 'agy' });
+    const ctxWithGit = {
+      ...baseCtx,
+      vcs: {
+        type: 'git' as const,
+        branch: 'feat/pr-test',
+        remoteHost: 'gh-work',
+        remoteOwner: 'dev',
+        remoteRepo: 'xstatusline',
+      },
+    };
+
+    const sshConfigContent = 'Host gh-work\n  HostName github.com\n';
+    const enriched1 = await enrichReview(ctxWithGit, {
+      cacheDir,
+      now: 100_000,
+      sshConfigContent,
+      execCommand: async (cmd) => {
+        execCalls += 1;
+        expect(cmd).toBe('gh');
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 142,
+            url: 'https://github.com/dev/xstatusline/pull/142',
+            reviewDecision: 'APPROVED',
+            isDraft: false,
+          }),
+        };
+      },
+    });
+    expect(execCalls).toBe(1);
+    expect(enriched1.vcs?.pr?.number).toBe(142);
+
+    // Within 60s positive TTL -> served from cache without calling execCommand again
+    const enriched2 = await enrichReview(ctxWithGit, {
+      cacheDir,
+      now: 145_000,
+      sshConfigContent,
+      execCommand: async () => {
+        execCalls += 1;
+        return { ok: false, stdout: '' };
+      },
+    });
+    expect(execCalls).toBe(1);
+    expect(enriched2.vcs?.pr?.number).toBe(142);
+
+    // Negative lookup cached for 15s TTL
+    const missCtx = {
+      ...ctxWithGit,
+      vcs: { ...ctxWithGit.vcs, branch: 'feat/no-pr' },
+    };
+    let missCalls = 0;
+    await enrichReview(missCtx, {
+      cacheDir,
+      now: 200_000,
+      sshConfigContent,
+      execCommand: async () => {
+        missCalls += 1;
+        return { ok: false, stdout: '' };
+      },
+    });
+    expect(missCalls).toBe(1);
+    // 10s later -> cached negative hit
+    await enrichReview(missCtx, {
+      cacheDir,
+      now: 210_000,
+      sshConfigContent,
+      execCommand: async () => {
+        missCalls += 1;
+        return { ok: false, stdout: '' };
+      },
+    });
+    expect(missCalls).toBe(1);
+    // 20s later (> 15s negative TTL) -> retries
+    await enrichReview(missCtx, {
+      cacheDir,
+      now: 220_000,
+      sshConfigContent,
+      execCommand: async () => {
+        missCalls += 1;
+        return { ok: false, stdout: '' };
+      },
+    });
+    expect(missCalls).toBe(2);
+  });
+
+  it('covers Phase 2 adapter edge cases: AGY product/env/mixed-credits, remaining-only context, Grok additive cache, Codex multi-limits & no-TTY-probe, generic tokens/cost', () => {
+    // AGY minimal product detection
+    expect(
+      detectHarnessFromPayload({
+        product: 'antigravity-cli',
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon' },
+      }),
+    ).toBe('agy');
+
+    // AGY respects options.env for NO_COLOR and preserves 5h bucket carrying both remaining_fraction + remaining_amount
+    const agyMixed = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        context_window: { context_window_size: 200_000, remaining_percentage: 70 },
+        quota: {
+          'gemini-5h': {
+            remaining_fraction: 0.6,
+            remaining_amount: 40,
+            reset_time: '2026-12-02T12:00:00Z',
+          },
+          'unparseable-weekly': {
+            remaining_fraction: 0.5,
+            reset_time: 'next monday',
+          },
+        },
+      },
+      { now: Date.parse('2026-12-02T10:00:00Z'), env: { NO_COLOR: '1' }, terminalWidth: 100 },
+    );
+    expect(agyMixed.terminal.colorLevel).toBe(0);
+    expect(agyMixed.contextWindow?.usedPercent).toBe(30);
+    expect(agyMixed.contextWindow?.usedTokens).toBe(60_000);
+    expect(agyMixed.quotas?.fiveHour?.label).toBe('gemini-5h');
+    expect(agyMixed.quotas?.fiveHour?.remainingAmount).toBe(40);
+    expect(agyMixed.quotas?.weekly?.resetsAt).toBe('next monday');
+
+    // Claude & Grok worktree.path basename extraction + remaining_percentage -> usedTokens derivation
+    const claudeDerived = claudeAdapter.parse({
+      cwd: '/repo',
+      context_window: { context_window_size: 100_000, remaining_percentage: 60 },
+      worktree: { path: '/Users/dev/worktrees/feat-auth/' },
+    });
+    expect(claudeDerived.contextWindow?.usedPercent).toBe(40);
+    expect(claudeDerived.contextWindow?.usedTokens).toBe(40_000);
+    expect(claudeDerived.vcs?.worktree).toBe('feat-auth');
+
+    // Grok additive session_usage without session_input_tokens must NOT report bogus 100%
+    const grokAdditive = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      worktree: { path: 'C:\\worktrees\\perf-wt\\' },
+      context_window: {
+        context_window_size: 100_000,
+        remaining_percentage: 75,
+        session_input_tokens: -5, // invalid negative ignored
+        session_usage: {
+          input_tokens: 10_000,
+          output_tokens: 1_000,
+          cache_read_input_tokens: 90_000,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    });
+    expect(grokAdditive.tokens?.input).toBe(10_000);
+    expect(grokAdditive.promptCache?.hitRatio).toBeCloseTo(0.9, 5);
+    expect(grokAdditive.contextWindow?.usedTokens).toBe(25_000);
+    expect(grokAdditive.vcs?.worktree).toBe('perf-wt');
+
+    // Codex: multi rate_limits prefers active model/default, window_minutes <= 0 keeps fallback label,
+    // fastMode, danger-full-access sandbox=false, and skips TTY probing when terminalWidth omitted
+    const codexMulti = codexAdapter.parse(
+      {
+        app: { cli_version: '0.173.0' },
+        account: {
+          rate_limits: [
+            {
+              limit_id: 'other-model',
+              limit_name: 'Other',
+              primary_limit: { used_percent: 99, window_minutes: 300 },
+            },
+            {
+              limit_id: 'gpt-6.2-sol',
+              limit_name: 'GPT-6.2-Sol',
+              primary_limit: { used_percent: 22, window_minutes: 0 },
+              secondary_limit: { used_percent: 11, window_minutes: 10080 },
+            },
+          ],
+        },
+        thread: {
+          id: 'thr_fast',
+          model: { id: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', service_tier: 'fast' },
+          workspace: { cwd: '/tmp' },
+          permissions: { type: 'danger-full-access', display_name: 'Full Access' },
+        },
+      },
+      { env: { FORCE_COLOR: '2' } },
+    );
+    expect(codexMulti.quotas?.fiveHour?.usedPercent).toBe(22);
+    expect(codexMulti.quotas?.fiveHour?.label).toBe('GPT-6.2-Sol');
+    expect(codexMulti.quotas?.weekly?.usedPercent).toBe(11);
+    expect(codexMulti.session.fastMode).toBe(true);
+    expect(codexMulti.sandbox).toEqual({ enabled: false, profileName: 'Full Access' });
+    expect(codexMulti.terminal.width).toBe(applyCodexChromeMargin(120));
+    expect(applyCodexChromeMargin(129)).toBe(124);
+    expect(applyCodexChromeMargin(30)).toBe(40);
+    expect(codexMulti.terminal.colorLevel).toBe(2);
+
+    // Generic adapter parses object model, tokens, lines-only cost, worktree, and ignores empty vcs {}
+    const genCtx = genericAdapter.parse(
+      {
+        harness_name: 'MyCLI',
+        model: { id: 'm1', name: 'My Model', effort: 'high' },
+        context_window: { max_tokens: 100_000, remaining_percentage: 80 },
+        tokens: { input: 5000, output: 1200, cachedRead: 3000 },
+        cost: { total_lines_added: 12, total_lines_removed: 4 },
+        vcs: {},
+        cwd: '/work',
+      },
+      { env: { TERM: 'dumb' }, terminalWidth: 90 },
+    );
+    expect(genCtx.harness.displayName).toBe('MyCLI');
+    expect(genCtx.model).toEqual({ id: 'm1', displayName: 'My Model', reasoningEffort: 'high' });
+    expect(genCtx.contextWindow?.usedTokens).toBe(20_000);
+    expect(genCtx.tokens).toEqual({
+      input: 5000,
+      output: 1200,
+      cachedRead: 3000,
+      cachedWrite: undefined,
+      total: 6200,
+    });
+    expect(genCtx.cost).toEqual({ linesAdded: 12, linesRemoved: 4 });
+    expect(genCtx.vcs).toBeUndefined();
+    expect(genCtx.terminal.colorLevel).toBe(0);
+  });
+
+  it('handles transcript cache preservation, streaming dedup speed, pendingZeroDtStep, bare AGY dir, and traversal guard', async () => {
+    const fakeHome = createTempDir('xsl-transcript-edge-');
+    const convId = 'conv-edge-99';
+    const agyLog = path.join(
+      fakeHome,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      convId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    fs.mkdirSync(path.dirname(agyLog), { recursive: true });
+
+    // 1. AGY transcript WITHOUT cache_read_tokens must NOT clobber live promptCache.hitRatio to 0
+    // 2. Same-timestamp USER_INPUT + PLANNER_RESPONSE followed by second PLANNER_RESPONSE must NOT double-count dt
+    fs.writeFileSync(
+      agyLog,
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-02T02:00:00.000Z' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-02T02:00:00.000Z',
+          input_tokens: 1000,
+          output_tokens: 200,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-02T02:00:02.000Z',
+          input_tokens: 1000,
+          output_tokens: 300,
+        }),
+        JSON.stringify({ type: 'TOOL_RESULT', created_at: '2026-12-02T02:00:04.000Z' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Bare directory path (no trailing slash) must resolve per JSDoc
+    const bareLegacyDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', convId);
+    expect(resolveTranscriptPath(bareLegacyDir, { homeDir: fakeHome })).toBe(agyLog);
+    // Traversal ID rejected
+    expect(
+      resolveTranscriptPath(undefined, { conversationId: '../etc', homeDir: fakeHome }),
+    ).toBeNull();
+
+    const agyLive = parseAgyPayload(
+      {
+        cwd: '/repo',
+        conversation_id: convId,
+        transcript_path: bareLegacyDir,
+        context_window: {
+          context_window_size: 100_000,
+          current_usage: { input_tokens: 2000, cache_read_input_tokens: 8000, output_tokens: 100 },
+        },
+      },
+      { terminalWidth: 100 },
+    );
+    expect(agyLive.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    const enrichedAgy = await enrichTranscript(agyLive, { homeDir: fakeHome, needSpeed: true });
+    // Live 80% cache hit ratio preserved instead of overwritten to 0
+    expect(enrichedAgy.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+    // Interval [00:00..00:02] (2s, 200 out) + [00:02..00:04] (2s, 300 out) = 4s total, 500 out -> 125 tok/s (NOT double-counted 6s!)
+    expect(enrichedAgy.session.apiDurationMs).toBe(4_000);
+    expect(enrichedAgy.speed?.outputTokPerSec).toBe(125);
+
+    // When all fields present and needSpeed: false, AGY skips transcript read
+    const completeAgy = {
+      ...enrichedAgy,
+      speed: undefined,
+    };
+    const skipped = await enrichTranscript(completeAgy, {
+      homeDir: fakeHome,
+      needSpeed: false,
+      needTurns: false,
+      needSessionCache: false,
+    });
+    expect(skipped.speed).toBeUndefined();
+
+    // 3. Claude streaming duplicate message.id chunks must NOT double-count tokens in speed
+    const claudeLog = path.join(fakeHome, 'claude-stream.jsonl');
+    fs.writeFileSync(
+      claudeLog,
+      [
+        JSON.stringify({ type: 'user', timestamp: '2026-12-02T03:00:00.000Z' }),
+        JSON.stringify({
+          timestamp: '2026-12-02T03:00:01.000Z',
+          message: { id: 'msg-stream-1', usage: { input_tokens: 1000, output_tokens: 100 } },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-02T03:00:02.000Z',
+          message: { id: 'msg-stream-1', usage: { input_tokens: 1000, output_tokens: 250 } },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-02T03:00:03.000Z',
+          message: { id: 'msg-stream-1', usage: { input_tokens: 1000, output_tokens: 300 } },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const claudeStreamCtx = claudeAdapter.parse({
+      cwd: fakeHome,
+      transcript_path: claudeLog,
+    });
+    const enrichedStream = await enrichTranscript(claudeStreamCtx, { needSpeed: true });
+    // Cumulative output is 300 over 3s = 100 tok/s (NOT (100+250+300)/3 = 216.67 tok/s)
+    expect(enrichedStream.tokens?.output).toBe(300);
+    expect(enrichedStream.speed?.outputTokPerSec).toBe(100);
+  });
+
+  it('handles cache scoping, unborn/detached git repos, upstream remote fallback, and GitLab/GHE/closed PR review', async () => {
+    // User-private cache dir resolution, symlink/mode guards, 0o600 files & .tmp safety
+    expect(getDefaultCacheDir({ HOME: '/Users/alice' })).toBe(
+      path.join(path.resolve('/Users/alice'), '.cache', 'xstatusline'),
+    );
+    expect(
+      getDefaultCacheDir({ HOME: '/Users/alice', XDG_CACHE_HOME: '/tmp/custom-xdg-cache' }),
+    ).toBe(path.join(path.resolve('/tmp/custom-xdg-cache'), 'xstatusline'));
+    expect(getTempFallbackCacheDir()).toMatch(/xstatusline-cache-[a-zA-Z0-9_-]+$/);
+
+    const cacheDir = createTempDir('xsl-cache-meta-');
+    writeCache('ns', 'k1', { ok: true }, 5000, { cacheDir, now: 10_000 });
+    fs.writeFileSync(path.join(cacheDir, '.tmp-in-flight.tmp'), '{}', 'utf8');
+    const entry = readCacheEntry<{ ok: boolean }>('ns', 'k1', 5000, { cacheDir, now: 11_000 });
+    expect(entry).toEqual({ createdAt: 10_000, expiresAt: 15_000, value: { ok: true } });
+
+    if (process.platform !== 'win32') {
+      const jsonFiles = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.json'));
+      expect(jsonFiles).toHaveLength(1);
+      expect(fs.statSync(path.join(cacheDir, jsonFiles[0]!)).mode & 0o777).toBe(0o600);
+
+      // Symlinked cache dir and group/world-accessible temp dir are rejected by isSecureCacheDir
+      const symLinkPath = path.join(createTempDir('xsl-cache-sym-'), 'link');
+      fs.symlinkSync(cacheDir, symLinkPath);
+      expect(isSecureCacheDir(symLinkPath, { requirePrivateMode: true })).toBe(false);
+
+      const wideDir = createTempDir('xsl-cache-wide-');
+      fs.chmodSync(wideDir, 0o755);
+      expect(isSecureCacheDir(wideDir, { requirePrivateMode: true })).toBe(false);
+      fs.chmodSync(wideDir, 0o700);
+      expect(isSecureCacheDir(wideDir, { requirePrivateMode: true })).toBe(true);
+    }
+
+    clearCache(undefined, { cacheDir });
+    expect(fs.existsSync(path.join(cacheDir, '.tmp-in-flight.tmp'))).toBe(true);
+
+    // Reject Windows local drive paths in parseGitRemoteUrl
+    expect(parseGitRemoteUrl('C:\\Users\\dev\\repo')).toBeNull();
+    expect(parseGitRemoteUrl('D:/work/repo.git')).toBeNull();
+
+    // Unborn HEAD (no commits yet) + staged file diff stat fallback + non-origin upstream remote fallback
+    const unbornDir = createTempDir('xsl-git-unborn-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unbornDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: unbornDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: unbornDir });
+    fs.writeFileSync(path.join(unbornDir, 'init.txt'), 'a\nb\nc\n', 'utf8');
+    execFileSync('git', ['add', 'init.txt'], { cwd: unbornDir });
+    const unbornProbed = await probeGitStatus(unbornDir, {
+      timeoutMs: 2000,
+      cacheTtlMs: 0,
+      cacheDir,
+    });
+    expect(unbornProbed?.branch).toBe('main');
+    expect(unbornProbed?.staged).toBe(1);
+    expect(unbornProbed?.insertions).toBe(3);
+
+    // Detached HEAD uses 7-char sha as branch
+    execFileSync('git', ['commit', '-m', 'first'], { cwd: unbornDir, stdio: 'ignore' });
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: unbornDir,
+      encoding: 'utf8',
+    }).trim();
+    execFileSync('git', ['checkout', '--detach', headSha], { cwd: unbornDir, stdio: 'ignore' });
+    const detachedProbed = await probeGitStatus(unbornDir, {
+      timeoutMs: 2000,
+      cacheTtlMs: 0,
+      cacheDir,
+    });
+    expect(detachedProbed?.branch).toBe(headSha.slice(0, 7));
+    expect(detachedProbed?.sha).toBe(headSha.slice(0, 7));
+
+    // Review enricher: closed/merged PRs & MRs are filtered out; approved GitLab MR & self-hosted GITLAB_HOST & GHE GH_HOST
+    expect(
+      parseGitHubPrJson(
+        JSON.stringify({ number: 9, url: 'https://github.com/a/b/pull/9', state: 'MERGED' }),
+      ),
+    ).toBeNull();
+    expect(
+      parseGitLabMrJson(
+        JSON.stringify({
+          iid: 5,
+          web_url: 'https://gitlab.com/a/b/-/merge_requests/5',
+          state: 'closed',
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseGitLabMrJson(
+        JSON.stringify({
+          iid: 7,
+          web_url: 'https://gitlab.com/a/b/-/merge_requests/7',
+          state: 'opened',
+          approved: true,
+        }),
+      )?.reviewState,
+    ).toBe('APPROVED');
+
+    // Match block resets active Host aliases in SSH config
+    const matchMap = parseSshConfigHostMap(`
+      Host gh-first
+        HostName github.com
+      Match host *.internal
+        HostName ignored.example.com
+    `);
+    expect(matchMap.get('gh-first')).toBe('github.com');
+    expect(matchMap.size).toBe(1);
+
+    // Unlisted lookalike/self-hosted hosts are blocked by default (prevents SSRF / env token leak)
+    expect(detectReviewProvider('github.com')).toBe('github');
+    expect(detectReviewProvider('gitlab.com')).toBe('gitlab');
+    expect(detectReviewProvider('github.attacker.example')).toBe('unknown');
+    expect(detectReviewProvider('gitlab.corp.example')).toBe('unknown');
+    expect(detectReviewProvider('-github.com')).toBe('unknown');
+    expect(detectReviewProvider('gitlab.corp.example', ['gitlab.corp.example'])).toBe('gitlab');
+    expect(detectReviewProvider('code.internal', ['github:code.internal'])).toBe('github');
+
+    const baseCtx = parsePayload({ cwd: '/repo' }, { harness: 'agy' });
+    let blockedSelfHostedCalls = 0;
+    await enrichReview(
+      {
+        ...baseCtx,
+        vcs: {
+          type: 'git',
+          branch: 'feat/gl',
+          remoteHost: 'gitlab.corp.example',
+          remoteOwner: 'g',
+          remoteRepo: 'r',
+        },
+      },
+      {
+        cacheDir,
+        now: 300_000,
+        sshConfigContent: '',
+        env: {},
+        execCommand: async () => {
+          blockedSelfHostedCalls += 1;
+          return { ok: false, stdout: '' };
+        },
+      },
+    );
+    expect(blockedSelfHostedCalls).toBe(0);
+
+    // Explicitly allowlisted self-hosted GitLab via XSTATUSLINE_REVIEW_HOSTS passes GITLAB_HOST
+    let seenCmd = '';
+    let seenGitLabHost: string | undefined;
+    const glEnriched = await enrichReview(
+      {
+        ...baseCtx,
+        vcs: {
+          type: 'git',
+          branch: 'feat/gl',
+          remoteHost: 'gitlab.corp.example',
+          remoteOwner: 'g',
+          remoteRepo: 'r',
+        },
+      },
+      {
+        cacheDir,
+        now: 300_000,
+        sshConfigContent: '',
+        env: { XSTATUSLINE_REVIEW_HOSTS: 'gitlab.corp.example' },
+        execCommand: async (cmd, _args, opts) => {
+          seenCmd = cmd;
+          seenGitLabHost = opts.env.GITLAB_HOST;
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              iid: 12,
+              web_url: 'https://gitlab.corp.example/g/r/-/merge_requests/12',
+              state: 'opened',
+            }),
+          };
+        },
+      },
+    );
+    expect(seenCmd).toBe('glab');
+    expect(seenGitLabHost).toBe('gitlab.corp.example');
+    expect(glEnriched.vcs?.pr?.number).toBe(12);
+
+    // Unsafe hostnames (shell chars, leading hyphen) are rejected without calling execCommand
+    let calledUnsafe = false;
+    for (const badHost of ['github.com;evil', '-github.com', '.gitlab.com']) {
+      await enrichReview(
+        {
+          ...baseCtx,
+          vcs: { type: 'git', branch: 'main', remoteHost: badHost },
+        },
+        {
+          cacheDir,
+          now: 300_000,
+          sshConfigContent: '',
+          env: {},
+          execCommand: async () => {
+            calledUnsafe = true;
+            return { ok: false, stdout: '' };
+          },
+        },
+      );
+    }
+    expect(calledUnsafe).toBe(false);
+
+    // Startup cache ignores prototype-pollution keys (__proto__, constructor, prototype)
+    const protoCacheDir = createTempDir('xsl-startup-proto-');
+    const protoStatus = parsePayload(
+      {
+        session_id: 's-proto',
+        model: { id: '__proto__', display_name: 'constructor' },
+        context_window: { context_window_size: 200_000 },
+        output_style: { name: 'default' },
+      },
+      { harness: 'claude' },
+    );
+    await enrichStartupCache(protoStatus, { cacheDir: protoCacheDir, now: 500_000 });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    const hydratedProto = await enrichStartupCache(
+      { ...protoStatus, contextWindow: undefined },
+      { cacheDir: protoCacheDir, now: 501_000 },
+    );
+    expect(hydratedProto.contextWindow).toBeUndefined();
+  });
+});

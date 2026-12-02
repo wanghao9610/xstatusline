@@ -1,0 +1,100 @@
+{
+  "session_id": "cc-sess-9f3a81b2",
+  "session_name": "multi-harness-engine",
+  "transcript_path": "/tmp/claude-transcript-9f3a81b2.jsonl",
+  "cwd": "/Users/dev/projects/xstatusline",
+  "version": "2.1.334",
+  "output_style": {
+    "name": "default"
+  },
+  "exceeds_200k_tokens": false,
+  "fast_mode": false,
+  "thinking": {
+    "enabled": true
+  },
+  "model": {
+    "id": "claude-opus-5-5",
+    "display_name": "Claude Opus 5.5"
+  },
+  "workspace": {
+    "current_dir": "/Users/dev/projects/xstatusline",
+    "project_dir": "/Users/dev/projects/xstatusline",
+    "added_dirs": [],
+    "repo": {
+      "host": "github.com",
+      "owner": "dev",
+      "name": "xstatusline"
+    }
+  },
+  "cost": {
+    "total_cost_usd": 0.4825,
+    "total_duration_ms": 814000,
+    "total_api_duration_ms": 146200,
+    "total_lines_added": 142,
+    "total_lines_removed": 38
+  },
+  "context_window": {
+    "total_input_tokens": 118400,
+    "total_output_tokens": 19250,
+    "context_window_size": 200000,
+    "current_usage": {
+      "input_tokens": 14800,
+      "output_tokens": 3120,
+      "cache_creation_input_tokens": 9200,
+      "cache_read_input_tokens": 60000
+    },
+    "used_percentage": 42,
+    "remaining_percentage": 58
+  },
+  "effort": {
+    "level": "high"
+  },
+  "rate_limits": {
+    "five_hour": {
+      "used_percentage": 36.5,
+      "resets_at": 1796205600
+    },
+    "seven_day": {
+      "used_percentage": 24.0,
+      "resets_at": 1796544000
+    },
+    "spend_limit": {
+      "used_percentage": 18.2,
+      "resets_at": 1798761600,
+      "used_usd": 18.2,
+      "limit_usd": 100,
+      "period": "monthly"
+    }
+  },
+  "prompt_cache": {
+    "warm": true,
+    "caching_observed": true,
+    "ttl": 300,
+    "expires_at": 1796198700,
+    "requests": 14,
+    "misses": 1,
+    "expected_rebuilds": 0,
+    "hit_ratio": 0.928,
+    "cache_write_tokens": 9200,
+    "miss_recache_tokens": 0,
+    "last_miss_at": null,
+    "last_miss_cause": null,
+    "miss_causes": {},
+    "recache_tokens_if_cold": 69200
+  },
+  "vim": {
+    "mode": "NORMAL"
+  },
+  "pr": {
+    "number": 142,
+    "url": "https://github.com/dev/xstatusline/pull/142",
+    "review_state": "APPROVED"
+  },
+  "worktree": {
+    "name": "feat-statusline",
+    "path": "/Users/dev/projects/xstatusline-wt",
+    "branch": "feat/multi-harness",
+    "original_cwd": "/Users/dev/projects/xstatusline",
+    "original_branch": "main"
+  }
+}

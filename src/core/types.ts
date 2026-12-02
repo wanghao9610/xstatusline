@@ -1,0 +1,331 @@
+import type { StatuslineConfig, WidgetConfig, WidgetType } from '../config/schema.js';
+import type { RenderedSegment } from '../render/ir.js';
+import type { IconSet, ThemePalette } from '../render/themes.js';
+
+export const HARNESS_IDS = ['claude', 'agy', 'grok', 'codex', 'generic'] as const;
+export type HarnessId = (typeof HARNESS_IDS)[number];
+
+export const PRIMARY_HARNESS_IDS = ['claude', 'agy', 'grok', 'codex'] as const;
+export type PrimaryHarnessId = (typeof PRIMARY_HARNESS_IDS)[number];
+
+export type HarnessProtocol = 'stdin-ansi' | 'mcp-ui-tree';
+export type HarnessCommandMode = 'global' | 'npx' | 'local';
+
+export interface QuotaBucket {
+  label?: string;
+  /** Usage percentage (typically 0..100, though Codex overage limits may exceed 100). */
+  usedPercent: number;
+  /** Optional remaining percentage 0..100. */
+  remainingPercent?: number;
+  /** Reset timestamp (epoch ms) or formatted reset string. */
+  resetsAt?: number | string;
+  /** Rolling quota window length in seconds (e.g. 18000 for 5h, 604800 for 7d). */
+  windowSeconds?: number;
+  /** Remaining discrete credit/quota amount (e.g. AGY `remaining_amount`). */
+  remainingAmount?: number;
+}
+
+export interface BankedResetsInfo {
+  totalRemaining: number;
+  claimableCount: number;
+  /** Soonest expiration timestamp (epoch ms). */
+  soonestExpireAt?: number;
+}
+
+export interface CreditsInfo {
+  remaining?: number;
+  used?: number;
+}
+
+export interface PromptCacheInfo {
+  /**
+   * Cache hit ratio in [0, 1], computed using each harness's canonical denominator:
+   * - Claude & AGY: additive (`cacheRead / (input + cacheRead + cacheWrite)`) or native `prompt_cache.hit_ratio`
+   * - Codex: inclusive (`cacheRead / total_input_tokens`)
+   * - Grok: inclusive when `baseInput >= cacheRead + cacheWrite`, additive otherwise
+   */
+  hitRatio?: number;
+  warm?: boolean;
+  ttlSeconds?: number;
+  /** Expiration timestamp (epoch ms). */
+  expiresAt?: number;
+  requests?: number;
+  misses?: number;
+  recacheTokensIfCold?: number;
+}
+
+export interface TokenSpeedInfo {
+  outputTokPerSec?: number;
+  inputTokPerSec?: number;
+  totalTokPerSec?: number;
+  source?: 'api-duration' | 'transcript' | 'mcp-delta' | 'session-delta';
+}
+
+export interface SubagentSummary {
+  name: string;
+  role?: string;
+  model?: string;
+  status: string;
+}
+
+export interface AgentsInfo {
+  /** Active named agent/persona (retained for JSON debug output & future widgets). */
+  activeName?: string;
+  subagents?: SubagentSummary[];
+  /** Active background task count (retained for JSON debug output & future widgets). */
+  backgroundTasks?: number;
+  /** Session artifact count (retained for JSON debug output & future widgets). */
+  artifacts?: number;
+}
+
+export interface SandboxInfo {
+  enabled: boolean;
+  allowNetwork?: boolean;
+  profileName?: string;
+}
+
+export interface PullRequestInfo {
+  number: number;
+  url: string;
+  reviewState?: string;
+  isDraft?: boolean;
+  title?: string;
+}
+
+export interface NormalizedStatusContext {
+  harness: {
+    id: HarnessId;
+    displayName: string;
+    version?: string;
+    planTier?: string;
+    accountEmail?: string;
+  };
+  session: {
+    id?: string;
+    name?: string;
+    agentState?: 'idle' | 'thinking' | 'working' | 'tool_use' | string;
+    effort?: string;
+    fastMode?: boolean;
+    vimMode?: string;
+    durationMs?: number;
+    turnDurationMs?: number;
+    transcriptPath?: string;
+    apiDurationMs?: number;
+    outputStyle?: string;
+    thinkingEnabled?: boolean;
+    cycleMode?: string;
+    toolConfirmationPending?: boolean;
+    /** Queued user input count from host harness (retained for JSON output & future widgets). */
+    pendingInputCount?: number;
+    turnCount?: number;
+    compactionCount?: number;
+    /** Host-reported 200k-token threshold flag (retained for JSON output & future widgets). */
+    exceeds200k?: boolean;
+  };
+  model?: {
+    id?: string;
+    displayName: string;
+    reasoningEffort?: string;
+  };
+  contextWindow?: {
+    usedTokens?: number;
+    maxTokens?: number;
+    usedPercent?: number;
+    remainingPercent?: number;
+    usablePercent?: number;
+  };
+  tokens?: {
+    input?: number;
+    output?: number;
+    /**
+     * Prompt cache read tokens. Note scope varies by harness payload:
+     * turn-scoped (`current_usage`) on Claude & AGY; session-cumulative on Grok & Codex.
+     */
+    cachedRead?: number;
+    /**
+     * Prompt cache write/creation tokens.
+     * Turn-scoped (`current_usage`) on Claude & AGY; session-cumulative on Grok & Codex.
+     */
+    cachedWrite?: number;
+    total?: number;
+    turnInput?: number;
+    turnOutput?: number;
+    turnCachedRead?: number;
+    turnCachedWrite?: number;
+  };
+  promptCache?: PromptCacheInfo;
+  speed?: TokenSpeedInfo;
+  cost?: {
+    totalUsd?: number;
+    linesAdded?: number;
+    linesRemoved?: number;
+    subagentUsd?: number;
+    estimated?: boolean;
+  };
+  quotas?: {
+    fiveHour?: QuotaBucket;
+    weekly?: QuotaBucket;
+    /** Additional named buckets (e.g. `spend_limit`, `on-demand`, per-model limits; retained for JSON output & future widgets). */
+    extra?: Record<string, QuotaBucket>;
+    bankedResets?: BankedResetsInfo;
+    credits?: CreditsInfo;
+  };
+  agents?: AgentsInfo;
+  sandbox?: SandboxInfo;
+  workspace: {
+    cwd: string;
+    projectDir?: string;
+  };
+  vcs?: {
+    type: 'git' | 'jj';
+    branch?: string;
+    worktree?: string;
+    dirty?: boolean;
+    staged?: number;
+    unstaged?: number;
+    untracked?: number;
+    ahead?: number;
+    behind?: number;
+    insertions?: number;
+    deletions?: number;
+    sha?: string;
+    conflicts?: number;
+    remoteHost?: string;
+    remoteOwner?: string;
+    remoteRepo?: string;
+    pr?: PullRequestInfo;
+  };
+  terminal: {
+    width: number;
+    colorLevel: 0 | 1 | 2 | 3;
+    /**
+     * Optional transparent left margin (in terminal columns) prepended to each rendered
+     * ANSI line when a host CLI draws custom statusline output flush at column 0
+     * (e.g. Antigravity CLI). `width` already excludes both left and right outer margins.
+     */
+    insetLeft?: number;
+  };
+  rawPayload: unknown;
+}
+
+export interface AdapterParseOptions {
+  terminalWidth?: number;
+  colorLevel?: 0 | 1 | 2 | 3;
+  /** Epoch ms timestamp for deterministic duration/reset parsing. */
+  now?: number;
+  /** Optional environment override for deterministic color/width resolution in tests. */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface HarnessAdapter {
+  id: HarnessId;
+  displayName: string;
+  shortCode: string;
+  protocol: HarnessProtocol;
+  /** Return confidence score in [0, 1] indicating whether `payload` came from this harness. */
+  detect(payload: unknown): number;
+  /** Parse raw harness payload into canonical `NormalizedStatusContext`. */
+  parse(payload: unknown, options?: AdapterParseOptions): NormalizedStatusContext;
+}
+
+export type WidgetCompatLevel = 'native' | 'enriched' | 'hidden';
+
+export type WidgetCategory =
+  'harness' | 'context' | 'cost-quota' | 'workspace-git' | 'layout-custom';
+
+export type WidgetCompatMap = Record<PrimaryHarnessId, WidgetCompatLevel>;
+
+export interface ResolvedStatuslineConfig extends Omit<StatuslineConfig, 'overrides'> {
+  activeHarness: HarnessId;
+}
+
+export interface WidgetContext {
+  status: NormalizedStatusContext;
+  config: ResolvedStatuslineConfig;
+  theme: ThemePalette;
+  icons: IconSet;
+  /** Epoch ms timestamp for deterministic countdown/duration formatting. */
+  now: number;
+  /**
+   * Whether `custom-command` widgets may execute shell commands.
+   * Defaults to `true` when omitted; set `false` in preview/TUI/doctor so shared
+   * configs and live TUI edits render static placeholders without spawning shells.
+   */
+  allowCustomCommands?: boolean;
+}
+
+export interface WidgetDefinition {
+  type: WidgetType;
+  name: string;
+  description: string;
+  category: WidgetCategory;
+  /** Compact UI display icon shown in WidgetPicker / ItemsEditor. */
+  icon: string;
+  defaultPriority: number;
+  compat: WidgetCompatMap;
+  supportsRawValue?: boolean;
+  supportsCustomLabel?: boolean;
+  defaultOptions?: Partial<WidgetConfig>;
+  render(
+    widgetConfig: WidgetConfig,
+    ctx: WidgetContext,
+  ): RenderedSegment | null | Promise<RenderedSegment | null>;
+}
+
+export type HarnessInstallState =
+  'installed' | 'not-configured' | 'custom-hook' | 'not-detected' | 'error';
+
+export interface HarnessInstallStatus {
+  harnessId: PrimaryHarnessId;
+  displayName: string;
+  detected: boolean;
+  binaryPath?: string;
+  version?: string;
+  protocol: HarnessProtocol;
+  configPath: string;
+  configExists: boolean;
+  state: HarnessInstallState;
+  currentCommand?: string;
+  mode?: 'mcp' | 'legacy';
+  details?: string;
+}
+
+export interface InstallActionOptions {
+  dryRun?: boolean;
+  commandMode?: HarnessCommandMode;
+  localBinPath?: string;
+  force?: boolean;
+  /** Override home directory (useful for isolated tests). */
+  homeDir?: string;
+  codexMode?: 'mcp' | 'legacy';
+}
+
+export interface InstallActionResult {
+  harnessId: PrimaryHarnessId;
+  action: 'install' | 'uninstall';
+  success: boolean;
+  changed: boolean;
+  dryRun: boolean;
+  configPath: string;
+  backupPath?: string;
+  diff: string;
+  beforeContent?: string;
+  afterContent?: string;
+  message: string;
+  warnings?: string[];
+}
+
+export interface RenderPipelineOptions {
+  harness?: HarnessId;
+  config?: StatuslineConfig;
+  terminalWidth?: number;
+  colorLevel?: 0 | 1 | 2 | 3;
+  skipEnrichers?: boolean;
+  now?: number;
+  /** Optional isolated cache directory for enrichers (primarily for tests). */
+  cacheDir?: string;
+  /** Optional pre-computed token speed (e.g. stateful Codex MCP delta tracker). */
+  speed?: TokenSpeedInfo;
+  /** Whether `custom-command` widgets may execute shell commands (defaults to `true`). */
+  allowCustomCommands?: boolean;
+}

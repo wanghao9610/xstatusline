@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+captures/
+.DS_Store
+*.log
+*.bak
+*.tgz
+*.tsbuildinfo
+.env
+.env.*
