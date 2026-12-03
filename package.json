@@ -1,6 +1,6 @@
 {
   "name": "xstatusline",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cross-CLI multi-harness statusline for Claude Code, Antigravity CLI (agy), Grok CLI, and Codex CLI",
   "author": "xstatusline contributors",
   "license": "MIT",
@@ -22,6 +22,7 @@
     "dist/**/*.js",
     "README.md",
     "README.zh-CN.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [
