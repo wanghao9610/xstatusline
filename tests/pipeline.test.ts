@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runCli } from '../src/cli.js';
 import { redactPayload, runCaptureCommand } from '../src/commands/capture-cmd.js';
 import { collectDoctorReport, runDoctorCommand } from '../src/commands/doctor-cmd.js';
+import { runHookCommand } from '../src/commands/hook-cmd.js';
 import { runMcpCommand } from '../src/commands/mcp-cmd.js';
 import { runPreviewCommand } from '../src/commands/preview-cmd.js';
 import { runRenderCommand } from '../src/commands/render-cmd.js';
@@ -14,6 +16,11 @@ import { createDefaultConfig } from '../src/config/defaults.js';
 import { saveConfig } from '../src/config/store.js';
 import { renderPreviewForHarness, runPipeline } from '../src/core/pipeline.js';
 import { PRIMARY_HARNESS_IDS } from '../src/core/types.js';
+import { writeCache } from '../src/enrichers/cache.js';
+import { getClaudeSkillsFilePath } from '../src/enrichers/claude-hooks.js';
+import { getClaudeProfileHash } from '../src/enrichers/claude-settings.js';
+import { computeLoginFingerprint } from '../src/enrichers/claude-usage.js';
+import { getUsageHistoryFilePath } from '../src/enrichers/usage-history.js';
 import {
   CODEX_RESOURCE_URI,
   CODEX_STATE_META_KEY,
@@ -751,5 +758,447 @@ describe('CLI Runtime Commands (render, preview, doctor, capture, mcp)', () => {
     ).toBe(0);
     expect(outAllowed.read()).toContain('LIVE_RAN');
     expect(fs.existsSync(markerFile)).toBe(true);
+  });
+});
+
+describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --hook Dispatch', () => {
+  it('strictly gates Phase 2 enrichers on active widgets, honors skipEnrichers, and hydrates all active widgets', async () => {
+    const tmpRoot = createTempDir('xsl-p2b-lazy-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const claudeConfigDir = path.join(tmpRoot, 'claude-cfg');
+    const projectDir = path.join(tmpRoot, 'project');
+    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true, mode: 0o700 });
+
+    const now = 1_796_300_000_000;
+    const sessionId = 'sess-lazy-gate-42';
+
+    // 1. Seed local Claude layered settings (voiceEnabled, remoteControlEnabled, sandbox)
+    fs.writeFileSync(
+      path.join(projectDir, '.claude', 'settings.json'),
+      JSON.stringify({
+        sandbox: { enabled: true },
+        voiceEnabled: true,
+        remoteControlEnabled: true,
+      }),
+      'utf8',
+    );
+
+    // 2. Seed Claude transcript with a compact_boundary event
+    const transcriptPath = path.join(tmpRoot, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: new Date(now - 60_000).toISOString(),
+          message: { role: 'user', content: 'start' },
+        }),
+        JSON.stringify({
+          type: 'system',
+          subtype: 'compact_boundary',
+          timestamp: new Date(now - 30_000).toISOString(),
+          compactMetadata: { trigger: 'auto', preTokens: 160_000, postTokens: 40_000 },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 3. Seed skills hook state via runHookCommand
+    const hookIn = new PassThrough();
+    hookIn.end(
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: 'Skill',
+        tool_input: { skill: 'review-pr' },
+      }),
+    );
+    expect(await runHookCommand({ stdin: hookIn, cacheDir, now })).toBe(0);
+
+    // 4. Seed fresh claude-status cache
+    fs.writeFileSync(
+      path.join(cacheDir, 'claude-status.json'),
+      JSON.stringify({
+        fetchedAt: now - 10_000,
+        indicator: 'minor',
+        description: 'Partial Degradation',
+        history: ['none', 'none', 'minor', 'none', 'none', 'none', 'none', 'none'],
+      }),
+      'utf8',
+    );
+
+    // 5. Seed fresh claude-usage credentials & cache for isolated CLAUDE_CONFIG_DIR
+    const creds = {
+      accessToken: 'test-access-token-lazy',
+      refreshToken: 'test-refresh-token-lazy',
+    };
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: creds }),
+      'utf8',
+    );
+    const profileHash = getClaudeProfileHash({ claudeConfigDir });
+    const loginFingerprint = computeLoginFingerprint(creds);
+    fs.writeFileSync(
+      path.join(cacheDir, 'claude-usage', `usage-${profileHash}.json`),
+      JSON.stringify({
+        fetchedAt: now - 10_000,
+        loginFingerprint,
+        data: {
+          extraUsage: {
+            enabled: true,
+            utilization: 35,
+            usedUsd: 17.5,
+            limitUsd: 50,
+            remainingUsd: 32.5,
+            currency: 'USD',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    // 6. Seed fresh review + CI cache for github.com:dev/xstatusline:feat/lazy
+    writeCache(
+      'review',
+      'github:github.com:dev/xstatusline:feat/lazy',
+      {
+        pr: {
+          number: 321,
+          url: 'https://github.com/dev/xstatusline/pull/321',
+          reviewState: 'APPROVED',
+          ciChecks: { state: 'passing', failing: 0, pending: 0, success: 4 },
+        },
+      },
+      60_000,
+      { cacheDir, now },
+    );
+
+    const rawPayload = {
+      session_id: sessionId,
+      transcript_path: transcriptPath,
+      cwd: projectDir,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+      cost: {
+        total_cost_usd: 0.42,
+        total_duration_ms: 120_000,
+        total_api_duration_ms: 25_000,
+      },
+      context_window: {
+        total_input_tokens: 80_000,
+        total_output_tokens: 12_000,
+        context_window_size: 200_000,
+        used_percentage: 20,
+        current_usage: {
+          input_tokens: 10_000,
+          output_tokens: 2_000,
+          cache_read_input_tokens: 30_000,
+          cache_creation_input_tokens: 0,
+        },
+      },
+      workspace: {
+        current_dir: projectDir,
+        project_dir: projectDir,
+        repo: { host: 'github.com', owner: 'dev', name: 'xstatusline' },
+      },
+      worktree: {
+        name: 'lazy-wt',
+        path: projectDir,
+        branch: 'feat/lazy',
+      },
+      rate_limits: {
+        five_hour: {
+          used_percentage: 60,
+          resets_at: Math.floor((now + 2 * 3_600_000) / 1000),
+        },
+      },
+    };
+
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    const prevNoNet = process.env.XSTATUSLINE_NO_NETWORK;
+    process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
+    process.env.XSTATUSLINE_NO_NETWORK = '1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      // A. Widgets ABSENT -> zero Phase 2 enricher invocations even though caches exist on disk!
+      const minimalConfig = createDefaultConfig();
+      minimalConfig.lines = [
+        [
+          { id: '1', type: 'model' },
+          { id: '2', type: 'cwd' },
+        ],
+      ];
+      const gatedRes = await runPipeline(rawPayload, {
+        harness: 'claude',
+        config: minimalConfig,
+        cacheDir,
+        terminalWidth: 140,
+        now,
+      });
+      expect(gatedRes.status.harness.serviceStatus).toBeUndefined();
+      expect(gatedRes.status.quotas?.extraUsage).toBeUndefined();
+      expect(gatedRes.status.vcs?.pr).toBeUndefined();
+      expect(gatedRes.status.session.skills).toBeUndefined();
+      expect(gatedRes.status.session.voiceEnabled).toBeUndefined();
+      expect(gatedRes.status.session.remoteControlEnabled).toBeUndefined();
+      expect(gatedRes.status.sandbox).toBeUndefined();
+      expect(gatedRes.status.session.compactionDetails).toBeUndefined();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // B. Widgets ACTIVE -> every gated enricher runs and populates its widget end-to-end!
+      const fullConfig = createDefaultConfig();
+      fullConfig.lines = [
+        [
+          { id: '1', type: 'claude-status' },
+          { id: '2', type: 'extra-usage', metric: 'used' },
+          { id: '3', type: 'skills' },
+          { id: '4', type: 'voice-status' },
+          { id: '5', type: 'remote-control' },
+          { id: '6', type: 'sandbox' },
+          { id: '7', type: 'compaction-count', showTriggers: true, showReclaimed: true },
+          { id: '8', type: 'git-ci-status' },
+          { id: '9', type: 'quota-timer', window: '5h', metric: 'forecast' },
+        ],
+      ];
+      const activeRes = await runPipeline(rawPayload, {
+        harness: 'claude',
+        config: fullConfig,
+        cacheDir,
+        terminalWidth: 200,
+        now,
+      });
+      expect(activeRes.status.harness.serviceStatus?.indicator).toBe('minor');
+      expect(activeRes.status.quotas?.extraUsage?.enabled).toBe(true);
+      expect(activeRes.status.session.skills?.current).toBe('review-pr');
+      expect(activeRes.status.session.voiceEnabled).toBe(true);
+      expect(activeRes.status.session.remoteControlEnabled).toBe(true);
+      expect(activeRes.status.sandbox?.enabled).toBe(true);
+      expect(activeRes.status.session.compactionDetails).toMatchObject({
+        auto: 1,
+        reclaimedTokens: 120_000,
+      });
+      expect(activeRes.status.vcs?.pr?.ciChecks).toEqual({
+        state: 'passing',
+        failing: 0,
+        pending: 0,
+        success: 4,
+      });
+      expect(activeRes.plain).toContain('minor');
+      expect(activeRes.plain).toContain('extra $17.50');
+      expect(activeRes.plain).toContain('review-pr');
+      expect(activeRes.plain).toContain('Voice: on');
+      expect(activeRes.plain).toContain('Remote: on');
+      expect(activeRes.plain).toContain('sandbox');
+      expect(activeRes.plain).toContain('1 compact (1 auto) -120k');
+      expect(activeRes.plain).toContain('✓4');
+      expect(activeRes.plain).toContain('→100%');
+      // 5h rolling history file was recorded in isolated cacheDir
+      expect(fs.existsSync(getUsageHistoryFilePath({ cacheDir, claudeConfigDir }))).toBe(true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // C. skipEnrichers: true skips ALL enrichers even when all widgets are active
+      const skippedRes = await runPipeline(rawPayload, {
+        harness: 'claude',
+        config: fullConfig,
+        cacheDir,
+        skipEnrichers: true,
+        terminalWidth: 200,
+        now,
+      });
+      expect(skippedRes.status.harness.serviceStatus).toBeUndefined();
+      expect(skippedRes.status.quotas?.extraUsage).toBeUndefined();
+      expect(skippedRes.status.session.skills).toBeUndefined();
+      expect(skippedRes.status.session.voiceEnabled).toBeUndefined();
+      expect(skippedRes.status.vcs?.pr).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+      if (prevNoNet === undefined) delete process.env.XSTATUSLINE_NO_NETWORK;
+      else process.env.XSTATUSLINE_NO_NETWORK = prevNoNet;
+    }
+  });
+
+  it('blocks all network calls under XSTATUSLINE_NO_NETWORK=1 with graceful widget degradation', async () => {
+    const tmpRoot = createTempDir('xsl-p2b-nonet-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const claudeConfigDir = path.join(tmpRoot, 'claude-cfg');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'tok', refreshToken: 'ref' } }),
+      'utf8',
+    );
+
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    const prevNoNet = process.env.XSTATUSLINE_NO_NETWORK;
+    process.env.CLAUDE_CONFIG_DIR = claudeConfigDir;
+    process.env.XSTATUSLINE_NO_NETWORK = '1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      const cfg = createDefaultConfig();
+      cfg.lines = [
+        [
+          { id: '1', type: 'model' },
+          { id: '2', type: 'claude-status' },
+          { id: '3', type: 'extra-usage' },
+          { id: '4', type: 'git-ci-status' },
+        ],
+      ];
+
+      const res = await runPipeline(
+        {
+          session_id: 'sess-nonet',
+          cwd: tmpRoot,
+          output_style: { name: 'default' },
+          model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+          workspace: {
+            current_dir: tmpRoot,
+            repo: { host: 'github.com', owner: 'dev', name: 'xstatusline' },
+          },
+          worktree: { name: 'wt', path: tmpRoot, branch: 'main' },
+        },
+        { harness: 'claude', config: cfg, cacheDir, terminalWidth: 120 },
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(res.status.harness.serviceStatus).toEqual({ indicator: '?' });
+      expect(res.plain).toContain('?');
+      expect(res.status.quotas?.extraUsage).toBeUndefined();
+      expect(res.status.vcs?.pr).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+      if (prevNoNet === undefined) delete process.env.XSTATUSLINE_NO_NETWORK;
+      else process.env.XSTATUSLINE_NO_NETWORK = prevNoNet;
+    }
+  });
+
+  it('surfaces [! config error] badge in ANSI, plain, and Codex UI Tree when settings.json is corrupt without overwriting it', async () => {
+    const tmpDir = createTempDir('xsl-p2b-corrupt-');
+    const corruptPath = path.join(tmpDir, 'settings.json');
+    const brokenContent = '{ "theme": "monokai", invalid json';
+    fs.writeFileSync(corruptPath, brokenContent, 'utf8');
+
+    const prevConfigEnv = process.env.XSTATUSLINE_CONFIG;
+    process.env.XSTATUSLINE_CONFIG = corruptPath;
+
+    try {
+      // 1. Direct runPipeline without options.config reads corrupt XSTATUSLINE_CONFIG
+      const claudeRes = await runPipeline(loadFixture('claude-payload.json'), {
+        skipEnrichers: true,
+        terminalWidth: 120,
+        colorLevel: 3,
+      });
+      expect(claudeRes.configWarnings?.length).toBeGreaterThan(0);
+      expect(stripAnsiCodes(claudeRes.ansi)).toContain('[! config error]');
+      expect(claudeRes.plain).toContain('[! config error]');
+
+      // 2. Codex UI Tree also receives [! config error] badge
+      const codexRes = await runPipeline(loadFixture('codex-state.json'), {
+        skipEnrichers: true,
+        terminalWidth: 120,
+        colorLevel: 3,
+      });
+      expect(JSON.stringify(codexRes.codexTree)).toContain('[! config error]');
+
+      // 3. runRenderCommand with explicit --config path surfaces [! config error] too
+      const stdin = new PassThrough();
+      const stdout = createCaptureStream();
+      stdin.end(JSON.stringify(loadFixture('claude-payload.json')));
+      const code = await runRenderCommand({
+        configPath: corruptPath,
+        format: 'ansi',
+        width: 120,
+        colorLevel: 3,
+        stdin,
+        stdout: stdout.stream,
+        skipEnrichers: true,
+      });
+      expect(code).toBe(0);
+      expect(stripAnsiCodes(stdout.read())).toContain('[! config error]');
+
+      // 4. Corrupt file on disk was NOT overwritten
+      expect(fs.readFileSync(corruptPath, 'utf8')).toBe(brokenContent);
+    } finally {
+      if (prevConfigEnv === undefined) delete process.env.XSTATUSLINE_CONFIG;
+      else process.env.XSTATUSLINE_CONFIG = prevConfigEnv;
+    }
+  });
+
+  it('handles --hook, hook subcommand, and silent piped hook dispatch in render-cmd with zero stdout', async () => {
+    const cacheDir = createTempDir('xsl-p2b-hook-');
+    const now = 1_796_310_000_000;
+    const sessionId = 'sess-hook-dispatch-99';
+
+    // 1. runHookCommand records PreToolUse Skill payload and returns 0 silently
+    const hookIn1 = new PassThrough();
+    hookIn1.end(
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: 'Skill',
+        tool_input: { skill: 'deploy-check' },
+      }),
+    );
+    expect(await runHookCommand({ stdin: hookIn1, cacheDir, now })).toBe(0);
+    const skillsPath = getClaudeSkillsFilePath(sessionId, { cacheDir });
+    expect(skillsPath).toBeTruthy();
+    expect(fs.existsSync(skillsPath!)).toBe(true);
+    const persisted1 = JSON.parse(fs.readFileSync(skillsPath!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+    };
+    expect(persisted1.current).toBe('deploy-check');
+    expect(persisted1.totalCalls).toBe(1);
+
+    // 2. runHookCommand exits 0 on empty and malformed JSON
+    for (const bad of ['', '   ', '{not-json']) {
+      const badIn = new PassThrough();
+      badIn.end(bad);
+      expect(await runHookCommand({ stdin: badIn, cacheDir, now })).toBe(0);
+    }
+
+    // 3. runRenderCommand silently intercepts dispatchable hook payloads (UserPromptSubmit) with ZERO stdout
+    const renderHookIn = new PassThrough();
+    const renderHookOut = createCaptureStream();
+    renderHookIn.end(
+      JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        session_id: sessionId,
+      }),
+    );
+    const renderHookCode = await runRenderCommand({
+      stdin: renderHookIn,
+      stdout: renderHookOut.stream,
+      cacheDir,
+      now: now + 5_000,
+    });
+    expect(renderHookCode).toBe(0);
+    expect(renderHookOut.read()).toBe('');
+    const persisted2 = JSON.parse(fs.readFileSync(skillsPath!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+    };
+    expect(persisted2.current).toBeUndefined();
+    expect(persisted2.totalCalls).toBe(1);
+
+    // 4. CLI routing for `hook --help` and `--hook --help` (and `--harness claude --hook --help`)
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      expect(await runCli(['hook', '--help'])).toBe(0);
+      expect(await runCli(['--hook', '--help'])).toBe(0);
+      expect(await runCli(['--harness', 'claude', '--hook', '--help'])).toBe(0);
+      expect(await runCli(['help', 'hook'])).toBe(0);
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 });

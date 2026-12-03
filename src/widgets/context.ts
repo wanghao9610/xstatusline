@@ -367,6 +367,138 @@ export const exceeds200kWidget: WidgetDefinition = {
   },
 };
 
+export const compactionCountWidget: WidgetDefinition = {
+  type: 'compaction-count',
+  name: 'Compaction Counter',
+  description:
+    'Context compaction count, trigger breakdown (auto/manual/unknown), and reclaimed tokens',
+  category: 'context',
+  icon: '🔁',
+  defaultPriority: 38,
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: {
+    metric: 'count',
+    showTriggers: false,
+    showReclaimed: false,
+    hideWhenZero: true,
+  },
+  render(widgetConfig, ctx) {
+    const details = ctx.status.session.compactionDetails;
+    const rawCount = ctx.status.session.compactionCount;
+    const hasCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0;
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+
+    if (!hasCount && !details) {
+      if (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
+        return null;
+      }
+    }
+
+    const auto =
+      details && Number.isFinite(details.auto) && details.auto > 0 ? Math.floor(details.auto) : 0;
+    const manual =
+      details && Number.isFinite(details.manual) && details.manual > 0
+        ? Math.floor(details.manual)
+        : 0;
+    const unknown =
+      details && Number.isFinite(details.unknown) && details.unknown > 0
+        ? Math.floor(details.unknown)
+        : 0;
+    const reclaimed =
+      details && Number.isFinite(details.reclaimedTokens) && details.reclaimedTokens > 0
+        ? details.reclaimedTokens
+        : 0;
+    const count = hasCount ? Math.floor(rawCount) : auto + manual + unknown;
+
+    const metric =
+      widgetConfig.metric === 'auto' ||
+      widgetConfig.metric === 'manual' ||
+      widgetConfig.metric === 'unknown' ||
+      widgetConfig.metric === 'reclaimed'
+        ? widgetConfig.metric
+        : 'count';
+
+    let rawCore: string;
+    let displayCore: string;
+    let isZero: boolean;
+
+    if (metric === 'auto') {
+      isZero = auto <= 0;
+      if (hideWhenZero && isZero) {
+        return null;
+      }
+      rawCore = String(auto);
+      displayCore = `${auto} auto`;
+    } else if (metric === 'manual') {
+      isZero = manual <= 0;
+      if (hideWhenZero && isZero) {
+        return null;
+      }
+      rawCore = String(manual);
+      displayCore = `${manual} manual`;
+    } else if (metric === 'unknown') {
+      isZero = unknown <= 0;
+      if (hideWhenZero && isZero) {
+        return null;
+      }
+      rawCore = String(unknown);
+      displayCore = `${unknown} unknown`;
+    } else if (metric === 'reclaimed') {
+      isZero = reclaimed <= 0;
+      if (hideWhenZero && isZero) {
+        return null;
+      }
+      const fmtReclaimed = formatMetricNumber(reclaimed, 'token', widgetConfig, ctx.config);
+      rawCore = fmtReclaimed;
+      displayCore = `${fmtReclaimed} reclaimed`;
+    } else {
+      isZero = count <= 0;
+      if (hideWhenZero && isZero) {
+        return null;
+      }
+      rawCore = String(count);
+      const parts: string[] = [`${count} ${count === 1 ? 'compact' : 'compacts'}`];
+      if (widgetConfig.showTriggers === true && details && auto + manual + unknown > 0) {
+        const triggerParts: string[] = [];
+        if (auto > 0) triggerParts.push(`${auto} auto`);
+        if (manual > 0) triggerParts.push(`${manual} manual`);
+        if (unknown > 0) triggerParts.push(`${unknown} unknown`);
+        if (triggerParts.length > 0) {
+          parts.push(`(${triggerParts.join(', ')})`);
+        }
+      }
+      if (widgetConfig.showReclaimed === true && reclaimed > 0) {
+        const fmtReclaimed = formatMetricNumber(reclaimed, 'token', widgetConfig, ctx.config);
+        parts.push(`-${fmtReclaimed}`);
+      }
+      displayCore = parts.join(' ');
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.compaction : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? rawCore : withIcon(glyph, displayCore);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: isZero ? 'muted' : count >= 3 && metric === 'count' ? 'warn' : 'widgets.context',
+      defaultDim: isZero ? true : undefined,
+      meta: {
+        codexColor: 'status-metadata',
+        metric,
+        count,
+        auto,
+        manual,
+        unknown,
+        reclaimedTokens: reclaimed,
+      },
+    });
+  },
+};
+
 export const CONTEXT_WIDGETS: WidgetDefinition[] = [
   contextBarWidget,
   contextPercentageWidget,
@@ -374,4 +506,5 @@ export const CONTEXT_WIDGETS: WidgetDefinition[] = [
   contextLengthWidget,
   contextWindowWidget,
   exceeds200kWidget,
+  compactionCountWidget,
 ];

@@ -7,7 +7,8 @@ import { WIDGET_TYPES, type LineConfig, type WidgetConfig } from '../src/config/
 import { resolveConfigForHarness } from '../src/config/store.js';
 import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
 import { ICON_STYLES, QUICK_EMOJIS, getIconSet, getTheme } from '../src/render/themes.js';
-import { displayWidth } from '../src/render/width.js';
+import { displayWidth, stripAnsiCodes } from '../src/render/width.js';
+import { setFiveHourForecast } from '../src/widgets/quota.js';
 import {
   WIDGET_REGISTRY,
   evaluateLine,
@@ -121,9 +122,9 @@ async function evalOne(widget: WidgetConfig, ctx: WidgetContext) {
 }
 
 describe('Widget Registry Completeness', () => {
-  it('registers all 67 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
+  it('registers all 76 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
     const listed = listWidgetDefinitions();
-    expect(WIDGET_TYPES.length).toBe(67);
+    expect(WIDGET_TYPES.length).toBe(76);
     expect(listed.length).toBe(WIDGET_TYPES.length);
 
     for (const type of WIDGET_TYPES) {
@@ -2725,5 +2726,604 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
     expect(
       (await evalOne({ id: 'gnf4', type: 'rate-limit-5h', showReset: false }, globalFmtCtx))?.text,
     ).toBe('5h 23.5%');
+  });
+});
+
+describe('Phase 2b: Final 9 Widgets (76 total) & quota-timer forecast/ETA', () => {
+  it('renders skills widget across current, count, list modes, hideWhenEmpty, rawValue, and compat', async () => {
+    const activeCtx = makeCtx({
+      session: {
+        skills: {
+          current: 'code-review',
+          totalCalls: 3,
+          recent: ['plan', 'test-runner', 'code-review'],
+        },
+      },
+    });
+
+    expect((await evalOne({ id: 'sk1', type: 'skills' }, activeCtx))?.text).toBe('🧩 code-review');
+    expect((await evalOne({ id: 'sk2', type: 'skills', rawValue: true }, activeCtx))?.text).toBe(
+      'code-review',
+    );
+    expect((await evalOne({ id: 'sk3', type: 'skills', mode: 'count' }, activeCtx))?.text).toBe(
+      '🧩 3 skills',
+    );
+    expect(
+      (await evalOne({ id: 'sk4', type: 'skills', mode: 'count', rawValue: true }, activeCtx))
+        ?.text,
+    ).toBe('3');
+    expect((await evalOne({ id: 'sk5', type: 'skills', mode: 'list' }, activeCtx))?.text).toBe(
+      '🧩 plan, test-runner, code-review',
+    );
+
+    const singleCtx = makeCtx({
+      session: { skills: { totalCalls: 1, recent: ['plan'] } },
+    });
+    expect((await evalOne({ id: 'sk6', type: 'skills', mode: 'count' }, singleCtx))?.text).toBe(
+      '🧩 1 skill',
+    );
+    // No active skill -> shows 'none' by default, hides when hideWhenEmpty: true
+    const idleCurrent = await evalOne({ id: 'sk7', type: 'skills' }, singleCtx);
+    expect(idleCurrent?.text).toBe('🧩 none');
+    expect(idleCurrent?.fg).toBe('muted');
+    expect(idleCurrent?.dim).toBe(true);
+    expect(await evalOne({ id: 'sk8', type: 'skills', hideWhenEmpty: true }, singleCtx)).toBeNull();
+
+    // Missing skills on Claude -> 'none' unless hideWhenEmpty; hidden on non-Claude harness
+    const emptyClaude = makeCtx({ session: {} });
+    expect((await evalOne({ id: 'sk9', type: 'skills' }, emptyClaude))?.text).toBe('🧩 none');
+    expect(
+      await evalOne({ id: 'sk10', type: 'skills', mode: 'list', hideWhenEmpty: true }, emptyClaude),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'sk11', type: 'skills' },
+        makeCtx({ harness: { id: 'codex', displayName: 'Codex' }, session: {} }),
+      ),
+    ).toBeNull();
+  });
+
+  it('renders voice-status and remote-control across all styles, hideWhenOff, and rawValue', async () => {
+    const onCtx = makeCtx({
+      session: { voiceEnabled: true, remoteControlEnabled: true },
+    });
+    const offCtx = makeCtx({
+      session: { voiceEnabled: false, remoteControlEnabled: false },
+    });
+
+    // voice-status
+    const vDef = await evalOne({ id: 'v1', type: 'voice-status' }, onCtx);
+    expect(vDef?.text).toBe('🎤 Voice: on');
+    expect(vDef?.fg).toBe('success');
+    expect((await evalOne({ id: 'v2', type: 'voice-status', style: 'icon' }, onCtx))?.text).toBe(
+      '🎤',
+    );
+    expect((await evalOne({ id: 'v3', type: 'voice-status', style: 'text' }, onCtx))?.text).toBe(
+      'Voice: on',
+    );
+    expect((await evalOne({ id: 'v4', type: 'voice-status', style: 'word' }, onCtx))?.text).toBe(
+      'Voice',
+    );
+    expect((await evalOne({ id: 'v5', type: 'voice-status', rawValue: true }, onCtx))?.text).toBe(
+      'on',
+    );
+
+    const vOff = await evalOne({ id: 'v6', type: 'voice-status' }, offCtx);
+    expect(vOff?.text).toBe('🎤 Voice: off');
+    expect(vOff?.fg).toBe('muted');
+    expect(vOff?.dim).toBe(true);
+    expect((await evalOne({ id: 'v7', type: 'voice-status', style: 'word' }, offCtx))?.text).toBe(
+      'Off',
+    );
+    expect(await evalOne({ id: 'v8', type: 'voice-status', hideWhenOff: true }, offCtx)).toBeNull();
+    expect(await evalOne({ id: 'v9', type: 'voice-status' }, makeCtx({ session: {} }))).toBeNull();
+
+    // remote-control
+    const rcDef = await evalOne({ id: 'rc1', type: 'remote-control' }, onCtx);
+    expect(rcDef?.text).toBe('📡 Remote: on');
+    expect(rcDef?.fg).toBe('info');
+    expect((await evalOne({ id: 'rc2', type: 'remote-control', style: 'icon' }, onCtx))?.text).toBe(
+      '📡',
+    );
+    expect((await evalOne({ id: 'rc3', type: 'remote-control', style: 'text' }, onCtx))?.text).toBe(
+      'Remote: on',
+    );
+    expect((await evalOne({ id: 'rc4', type: 'remote-control', style: 'word' }, onCtx))?.text).toBe(
+      'Remote',
+    );
+    expect(
+      (await evalOne({ id: 'rc5', type: 'remote-control', style: 'label-check' }, onCtx))?.text,
+    ).toBe('Remote ✓');
+    expect(
+      (await evalOne({ id: 'rc6', type: 'remote-control', style: 'label-mark' }, onCtx))?.text,
+    ).toBe('Remote ●');
+    expect(
+      (await evalOne({ id: 'rc7', type: 'remote-control', rawValue: true }, onCtx))?.text,
+    ).toBe('on');
+
+    const rcOffCheck = await evalOne(
+      { id: 'rc8', type: 'remote-control', style: 'label-check' },
+      offCtx,
+    );
+    expect(rcOffCheck?.text).toBe('Remote ✗');
+    expect(rcOffCheck?.fg).toBe('muted');
+    expect(rcOffCheck?.dim).toBe(true);
+    expect(
+      (await evalOne({ id: 'rc9', type: 'remote-control', style: 'label-mark' }, offCtx))?.text,
+    ).toBe('Remote ○');
+    expect(
+      await evalOne({ id: 'rc10', type: 'remote-control', hideWhenOff: true }, offCtx),
+    ).toBeNull();
+    expect(
+      await evalOne({ id: 'rc11', type: 'remote-control' }, makeCtx({ session: {} })),
+    ).toBeNull();
+  });
+
+  it('renders claude-status indicators, clickable URL, and self-colored 48h history strip', async () => {
+    const statusMap = [
+      ['none', 'ok', 'success'],
+      ['minor', 'minor', 'warn'],
+      ['major', 'major', 'warn'],
+      ['critical', 'critical', 'danger'],
+      ['maintenance', 'maintenance', 'info'],
+      ['?', '?', 'muted'],
+    ] as const;
+
+    for (const [indicator, expectedLabel, expectedFg] of statusMap) {
+      const seg = await evalOne(
+        { id: `cs-${indicator}`, type: 'claude-status' },
+        makeCtx({
+          harness: {
+            id: 'claude',
+            displayName: 'Claude',
+            serviceStatus: { indicator },
+          },
+        }),
+      );
+      expect(seg?.text).toBe(`● ${expectedLabel}`);
+      expect(seg?.fg).toBe(expectedFg);
+      expect(seg?.linkUrl).toBe('https://status.claude.com');
+    }
+
+    // showHistory: true -> rawAnsi 8-block colored strip (green/yellow/orange/red)
+    const histCtx = makeCtx({
+      harness: {
+        id: 'claude',
+        displayName: 'Claude',
+        serviceStatus: {
+          indicator: 'minor',
+          history: ['none', 'none', 'minor', 'major', 'critical', 'none', 'none', 'none'],
+        },
+      },
+    });
+    const histSeg = await evalOne(
+      { id: 'cs-hist', type: 'claude-status', showHistory: true, clickable: false },
+      histCtx,
+    );
+    expect(histSeg?.rawAnsi).toBe(true);
+    expect(histSeg?.linkUrl).toBeUndefined();
+    expect(stripAnsiCodes(histSeg?.text ?? '')).toBe('● minor ████████');
+    // Distinct truecolor SGR for green (#4ade80), yellow (#facc15), orange (#fb923c), red (#f87171)
+    expect(histSeg?.text).toContain('38;2;74;222;128m█');
+    expect(histSeg?.text).toContain('38;2;250;204;21m█');
+    expect(histSeg?.text).toContain('38;2;251;146;60m█');
+    expect(histSeg?.text).toContain('38;2;248;113;113m█');
+
+    // colorLevel: 0 strips ANSI from history strip cleanly
+    const noColorHistCtx = makeCtx({
+      harness: {
+        id: 'claude',
+        displayName: 'Claude',
+        serviceStatus: {
+          indicator: 'none',
+          history: ['none', 'minor', 'major', 'critical', 'none', 'none', 'none', 'none'],
+        },
+      },
+      terminal: { width: 120, colorLevel: 0 },
+    });
+    const plainHistSeg = await evalOne(
+      { id: 'cs-hist-plain', type: 'claude-status', showHistory: true },
+      noColorHistCtx,
+    );
+    expect(plainHistSeg?.text).toBe('● ok ████████');
+    expect(plainHistSeg?.text).not.toContain('\u001B[');
+
+    // rawValue strips icon & history
+    const rawSeg = await evalOne(
+      { id: 'cs-raw', type: 'claude-status', showHistory: true, rawValue: true },
+      histCtx,
+    );
+    expect(rawSeg?.text).toBe('minor');
+    expect(rawSeg?.rawAnsi).toBeUndefined();
+
+    // Missing serviceStatus returns null
+    expect(await evalOne({ id: 'cs-none', type: 'claude-status' }, makeCtx())).toBeNull();
+  });
+
+  it('renders compaction-count across all metrics, triggers, reclaimed tokens, numberFormat, and hideWhenZero', async () => {
+    const ctx = makeCtx({
+      session: {
+        compactionCount: 3,
+        compactionDetails: {
+          auto: 2,
+          manual: 1,
+          unknown: 0,
+          reclaimedTokens: 125_400,
+        },
+      },
+    });
+
+    const base = await evalOne({ id: 'cc1', type: 'compaction-count' }, ctx);
+    expect(base?.text).toBe('🔁 3 compacts');
+    expect(base?.fg).toBe('warn');
+
+    expect(
+      (
+        await evalOne(
+          {
+            id: 'cc2',
+            type: 'compaction-count',
+            showTriggers: true,
+            showReclaimed: true,
+            numberFormat: { style: 'precise', decimals: 1 },
+          },
+          ctx,
+        )
+      )?.text,
+    ).toBe('🔁 3 compacts (2 auto, 1 manual) -125.4k');
+
+    expect(
+      (await evalOne({ id: 'cc3', type: 'compaction-count', metric: 'auto' }, ctx))?.text,
+    ).toBe('🔁 2 auto');
+    expect(
+      (await evalOne({ id: 'cc4', type: 'compaction-count', metric: 'manual' }, ctx))?.text,
+    ).toBe('🔁 1 manual');
+    expect(
+      await evalOne({ id: 'cc5', type: 'compaction-count', metric: 'unknown' }, ctx),
+    ).toBeNull();
+    expect(
+      (await evalOne({ id: 'cc6', type: 'compaction-count', metric: 'reclaimed' }, ctx))?.text,
+    ).toBe('🔁 125.4k reclaimed');
+    expect(
+      (
+        await evalOne(
+          {
+            id: 'cc7',
+            type: 'compaction-count',
+            metric: 'reclaimed',
+            numberFormat: { style: 'whole' },
+            rawValue: true,
+          },
+          ctx,
+        )
+      )?.text,
+    ).toBe('125k');
+
+    // Singular form & hideWhenZero default true vs false
+    const zeroCtx = makeCtx({
+      session: {
+        compactionCount: 0,
+        compactionDetails: { auto: 0, manual: 0, unknown: 0, reclaimedTokens: 0 },
+      },
+    });
+    expect(await evalOne({ id: 'cc8', type: 'compaction-count' }, zeroCtx)).toBeNull();
+    const zeroShown = await evalOne(
+      { id: 'cc9', type: 'compaction-count', hideWhenZero: false },
+      zeroCtx,
+    );
+    expect(zeroShown?.text).toBe('🔁 0 compacts');
+    expect(zeroShown?.fg).toBe('muted');
+    expect(zeroShown?.dim).toBe(true);
+  });
+
+  it('renders extra-usage across all 7 metrics, direction, weekdaysOnly budget, showBar, and currency formatting', async () => {
+    // Deterministic UTC date: 2026-06-26 (Friday): 5 calendar days left (26..30), 3 weekdays left (Fri 26, Mon 29, Tue 30)
+    const fridayUtcMs = Date.UTC(2026, 5, 26, 12, 0, 0);
+    const euCtx: WidgetContext = {
+      ...makeCtx({
+        quotas: {
+          extraUsage: {
+            enabled: true,
+            utilization: 40,
+            usedUsd: 20,
+            limitUsd: 50,
+            remainingUsd: 30,
+            todayUsd: 4.5,
+            dailyBudgetUsd: 6,
+            currency: 'USD',
+            resetsAt: Date.UTC(2026, 6, 1, 0, 0, 0),
+          },
+        },
+      }),
+      now: fridayUtcMs,
+    };
+
+    expect((await evalOne({ id: 'eu1', type: 'extra-usage' }, euCtx))?.text).toBe('💳 extra 40%');
+    expect(
+      (await evalOne({ id: 'eu2', type: 'extra-usage', direction: 'remaining' }, euCtx))?.text,
+    ).toBe('💳 extra 60% left');
+    expect((await evalOne({ id: 'eu3', type: 'extra-usage', metric: 'used' }, euCtx))?.text).toBe(
+      '💳 extra $20.00',
+    );
+    expect(
+      (await evalOne({ id: 'eu4', type: 'extra-usage', metric: 'remaining' }, euCtx))?.text,
+    ).toBe('💳 extra $30.00 left');
+    expect((await evalOne({ id: 'eu5', type: 'extra-usage', metric: 'limit' }, euCtx))?.text).toBe(
+      '💳 cap $50.00',
+    );
+    expect((await evalOne({ id: 'eu6', type: 'extra-usage', metric: 'today' }, euCtx))?.text).toBe(
+      '💳 today $4.50',
+    );
+    // Calendar daily budget ($30 / 5 = $6.00/day) vs weekdaysOnly ($30 / 3 = $10.00/wd)
+    expect(
+      (await evalOne({ id: 'eu7', type: 'extra-usage', metric: 'daily-budget' }, euCtx))?.text,
+    ).toBe('💳 $6.00/day');
+    expect(
+      (
+        await evalOne(
+          { id: 'eu8', type: 'extra-usage', metric: 'daily-budget', weekdaysOnly: true },
+          euCtx,
+        )
+      )?.text,
+    ).toBe('💳 $10.00/wd');
+    expect(
+      (await evalOne({ id: 'eu9', type: 'extra-usage', metric: 'summary' }, euCtx))?.text,
+    ).toBe('💳 $20.00/$50.00 (40%) · $4.50 today');
+    expect(
+      (
+        await evalOne(
+          {
+            id: 'eu10',
+            type: 'extra-usage',
+            metric: 'summary',
+            direction: 'remaining',
+            showBar: true,
+          },
+          euCtx,
+        )
+      )?.text,
+    ).toBe('💳 ██░░░ $30.00 left (60%) · $4.50 today');
+
+    // Currency symbol + numberFormat + danger threshold
+    const eurHighCtx = makeCtx({
+      quotas: {
+        extraUsage: {
+          enabled: true,
+          utilization: 94,
+          usedUsd: 47,
+          limitUsd: 50,
+          currency: 'EUR',
+        },
+      },
+    });
+    const eurSeg = await evalOne(
+      { id: 'eu11', type: 'extra-usage', metric: 'used', numberFormat: { style: 'whole' } },
+      eurHighCtx,
+    );
+    expect(eurSeg?.text).toBe('💳 extra €47');
+    expect(eurSeg?.fg).toBe('danger');
+
+    // Disabled extraUsage returns null
+    expect(
+      await evalOne(
+        { id: 'eu12', type: 'extra-usage' },
+        makeCtx({ quotas: { extraUsage: { enabled: false } } }),
+      ),
+    ).toBeNull();
+  });
+
+  it('upgrades quota-timer to consume rolling fiveHourForecast and computeWeeklyLimitEtaMs', async () => {
+    // 1. Precomputed fiveHourForecast via WeakMap (setFiveHourForecast) overrides linear math
+    const fiveHourBucket = {
+      usedPercent: 40,
+      windowSeconds: 18_000,
+      resetsAt: NOW + 3 * 3_600_000, // 2h elapsed, 3h remaining (linear would be 100%, ETA 3h)
+    };
+    setFiveHourForecast(fiveHourBucket, {
+      projectedUsedPercent: 145,
+      limitEtaMs: 73 * 60_000, // 1h13m
+    });
+    const rollingCtx = makeCtx({ quotas: { fiveHour: fiveHourBucket } });
+
+    const etaRolling = await evalOne(
+      { id: 'qtu1', type: 'quota-timer', window: '5h', metric: 'limit-eta' },
+      rollingCtx,
+    );
+    expect(etaRolling?.text).toBe('⏳ 5h limit in 1h13m');
+    expect(etaRolling?.fg).toBe('warn');
+    expect(etaRolling?.meta?.limitEtaMs).toBe(73 * 60_000);
+
+    const fcRolling = await evalOne(
+      { id: 'qtu2', type: 'quota-timer', window: '5h', metric: 'forecast' },
+      rollingCtx,
+    );
+    expect(fcRolling?.text).toBe('⏳ 5h →145%');
+    expect(fcRolling?.fg).toBe('danger');
+
+    // 2. Precomputed fiveHourForecast via widgetConfig.metadata (safe projection -> 'safe')
+    const metaSafe = await evalOne(
+      {
+        id: 'qtu3',
+        type: 'quota-timer',
+        window: '5h',
+        metric: 'limit-eta',
+        metadata: { fiveHourForecast: { projectedUsedPercent: 62 } },
+      },
+      rollingCtx,
+    );
+    expect(metaSafe?.text).toBe('⏳ 5h safe');
+    expect(metaSafe?.fg).toBe('success');
+
+    // 3. Weekly limit-eta via computeWeeklyLimitEtaMs:
+    //    <24h elapsed -> null; >=24h fast burn -> limit in X; slow burn -> safe
+    const earlyWeeklyCtx = makeCtx({
+      quotas: {
+        weekly: {
+          usedPercent: 30,
+          windowSeconds: 604_800,
+          resetsAt: NOW + 6.5 * 86_400_000, // only 12h elapsed (< 24h)
+        },
+      },
+    });
+    expect(
+      await evalOne(
+        { id: 'qtu4', type: 'quota-timer', window: 'weekly', metric: 'limit-eta' },
+        earlyWeeklyCtx,
+      ),
+    ).toBeNull();
+
+    const fastWeeklyCtx = makeCtx({
+      quotas: {
+        weekly: {
+          usedPercent: 50,
+          windowSeconds: 604_800,
+          resetsAt: NOW + 5 * 86_400_000, // 2d elapsed, 5d remaining -> ETA = 2d
+        },
+      },
+    });
+    const fastWeeklyEta = await evalOne(
+      { id: 'qtu5', type: 'quota-timer', window: 'weekly', metric: 'limit-eta' },
+      fastWeeklyCtx,
+    );
+    expect(fastWeeklyEta?.text).toBe('⏳ 7d limit in 2d');
+    expect(fastWeeklyEta?.fg).toBe('warn');
+
+    const slowWeeklyCtx = makeCtx({
+      quotas: {
+        weekly: {
+          usedPercent: 10,
+          windowSeconds: 604_800,
+          resetsAt: NOW + 4 * 86_400_000, // 3d elapsed -> ETA 27d > 4d -> safe
+        },
+      },
+    });
+    const slowWeeklyEta = await evalOne(
+      { id: 'qtu6', type: 'quota-timer', window: 'weekly', metric: 'limit-eta' },
+      slowWeeklyCtx,
+    );
+    expect(slowWeeklyEta?.text).toBe('⏳ 7d safe');
+    expect(slowWeeklyEta?.fg).toBe('success');
+  });
+
+  it('renders git-ci-status, git-fork, and vcs-revision widgets across all modes and fallbacks', async () => {
+    // git-ci-status
+    const ciFailCtx = makeCtx({
+      vcs: {
+        type: 'git',
+        pr: {
+          number: 12,
+          url: 'https://github.com/org/repo/pull/12',
+          ciChecks: { state: 'failing', failing: 1, pending: 1, success: 5 },
+        },
+      },
+    });
+    const ciFail = await evalOne({ id: 'ci1', type: 'git-ci-status', clickable: true }, ciFailCtx);
+    expect(ciFail?.text).toBe('✗1 ●1 ✓5');
+    expect(ciFail?.fg).toBe('danger');
+    expect(ciFail?.linkUrl).toBe('https://github.com/org/repo/pull/12');
+
+    const ciEmptyCtx = makeCtx({
+      vcs: {
+        type: 'git',
+        pr: {
+          number: 12,
+          url: 'https://github.com/org/repo/pull/12',
+          ciChecks: { state: 'passing', failing: 0, pending: 0, success: 0 },
+        },
+      },
+    });
+    expect(await evalOne({ id: 'ci2', type: 'git-ci-status' }, ciEmptyCtx)).toBeNull();
+    const ciZero = await evalOne(
+      { id: 'ci3', type: 'git-ci-status', hideWhenEmpty: false },
+      ciEmptyCtx,
+    );
+    expect(ciZero?.text).toBe('✓0');
+    expect(ciZero?.dim).toBe(true);
+
+    const ciText = await evalOne(
+      { id: 'ci4', type: 'git-ci-status' },
+      makeCtx(
+        {
+          vcs: {
+            type: 'git',
+            pr: {
+              number: 12,
+              url: 'https://github.com/org/repo/pull/12',
+              ciChecks: { state: 'pending', failing: 0, pending: 2, success: 3 },
+            },
+          },
+        },
+        'text',
+      ),
+    );
+    expect(ciText?.text).toBe('pend:2 ok:3');
+    expect(ciText?.fg).toBe('warn');
+
+    // git-fork
+    const forkCtx = makeCtx({
+      vcs: {
+        type: 'git',
+        isFork: true,
+        upstreamHost: 'github.com',
+        upstreamOwner: 'upstream-org',
+        upstreamRepo: 'core-lib',
+      },
+    });
+    const forkBadge = await evalOne({ id: 'fk1', type: 'git-fork' }, forkCtx);
+    expect(forkBadge?.text).toBe('⑂');
+    expect(forkBadge?.linkUrl).toBe('https://github.com/upstream-org/core-lib');
+    expect(
+      (await evalOne({ id: 'fk2', type: 'git-fork', mode: 'upstream-owner' }, forkCtx))?.text,
+    ).toBe('upstream-org');
+    expect(
+      (await evalOne({ id: 'fk3', type: 'git-fork', mode: 'upstream-repo' }, forkCtx))?.text,
+    ).toBe('core-lib');
+    expect(
+      (
+        await evalOne(
+          { id: 'fk4', type: 'git-fork', mode: 'upstream-owner/repo', clickable: false },
+          forkCtx,
+        )
+      )?.linkUrl,
+    ).toBeUndefined();
+    expect(
+      (await evalOne({ id: 'fk5', type: 'git-fork', mode: 'upstream-owner/repo' }, forkCtx))?.text,
+    ).toBe('upstream-org/core-lib');
+    expect(
+      await evalOne(
+        { id: 'fk6', type: 'git-fork' },
+        makeCtx({ vcs: { type: 'git', isFork: false } }),
+      ),
+    ).toBeNull();
+
+    // vcs-revision: JJ changeId + optional description, truncation, and Git SHA fallback
+    const jjCtx = makeCtx({
+      vcs: {
+        type: 'jj',
+        jjChangeId: 'kqxyzmnp',
+        jjDescription: 'Wire lazy Phase 2 pipeline enrichers cleanly across harnesses',
+      },
+    });
+    expect((await evalOne({ id: 'vr1', type: 'vcs-revision' }, jjCtx))?.text).toBe('📌 kqxyzmnp');
+    const jjDesc = await evalOne(
+      { id: 'vr2', type: 'vcs-revision', showDescription: true, maxLength: 24 },
+      jjCtx,
+    );
+    expect(jjDesc?.text).toContain('kqxyzmnp');
+    expect(jjDesc?.text).toContain('…');
+    expect(displayWidth(jjDesc?.text ?? '')).toBeLessThanOrEqual(24);
+
+    const gitFallbackCtx = makeCtx({
+      vcs: { type: 'git', sha: 'deadbeef12345678' },
+    });
+    expect((await evalOne({ id: 'vr3', type: 'vcs-revision' }, gitFallbackCtx))?.text).toBe(
+      '📌 deadbee',
+    );
+    expect(
+      (await evalOne({ id: 'vr4', type: 'vcs-revision', rawValue: true }, gitFallbackCtx))?.text,
+    ).toBe('deadbee');
+    expect(
+      await evalOne({ id: 'vr5', type: 'vcs-revision' }, makeCtx({ vcs: { type: 'git' } })),
+    ).toBeNull();
   });
 });

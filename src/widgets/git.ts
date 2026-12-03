@@ -551,6 +551,208 @@ export const prStatusWidget: WidgetDefinition = {
   },
 };
 
+export const gitCiStatusWidget: WidgetDefinition = {
+  type: 'git-ci-status',
+  name: 'PR / MR CI Checks',
+  description: 'CI check rollup counts (failing, pending, passing) for the active PR or MR',
+  category: 'workspace-git',
+  icon: '✓',
+  defaultPriority: 58,
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'enriched' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { hideWhenEmpty: true, clickable: false },
+  render(widgetConfig, ctx) {
+    const pr = ctx.status.vcs?.pr;
+    const ci = pr?.ciChecks;
+    if (!ci) {
+      return null;
+    }
+
+    const failing = Number.isFinite(ci.failing) && ci.failing > 0 ? Math.floor(ci.failing) : 0;
+    const pending = Number.isFinite(ci.pending) && ci.pending > 0 ? Math.floor(ci.pending) : 0;
+    const success = Number.isFinite(ci.success) && ci.success > 0 ? Math.floor(ci.success) : 0;
+    const total = failing + pending + success;
+    const hideWhenEmpty = widgetConfig.hideWhenEmpty !== false;
+
+    if (total === 0 && hideWhenEmpty) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const isTextIcons = ctx.icons.style === 'text' && !raw;
+    const failMark = raw ? '✗' : ctx.icons.ciFail || '✗';
+    const pendMark = raw ? '●' : ctx.icons.ciPending || '●';
+    const passMark = raw ? '✓' : ctx.icons.ciPass || '✓';
+    const fmtItem = (mark: string, count: number): string =>
+      isTextIcons ? `${mark}:${count}` : `${mark}${count}`;
+
+    let text: string;
+    if (total === 0) {
+      text = fmtItem(passMark, 0);
+    } else {
+      const parts: string[] = [];
+      if (failing > 0) parts.push(fmtItem(failMark, failing));
+      if (pending > 0) parts.push(fmtItem(pendMark, pending));
+      if (success > 0) parts.push(fmtItem(passMark, success));
+      text = parts.join(' ');
+    }
+
+    const defaultFg =
+      failing > 0 || ci.state === 'failing'
+        ? 'danger'
+        : pending > 0 || ci.state === 'pending'
+          ? 'warn'
+          : total > 0 || ci.state === 'passing'
+            ? 'success'
+            : 'muted';
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg,
+      defaultDim: total === 0 ? true : undefined,
+      linkUrl: widgetConfig.clickable === true ? sanitizeHttpLinkUrl(pr.url) : undefined,
+      meta: {
+        codexColor: 'status-branch',
+        state: ci.state,
+        failing,
+        pending,
+        success,
+      },
+    });
+  },
+};
+
+export const gitForkWidget: WidgetDefinition = {
+  type: 'git-fork',
+  name: 'Upstream / Fork',
+  description: 'Fork badge or upstream repository owner/name with clickable HTTPS URL',
+  category: 'workspace-git',
+  icon: '⑂',
+  defaultPriority: 34,
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'enriched' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { mode: 'badge', clickable: true },
+  render(widgetConfig, ctx) {
+    const vcs = ctx.status.vcs;
+    if (!vcs || vcs.isFork !== true) {
+      return null;
+    }
+
+    const host = vcs.upstreamHost?.trim();
+    const owner = vcs.upstreamOwner?.trim();
+    const repo = vcs.upstreamRepo?.trim();
+    const mode =
+      widgetConfig.mode === 'upstream-owner' ||
+      widgetConfig.mode === 'upstream-repo' ||
+      widgetConfig.mode === 'upstream-owner/repo'
+        ? widgetConfig.mode
+        : 'badge';
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
+    let text: string;
+    if (mode === 'badge') {
+      const badgeGlyph =
+        widgetConfig.glyph && widgetConfig.glyph.length > 0
+          ? widgetConfig.glyph
+          : ctx.icons.fork || '⑂';
+      text = raw ? '⑂' : badgeGlyph;
+    } else if (mode === 'upstream-owner') {
+      if (!owner) {
+        return null;
+      }
+      const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.fork || '⑂' : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = raw ? owner : withIcon(glyph, owner);
+    } else if (mode === 'upstream-repo') {
+      if (!repo) {
+        return null;
+      }
+      const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.fork || '⑂' : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = raw ? repo : withIcon(glyph, repo);
+    } else {
+      if (!repo) {
+        return null;
+      }
+      const core = owner ? `${owner}/${repo}` : repo;
+      const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.fork || '⑂' : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = raw ? core : withIcon(glyph, core);
+    }
+
+    const clickable = widgetConfig.clickable !== false;
+    const safeHost = resolveSafeHost(host);
+    const linkUrl =
+      clickable && safeHost && repo
+        ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner ? `${owner}/` : ''}${repo}`)
+        : clickable && safeHost && mode === 'upstream-owner' && owner
+          ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner}`)
+          : undefined;
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'widgets.git',
+      linkUrl,
+      meta: {
+        codexColor: 'status-branch',
+        isFork: true,
+        mode,
+        upstreamOwner: owner,
+        upstreamRepo: repo,
+      },
+    });
+  },
+};
+
+export const vcsRevisionWidget: WidgetDefinition = {
+  type: 'vcs-revision',
+  name: 'JJ / VCS Revision',
+  description: 'Jujutsu change ID (with optional description) or fallback Git commit SHA',
+  category: 'workspace-git',
+  icon: '📌',
+  defaultPriority: 42,
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'enriched' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { showDescription: false, maxLength: 32, showIcon: true },
+  render(widgetConfig, ctx) {
+    const vcs = ctx.status.vcs;
+    if (!vcs) {
+      return null;
+    }
+
+    const changeId = vcs.jjChangeId?.trim();
+    const sha = vcs.sha?.trim();
+    const revision = changeId || (sha ? sha.slice(0, 7) : undefined);
+    if (!revision) {
+      return null;
+    }
+
+    const desc = vcs.jjDescription?.trim();
+    const body = widgetConfig.showDescription === true && desc ? `${revision} ${desc}` : revision;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.revision : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? body : withIcon(glyph, body);
+
+    return buildWidgetSegment({ ...widgetConfig, maxLength: widgetConfig.maxLength ?? 32 }, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'widgets.git',
+      meta: {
+        codexColor: 'status-branch',
+        vcsType: vcs.type,
+        revision,
+        isJj: Boolean(changeId),
+      },
+    });
+  },
+};
+
 export const GIT_WIDGETS: WidgetDefinition[] = [
   gitBranchWidget,
   gitChangesWidget,
@@ -558,4 +760,7 @@ export const GIT_WIDGETS: WidgetDefinition[] = [
   gitWorktreeWidget,
   gitRemoteWidget,
   prStatusWidget,
+  gitCiStatusWidget,
+  gitForkWidget,
+  vcsRevisionWidget,
 ];

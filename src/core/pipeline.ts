@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import {
   colorLevelToNumber,
   type ColorLevel,
@@ -7,12 +8,18 @@ import {
 import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { parsePayload } from '../adapters/registry.js';
+import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
+import { enrichClaudeSettings } from '../enrichers/claude-settings.js';
+import { enrichClaudeStatus } from '../enrichers/claude-status.js';
+import { CLAUDE_USAGE_IDLE_REFRESH_MS, enrichClaudeUsage } from '../enrichers/claude-usage.js';
 import { enrichGit } from '../enrichers/git.js';
 import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
+import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
 import { enrichStartupCache } from '../enrichers/startup-cache.js';
 import { enrichTranscript } from '../enrichers/transcript.js';
-import { renderAnsi } from '../render/ansi.js';
+import { recordAndForecastFiveHourBlock } from '../enrichers/usage-history.js';
+import { prependConfigWarningSegment, renderAnsi } from '../render/ansi.js';
 import {
   renderCodexTreePreviewAnsi,
   renderCodexUiTree,
@@ -21,6 +28,7 @@ import {
 import type { RenderedLine } from '../render/ir.js';
 import { renderPlain } from '../render/plain.js';
 import { getIconSet, getTheme } from '../render/themes.js';
+import { setFiveHourForecast } from '../widgets/quota.js';
 import { evaluateLines } from '../widgets/registry.js';
 import type {
   NormalizedStatusContext,
@@ -29,6 +37,27 @@ import type {
   ResolvedStatuslineConfig,
   WidgetContext,
 } from './types.js';
+
+const VCS_WIDGET_TYPES: readonly WidgetType[] = [
+  'git-branch',
+  'git-changes',
+  'git-sha',
+  'git-worktree',
+  'git-remote',
+  'git-fork',
+  'git-ci-status',
+  'pr-status',
+  'vcs-revision',
+  'git-root-dir',
+];
+
+const CLAUDE_SETTINGS_WIDGET_TYPES: readonly WidgetType[] = [
+  'sandbox',
+  'voice-status',
+  'remote-control',
+  'account',
+  'context-usable',
+];
 
 export interface PipelineResult {
   status: NormalizedStatusContext;
@@ -72,6 +101,128 @@ function collectActiveWidgetTypes(config: ResolvedStatuslineConfig): Set<WidgetT
   return types;
 }
 
+function hasAnyWidget(active: Set<WidgetType>, candidates: readonly WidgetType[]): boolean {
+  for (const type of candidates) {
+    if (active.has(type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveMaxTokenSpeedWindowSeconds(config: ResolvedStatuslineConfig): number | undefined {
+  let maxWindow = 0;
+  for (const line of config.lines) {
+    for (const widget of line) {
+      if (
+        widget.type === 'token-speed' &&
+        typeof widget.windowSeconds === 'number' &&
+        Number.isFinite(widget.windowSeconds) &&
+        widget.windowSeconds > maxWindow
+      ) {
+        maxWindow = widget.windowSeconds;
+      }
+    }
+  }
+  return maxWindow > 0 ? maxWindow : undefined;
+}
+
+function resolveFallbackCacheTtlSeconds(config: ResolvedStatuslineConfig): number | undefined {
+  for (const line of config.lines) {
+    for (const widget of line) {
+      if (
+        widget.type === 'cache-timer' &&
+        typeof widget.fallbackTtl === 'number' &&
+        Number.isFinite(widget.fallbackTtl) &&
+        widget.fallbackTtl > 0
+      ) {
+        return widget.fallbackTtl;
+      }
+    }
+  }
+  return undefined;
+}
+
+function needsFiveHourForecast(config: ResolvedStatuslineConfig): boolean {
+  for (const line of config.lines) {
+    for (const widget of line) {
+      if (
+        widget.type === 'quota-timer' &&
+        (widget.window === undefined || widget.window === '5h') &&
+        (widget.metric === 'forecast' || widget.metric === 'limit-eta')
+      ) {
+        return true;
+      }
+      if (
+        widget.type === 'rate-limit-5h' &&
+        (widget.showForecast === true || widget.showLimitEta === true)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isClaudeTranscriptIdle(transcriptPath: string | undefined, now: number): boolean {
+  if (!transcriptPath || transcriptPath.trim().length === 0) {
+    return false;
+  }
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile()) {
+      return false;
+    }
+    return now - stat.mtimeMs > CLAUDE_USAGE_IDLE_REFRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
+function shouldEnrichClaudeUsage(
+  status: NormalizedStatusContext,
+  config: ResolvedStatuslineConfig,
+  activeWidgets: Set<WidgetType>,
+  now: number,
+): boolean {
+  if (status.harness.id !== 'claude') {
+    return false;
+  }
+  if (activeWidgets.has('extra-usage') || activeWidgets.has('model-quota')) {
+    return true;
+  }
+  for (const line of config.lines) {
+    for (const widget of line) {
+      if (widget.type === 'quota-timer' && widget.window === 'fable') {
+        return true;
+      }
+    }
+  }
+  const hasRateLimitWidget =
+    activeWidgets.has('rate-limit-5h') ||
+    activeWidgets.has('rate-limit-weekly') ||
+    activeWidgets.has('quota-timer');
+  if (hasRateLimitWidget && isClaudeTranscriptIdle(status.session.transcriptPath, now)) {
+    return true;
+  }
+  return false;
+}
+
+async function enrichVcs(
+  status: NormalizedStatusContext,
+  options: { now: number; cacheDir?: string; cacheTtlSeconds?: number },
+): Promise<NormalizedStatusContext> {
+  const cwd = status.workspace.cwd;
+  const isJjRepo = status.vcs?.type === 'jj' || Boolean(cwd && detectJjRoot(cwd));
+  if (isJjRepo) {
+    const jjEnriched = await enrichJj(status, options);
+    if (jjEnriched.vcs?.type === 'jj') {
+      return jjEnriched;
+    }
+  }
+  return enrichGit(status, options);
+}
+
 async function renderFromContext(
   status: NormalizedStatusContext,
   resolvedConfig: ResolvedStatuslineConfig,
@@ -92,11 +243,17 @@ async function renderFromContext(
     ...(allowCustomCommands !== undefined ? { allowCustomCommands } : {}),
   };
 
+  const renderOpts = configWarnings && configWarnings.length > 0 ? { configWarnings } : undefined;
   const lines = await evaluateLines(resolvedConfig.lines, widgetCtx);
-  const ansi = renderAnsi(lines, resolvedConfig, status);
-  const plain = renderPlain(lines, resolvedConfig);
+  const ansi = renderAnsi(lines, resolvedConfig, status, renderOpts);
+  const plain = renderPlain(
+    renderOpts ? prependConfigWarningSegment(lines, configWarnings) : lines,
+    resolvedConfig,
+  );
   const codexTree =
-    status.harness.id === 'codex' ? renderCodexUiTree(lines, resolvedConfig, status) : undefined;
+    status.harness.id === 'codex'
+      ? renderCodexUiTree(lines, resolvedConfig, status, renderOpts)
+      : undefined;
 
   const durationMs = Math.round((performance.now() - startMs) * 100) / 100;
 
@@ -115,9 +272,9 @@ async function renderFromContext(
 /**
  * Full statusline rendering pipeline:
  * Load config -> Parse payload -> Resolve per-harness overrides ->
- * Enrich (Git + Transcript + lazy Grok usage in parallel, then Grok session speed,
- * Startup telemetry cache, and lazy PR/MR review ONLY when `pr-status` is active) ->
- * Evaluate widgets -> Render ANSI / Plain / Codex UI Tree.
+ * Lazily enrich ONLY active widget dependencies (JJ/Git, Transcript, Grok usage/speed,
+ * Claude settings/status/skills/OAuth usage, Startup telemetry cache, 5h forecast history,
+ * and PR/MR + CI review) -> Evaluate widgets -> Render ANSI / Plain / Codex UI Tree.
  */
 export async function runPipeline(
   rawPayload: unknown,
@@ -132,8 +289,9 @@ export async function runPipeline(
   } else {
     const loaded = loadConfigSafe();
     rawConfig = loaded.config;
-    if (loaded.hasError && loaded.warnings.length > 0) {
-      loadedWarnings = loaded.warnings;
+    if (loaded.hasError) {
+      loadedWarnings =
+        loaded.warnings.length > 0 ? loaded.warnings : ['Configuration file failed to load'];
     }
   }
   const configWarnings =
@@ -190,44 +348,120 @@ export async function runPipeline(
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
 
   if (!options?.skipEnrichers) {
+    const needVcs = hasAnyWidget(activeWidgets, VCS_WIDGET_TYPES);
     const needTurns = activeWidgets.has('turn-count');
+    const needCompactions =
+      activeWidgets.has('compaction-count') || activeWidgets.has('turn-count');
     const needSpeed = activeWidgets.has('token-speed') || activeWidgets.has('api-duration');
-    const needSessionCache = activeWidgets.has('cache-rate');
+    const speedWindowSeconds = resolveMaxTokenSpeedWindowSeconds(resolvedConfig);
+    const needSessionCache = activeWidgets.has('cache-rate') || activeWidgets.has('cache-io');
+    const needCacheAnchor = activeWidgets.has('cache-timer');
+    const fallbackCacheTtlSeconds = resolveFallbackCacheTtlSeconds(resolvedConfig);
     const needGrokUsage =
       status.harness.id === 'grok' &&
-      (activeWidgets.has('rate-limit-5h') || activeWidgets.has('rate-limit-weekly'));
+      (activeWidgets.has('rate-limit-5h') ||
+        activeWidgets.has('rate-limit-weekly') ||
+        activeWidgets.has('spend-limit') ||
+        activeWidgets.has('quota-timer') ||
+        activeWidgets.has('account'));
+    const needClaudeStatus = status.harness.id === 'claude' && activeWidgets.has('claude-status');
+    const needClaudeUsage = shouldEnrichClaudeUsage(status, resolvedConfig, activeWidgets, now);
 
-    const [gitOutcome, transcriptOutcome, grokOutcome] = await Promise.allSettled([
-      enrichGit(status, { now, cacheDir: options?.cacheDir }),
-      enrichTranscript(status, { needTurns, needSpeed, needSessionCache }),
-      needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),
-    ]);
+    const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome, claudeUsageOutcome] =
+      await Promise.allSettled([
+        needVcs
+          ? enrichVcs(status, {
+              now,
+              cacheDir: options?.cacheDir,
+              cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
+            })
+          : Promise.resolve(status),
+        enrichTranscript(status, {
+          needTurns,
+          needCompactions,
+          needSpeed,
+          ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
+          needSessionCache,
+          needCacheAnchor,
+          ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
+          now,
+        }),
+        needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),
+        needClaudeStatus
+          ? enrichClaudeStatus(status, { now, cacheDir: options?.cacheDir })
+          : Promise.resolve(status),
+        needClaudeUsage
+          ? enrichClaudeUsage(status, { now, cacheDir: options?.cacheDir })
+          : Promise.resolve(status),
+      ]);
 
-    if (gitOutcome.status === 'fulfilled') {
-      status = {
-        ...status,
-        vcs: gitOutcome.value.vcs,
-      };
+    if (vcsOutcome.status === 'fulfilled') {
+      const vcsVal = vcsOutcome.value;
+      if (vcsVal.vcs || vcsVal.workspace.repoRoot !== status.workspace.repoRoot) {
+        status = {
+          ...status,
+          ...(vcsVal.vcs ? { vcs: vcsVal.vcs } : {}),
+          ...(vcsVal.workspace.repoRoot && !status.workspace.repoRoot
+            ? { workspace: { ...status.workspace, repoRoot: vcsVal.workspace.repoRoot } }
+            : {}),
+        };
+      }
     }
 
     if (transcriptOutcome.status === 'fulfilled') {
+      const trVal = transcriptOutcome.value;
       status = {
         ...status,
-        session: transcriptOutcome.value.session,
-        tokens: transcriptOutcome.value.tokens,
-        ...(transcriptOutcome.value.promptCache
-          ? { promptCache: transcriptOutcome.value.promptCache }
-          : {}),
-        ...(transcriptOutcome.value.speed ? { speed: transcriptOutcome.value.speed } : {}),
-        contextWindow: transcriptOutcome.value.contextWindow,
+        session: trVal.session,
+        tokens: trVal.tokens,
+        ...(trVal.promptCache ? { promptCache: trVal.promptCache } : {}),
+        ...(trVal.speed ? { speed: trVal.speed } : {}),
+        contextWindow: trVal.contextWindow,
       };
     }
 
-    if (grokOutcome.status === 'fulfilled' && grokOutcome.value.quotas) {
+    if (grokOutcome.status === 'fulfilled') {
+      const grokVal = grokOutcome.value;
+      if (grokVal.quotas || grokVal.harness.planTier !== status.harness.planTier) {
+        status = {
+          ...status,
+          ...(grokVal.harness.planTier && !status.harness.planTier
+            ? { harness: { ...status.harness, planTier: grokVal.harness.planTier } }
+            : {}),
+          ...(grokVal.quotas ? { quotas: grokVal.quotas } : {}),
+        };
+      }
+    }
+
+    if (
+      claudeStatusOutcome.status === 'fulfilled' &&
+      claudeStatusOutcome.value.harness.serviceStatus
+    ) {
       status = {
         ...status,
-        quotas: grokOutcome.value.quotas,
+        harness: {
+          ...status.harness,
+          serviceStatus: claudeStatusOutcome.value.harness.serviceStatus,
+        },
       };
+    }
+
+    if (claudeUsageOutcome.status === 'fulfilled' && claudeUsageOutcome.value.quotas) {
+      status = {
+        ...status,
+        quotas: claudeUsageOutcome.value.quotas,
+      };
+    }
+
+    if (
+      status.harness.id === 'claude' &&
+      hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES)
+    ) {
+      status = enrichClaudeSettings(status);
+    }
+
+    if (status.harness.id === 'claude' && activeWidgets.has('skills')) {
+      status = enrichClaudeSkills(status, { now, cacheDir: options?.cacheDir });
     }
 
     if (status.harness.id === 'grok' && !status.speed && activeWidgets.has('token-speed')) {
@@ -236,9 +470,26 @@ export async function runPipeline(
 
     status = await enrichStartupCache(status, { now, cacheDir: options?.cacheDir });
 
-    // Lazily invoke PR/MR review enricher ONLY when `pr-status` is active and PR is not already native
-    if (activeWidgets.has('pr-status') && !status.vcs?.pr) {
-      status = await enrichReview(status, { now, cacheDir: options?.cacheDir });
+    if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {
+      const forecast = recordAndForecastFiveHourBlock(status.quotas.fiveHour, {
+        now,
+        cacheDir: options?.cacheDir,
+      });
+      setFiveHourForecast(status.quotas.fiveHour, forecast);
+    }
+
+    // Lazily invoke PR/MR review + CI enricher ONLY when `pr-status` or `git-ci-status` is active
+    const needPrStatus = activeWidgets.has('pr-status');
+    const needCiChecks = activeWidgets.has('git-ci-status');
+    if (
+      (needPrStatus || needCiChecks) &&
+      (!status.vcs?.pr || (needCiChecks && !status.vcs.pr.ciChecks))
+    ) {
+      status = await enrichReview(status, {
+        now,
+        cacheDir: options?.cacheDir,
+        needCiChecks,
+      });
     }
   }
 

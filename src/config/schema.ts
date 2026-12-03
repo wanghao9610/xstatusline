@@ -12,6 +12,7 @@ export const WIDGET_TYPES = [
   'context-bar',
   'context-window',
   'exceeds-200k',
+  'compaction-count',
   // Tokens, Speed & Cache
   'tokens-input',
   'tokens-output',
@@ -30,6 +31,7 @@ export const WIDGET_TYPES = [
   'rate-limit-5h',
   'rate-limit-weekly',
   'spend-limit',
+  'extra-usage',
   'model-quota',
   'quota-timer',
   'banked-resets',
@@ -58,6 +60,10 @@ export const WIDGET_TYPES = [
   'fast-mode',
   'version',
   'account',
+  'skills',
+  'voice-status',
+  'remote-control',
+  'claude-status',
   // Workspace & Git
   'cwd',
   'added-dirs',
@@ -68,6 +74,9 @@ export const WIDGET_TYPES = [
   'git-worktree',
   'git-remote',
   'pr-status',
+  'git-ci-status',
+  'git-fork',
+  'vcs-revision',
   // System & Custom
   'free-memory',
   'terminal-width',

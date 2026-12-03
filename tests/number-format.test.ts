@@ -286,8 +286,8 @@ describe('helpers: buildWidgetSegment, minimalistMode, glyph, dim, excludeFromAu
 });
 
 describe('Phase 1 foundation: schema, store hasError/threading, and themes/icons', () => {
-  it('validates new schema fields while keeping version: 1 and 67 widget types intact', () => {
-    expect(WIDGET_TYPES.length).toBe(67);
+  it('validates new schema fields while keeping version: 1 and 76 widget types intact', () => {
+    expect(WIDGET_TYPES.length).toBe(76);
 
     const parsedWidget = WidgetConfigSchema.parse({
       id: 'w1',

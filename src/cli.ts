@@ -26,6 +26,7 @@ const COLOR_LEVEL_NAMES: readonly ColorLevel[] = ['none', '16', '256', 'truecolo
 const SUBCOMMANDS = new Set([
   'help',
   'render',
+  'hook',
   'tui',
   'config',
   'mcp',
@@ -51,6 +52,7 @@ function formatMainHelp(): string {
     'Commands:',
     '  tui, config              Launch the interactive Ink configuration TUI',
     '  render                   Render stdin JSON to ANSI/plain/JSON statusline (hot path)',
+    '  hook                     Record Claude Code hook events silently from stdin (--hook)',
     '  install [target]         Install into claude | agy | grok | codex | all (omit to show status)',
     '  uninstall [target]       Safely uninstall from claude | agy | grok | codex | all (omit to show status)',
     '  preview                  Render realistic fixture previews (--all, --harness, --width, --theme)',
@@ -64,6 +66,7 @@ function formatMainHelp(): string {
     'Global Options:',
     '  -h, --help               Show help (top-level or per subcommand)',
     '  -v, --version            Print CLI version',
+    '  --hook                   Record Claude Code hook stdin JSON silently (alias for `hook`)',
     '',
     'Render Options (also accepted without subcommand when piping stdin):',
     '  --harness <id>           claude | agy | grok | codex | generic (auto-detected if omitted)',
@@ -734,6 +737,26 @@ async function handleCapture(argv: string[]): Promise<number> {
   });
 }
 
+async function handleHook(argv: string[]): Promise<number> {
+  if (argv.includes('-h') || argv.includes('--help')) {
+    process.stdout.write(
+      [
+        'Usage: xstatusline hook',
+        '       xstatusline --hook',
+        '',
+        'Silently reads Claude Code hook stdin JSON (PreToolUse / UserPromptSubmit)',
+        'for the skills widget, persists activity to private cache, emits no stdout,',
+        'and always exits 0.',
+        '',
+      ].join('\n'),
+    );
+    return 0;
+  }
+
+  const { runHookCommand } = await import('./commands/hook-cmd.js');
+  return runHookCommand();
+}
+
 function looksLikeRenderFlags(argv: string[]): boolean {
   return argv.some(
     (arg) =>
@@ -780,6 +803,10 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (argv.includes('--hook') && (!first || first.startsWith('-') || first === 'render')) {
+    return handleHook(argv);
+  }
+
   if (first && !first.startsWith('-')) {
     const cmd = first.toLowerCase();
     const subArgv = argv.slice(1);
@@ -794,6 +821,8 @@ export async function runCli(argv: string[]): Promise<number> {
     switch (cmd) {
       case 'render':
         return handleRender(subArgv);
+      case 'hook':
+        return handleHook(subArgv);
       case 'tui':
       case 'config':
         return handleTui(subArgv);

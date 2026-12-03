@@ -1,5 +1,6 @@
-import type { WidgetConfig } from '../config/schema.js';
-import type { WidgetDefinition } from '../core/types.js';
+import { colorLevelToNumber, type WidgetConfig } from '../config/schema.js';
+import type { ServiceStatusHistoryLevel, WidgetDefinition } from '../core/types.js';
+import { ansiColorCode } from '../render/ansi.js';
 import {
   buildWidgetSegment,
   formatDuration,
@@ -8,6 +9,38 @@ import {
   resolveWidgetGlyph,
   withIcon,
 } from './helpers.js';
+
+const CLAUDE_STATUS_URL = 'https://status.claude.com';
+const ANSI_RESET = '\u001B[0m';
+const STATUS_HISTORY_COLORS: Record<ServiceStatusHistoryLevel, string> = {
+  none: '#4ade80',
+  minor: '#facc15',
+  major: '#fb923c',
+  critical: '#f87171',
+};
+
+function normalizeServiceStatusIndicator(raw: string): {
+  label: 'ok' | 'minor' | 'major' | 'critical' | 'maintenance' | '?';
+  fg: string;
+  dim?: boolean;
+} {
+  switch (raw.trim().toLowerCase()) {
+    case 'none':
+    case 'ok':
+    case 'operational':
+      return { label: 'ok', fg: 'success' };
+    case 'minor':
+      return { label: 'minor', fg: 'warn' };
+    case 'major':
+      return { label: 'major', fg: 'warn' };
+    case 'critical':
+      return { label: 'critical', fg: 'danger' };
+    case 'maintenance':
+      return { label: 'maintenance', fg: 'info' };
+    default:
+      return { label: '?', fg: 'muted', dim: true };
+  }
+}
 
 const DEFAULT_EFFORT_LEVEL_COLORS: Record<string, string> = {
   off: 'muted',
@@ -971,6 +1004,312 @@ export const accountWidget: WidgetDefinition = {
   },
 };
 
+export const skillsWidget: WidgetDefinition = {
+  type: 'skills',
+  name: 'Skills Activity',
+  description: 'Active or invoked Claude Code skills tracked via managed --hook events',
+  category: 'harness',
+  icon: '🧩',
+  defaultPriority: 44,
+  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { mode: 'current', hideWhenEmpty: false },
+  render(widgetConfig, ctx) {
+    const skills = ctx.status.session.skills;
+    if (!skills && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
+      return null;
+    }
+
+    const mode =
+      widgetConfig.mode === 'count' || widgetConfig.mode === 'list' ? widgetConfig.mode : 'current';
+    const hideWhenEmpty = widgetConfig.hideWhenEmpty === true;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
+    let rawCore: string;
+    let displayCore: string;
+    let isEmpty = false;
+
+    if (mode === 'count') {
+      const totalCalls =
+        skills && Number.isFinite(skills.totalCalls) && skills.totalCalls > 0
+          ? Math.floor(skills.totalCalls)
+          : 0;
+      if (totalCalls === 0) {
+        if (hideWhenEmpty) {
+          return null;
+        }
+        isEmpty = true;
+        rawCore = 'none';
+        displayCore = 'none';
+      } else {
+        rawCore = String(totalCalls);
+        displayCore = `${totalCalls} ${totalCalls === 1 ? 'skill' : 'skills'}`;
+      }
+    } else if (mode === 'list') {
+      const recent = (skills?.recent ?? []).map((entry) => entry.trim()).filter(Boolean);
+      if (recent.length === 0) {
+        if (hideWhenEmpty) {
+          return null;
+        }
+        isEmpty = true;
+        rawCore = 'none';
+        displayCore = 'none';
+      } else {
+        rawCore = recent.join(', ');
+        displayCore = rawCore;
+      }
+    } else {
+      const current = skills?.current?.trim();
+      if (!current) {
+        if (hideWhenEmpty) {
+          return null;
+        }
+        isEmpty = true;
+        rawCore = 'none';
+        displayCore = 'none';
+      } else {
+        rawCore = current;
+        displayCore = current;
+      }
+    }
+
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.skills : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? rawCore : withIcon(glyph, displayCore);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: isEmpty ? 'muted' : 'accent',
+      defaultDim: isEmpty ? true : undefined,
+      meta: {
+        codexColor: 'status-mode',
+        mode,
+        current: skills?.current,
+        totalCalls: skills?.totalCalls ?? 0,
+        recentCount: skills?.recent?.length ?? 0,
+      },
+    });
+  },
+};
+
+export const voiceStatusWidget: WidgetDefinition = {
+  type: 'voice-status',
+  name: 'Voice Status',
+  description: 'Claude Code voice mode status from layered settings (voiceEnabled)',
+  category: 'harness',
+  icon: '🎤',
+  defaultPriority: 36,
+  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { style: 'icon-text', hideWhenOff: false },
+  render(widgetConfig, ctx) {
+    const enabled = ctx.status.session.voiceEnabled;
+    if (typeof enabled !== 'boolean') {
+      return null;
+    }
+    if (widgetConfig.hideWhenOff === true && !enabled) {
+      return null;
+    }
+
+    const style =
+      widgetConfig.style === 'icon' ||
+      widgetConfig.style === 'text' ||
+      widgetConfig.style === 'word'
+        ? widgetConfig.style
+        : 'icon-text';
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
+    let text: string;
+    if (raw) {
+      text = enabled ? 'on' : 'off';
+    } else if (style === 'icon') {
+      const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.voice);
+      text = glyph || (enabled ? '●' : '○');
+    } else if (style === 'text') {
+      text = enabled ? 'Voice: on' : 'Voice: off';
+    } else if (style === 'word') {
+      text = enabled ? 'Voice' : 'Off';
+    } else {
+      const defaultIcon = ctx.icons.style === 'text' ? '' : ctx.icons.voice;
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = withIcon(glyph, enabled ? 'Voice: on' : 'Voice: off');
+    }
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: enabled ? 'success' : 'muted',
+      defaultDim: enabled ? undefined : true,
+      meta: { codexColor: 'status-mode', voiceEnabled: enabled, style },
+    });
+  },
+};
+
+export const remoteControlWidget: WidgetDefinition = {
+  type: 'remote-control',
+  name: 'Remote Control',
+  description: 'Claude Code remote control session state from layered settings',
+  category: 'harness',
+  icon: '📡',
+  defaultPriority: 36,
+  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { style: 'icon-text', hideWhenOff: false },
+  render(widgetConfig, ctx) {
+    const enabled = ctx.status.session.remoteControlEnabled;
+    if (typeof enabled !== 'boolean') {
+      return null;
+    }
+    if (widgetConfig.hideWhenOff === true && !enabled) {
+      return null;
+    }
+
+    const style =
+      widgetConfig.style === 'icon' ||
+      widgetConfig.style === 'text' ||
+      widgetConfig.style === 'word' ||
+      widgetConfig.style === 'label-check' ||
+      widgetConfig.style === 'label-mark'
+        ? widgetConfig.style
+        : 'icon-text';
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
+    let text: string;
+    if (raw) {
+      text = enabled ? 'on' : 'off';
+    } else if (style === 'icon') {
+      const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.remote);
+      text = glyph || (enabled ? '●' : '○');
+    } else if (style === 'text') {
+      text = enabled ? 'Remote: on' : 'Remote: off';
+    } else if (style === 'word') {
+      text = enabled ? 'Remote' : 'Off';
+    } else if (style === 'label-check') {
+      text = enabled ? 'Remote ✓' : 'Remote ✗';
+    } else if (style === 'label-mark') {
+      text = enabled ? 'Remote ●' : 'Remote ○';
+    } else {
+      const defaultIcon = ctx.icons.style === 'text' ? '' : ctx.icons.remote;
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = withIcon(glyph, enabled ? 'Remote: on' : 'Remote: off');
+    }
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: enabled ? 'info' : 'muted',
+      defaultDim: enabled ? undefined : true,
+      meta: { codexColor: 'status-mode', remoteControlEnabled: enabled, style },
+    });
+  },
+};
+
+export const claudeStatusWidget: WidgetDefinition = {
+  type: 'claude-status',
+  name: 'Claude Service Status',
+  description: 'Live status.claude.com health indicator with optional 48h incident history strip',
+  category: 'harness',
+  icon: '●',
+  defaultPriority: 32,
+  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { showHistory: false, clickable: true },
+  render(widgetConfig, ctx) {
+    const svc = ctx.status.harness.serviceStatus;
+    if (!svc || !svc.indicator?.trim()) {
+      return null;
+    }
+
+    const info = normalizeServiceStatusIndicator(svc.indicator);
+    const linkUrl = widgetConfig.clickable !== false ? CLAUDE_STATUS_URL : undefined;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
+    if (raw) {
+      return buildWidgetSegment(widgetConfig, ctx, {
+        text: info.label,
+        defaultPriority: this.defaultPriority,
+        defaultFg: info.fg,
+        defaultDim: info.dim,
+        linkUrl,
+        meta: {
+          codexColor: 'status-state',
+          indicator: svc.indicator,
+          label: info.label,
+          stale: Boolean(svc.stale),
+        },
+      });
+    }
+
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.serviceStatus : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const statusText = withIcon(glyph, info.label);
+
+    const history =
+      widgetConfig.showHistory === true && Array.isArray(svc.history) && svc.history.length > 0
+        ? svc.history.slice(-8)
+        : undefined;
+
+    if (history) {
+      const effectiveColorLevel = Math.min(
+        colorLevelToNumber(ctx.config.colorLevel),
+        ctx.status.terminal.colorLevel,
+      ) as 0 | 1 | 2 | 3;
+
+      let text: string;
+      if (effectiveColorLevel > 0) {
+        const prefixColor = widgetConfig.fg ?? ctx.config.globalFg ?? info.fg;
+        const prefixCode = ansiColorCode(prefixColor, false, effectiveColorLevel, ctx.theme);
+        const coloredPrefix = prefixCode ? `${prefixCode}${statusText}${ANSI_RESET}` : statusText;
+        const coloredBlocks = history
+          .map((level) => {
+            const hex = STATUS_HISTORY_COLORS[level] ?? STATUS_HISTORY_COLORS.none;
+            const blockCode = ansiColorCode(hex, false, effectiveColorLevel, ctx.theme);
+            return blockCode ? `${blockCode}█${ANSI_RESET}` : '█';
+          })
+          .join('');
+        text = `${coloredPrefix} ${coloredBlocks}`;
+      } else {
+        text = `${statusText} ${'█'.repeat(history.length)}`;
+      }
+
+      return buildWidgetSegment(widgetConfig, ctx, {
+        text,
+        rawAnsi: true,
+        defaultPriority: this.defaultPriority,
+        defaultFg: info.fg,
+        defaultDim: info.dim,
+        linkUrl,
+        meta: {
+          codexColor: 'status-state',
+          indicator: svc.indicator,
+          label: info.label,
+          stale: Boolean(svc.stale),
+          history,
+        },
+      });
+    }
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text: statusText,
+      defaultPriority: this.defaultPriority,
+      defaultFg: info.fg,
+      defaultDim: info.dim,
+      linkUrl,
+      meta: {
+        codexColor: 'status-state',
+        indicator: svc.indicator,
+        label: info.label,
+        stale: Boolean(svc.stale),
+      },
+    });
+  },
+};
+
 export const SESSION_WIDGETS: WidgetDefinition[] = [
   sessionClockWidget,
   apiDurationWidget,
@@ -995,4 +1334,8 @@ export const SESSION_WIDGETS: WidgetDefinition[] = [
   fastModeWidget,
   versionWidget,
   accountWidget,
+  skillsWidget,
+  voiceStatusWidget,
+  remoteControlWidget,
+  claudeStatusWidget,
 ];

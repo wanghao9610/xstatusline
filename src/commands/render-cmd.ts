@@ -2,6 +2,10 @@ import type { StatuslineConfig } from '../config/schema.js';
 import { loadConfigSafe } from '../config/store.js';
 import { runPipeline } from '../core/pipeline.js';
 import type { HarnessId } from '../core/types.js';
+import {
+  isDispatchableClaudeHookPayload,
+  recordClaudeHookEvent,
+} from '../enrichers/claude-hooks.js';
 import { renderJsonDebug } from '../render/plain.js';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
@@ -12,6 +16,8 @@ export interface RenderCommandOptions {
   width?: number;
   colorLevel?: 0 | 1 | 2 | 3;
   configPath?: string;
+  cacheDir?: string;
+  env?: NodeJS.ProcessEnv;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
   config?: StatuslineConfig;
@@ -92,15 +98,35 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       return 0;
     }
 
-    const config =
-      options.config ??
-      (options.configPath ? loadConfigSafe({ configPath: options.configPath }).config : undefined);
+    // Quietly capture Claude hook payloads piped through wrapped statusline commands
+    // instead of printing a garbled statusline onto hook stdout.
+    if (isDispatchableClaudeHookPayload(parsed)) {
+      recordClaudeHookEvent(parsed, {
+        cacheDir: options.cacheDir,
+        env: options.env,
+        now: options.now,
+      });
+      return 0;
+    }
+
+    let config = options.config;
+    let configWarnings: string[] | undefined;
+    if (!config && options.configPath) {
+      const loaded = loadConfigSafe({ configPath: options.configPath, env: options.env });
+      config = loaded.config;
+      if (loaded.hasError) {
+        configWarnings =
+          loaded.warnings.length > 0 ? loaded.warnings : ['Configuration file failed to load'];
+      }
+    }
 
     const result = await runPipeline(parsed, {
       harness: options.harness,
       config,
       terminalWidth: options.width,
       colorLevel: options.colorLevel,
+      cacheDir: options.cacheDir,
+      configWarnings,
       skipEnrichers: options.skipEnrichers,
       now: options.now,
     });

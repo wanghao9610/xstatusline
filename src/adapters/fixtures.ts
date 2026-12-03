@@ -2,6 +2,7 @@ import type {
   AdapterParseOptions,
   NormalizedStatusContext,
   PrimaryHarnessId,
+  ServiceStatusHistoryLevel,
 } from '../core/types.js';
 import { parsePayload } from './registry.js';
 
@@ -377,6 +378,18 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
     remoteHost: 'github.com',
     remoteOwner: 'dev',
     remoteRepo: 'xstatusline',
+    upstreamHost: 'github.com',
+    upstreamOwner: 'xstatusline',
+    upstreamRepo: 'xstatusline',
+    isFork: true,
+    pr: {
+      number: 142,
+      url: 'https://github.com/dev/xstatusline/pull/142',
+      reviewState: 'APPROVED',
+      title: 'Expand multi-harness widgets',
+      kind: 'pr',
+      ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
+    },
   },
   agy: {
     type: 'git',
@@ -393,6 +406,18 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
     remoteHost: 'github.com',
     remoteOwner: 'dev',
     remoteRepo: 'xstatusline',
+    upstreamHost: 'github.com',
+    upstreamOwner: 'xstatusline',
+    upstreamRepo: 'xstatusline',
+    isFork: true,
+    pr: {
+      number: 142,
+      url: 'https://github.com/dev/xstatusline/pull/142',
+      reviewState: 'APPROVED',
+      title: 'Expand multi-harness widgets',
+      kind: 'pr',
+      ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
+    },
   },
   grok: {
     type: 'git',
@@ -409,6 +434,18 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
     remoteHost: 'github.com',
     remoteOwner: 'dev',
     remoteRepo: 'xstatusline',
+    upstreamHost: 'github.com',
+    upstreamOwner: 'xstatusline',
+    upstreamRepo: 'xstatusline',
+    isFork: true,
+    pr: {
+      number: 142,
+      url: 'https://github.com/dev/xstatusline/pull/142',
+      reviewState: 'APPROVED',
+      title: 'Expand multi-harness widgets',
+      kind: 'pr',
+      ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
+    },
   },
   codex: {
     type: 'git',
@@ -425,6 +462,18 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
     remoteHost: 'github.com',
     remoteOwner: 'dev',
     remoteRepo: 'xstatusline',
+    upstreamHost: 'github.com',
+    upstreamOwner: 'xstatusline',
+    upstreamRepo: 'xstatusline',
+    isFork: true,
+    pr: {
+      number: 142,
+      url: 'https://github.com/dev/xstatusline/pull/142',
+      reviewState: 'APPROVED',
+      title: 'Expand multi-harness widgets',
+      kind: 'pr',
+      ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
+    },
   },
 };
 
@@ -443,10 +492,33 @@ export function getMockStatusContext(
   const gitMock = MOCK_GIT_ENRICHMENT[harnessId];
   const mockSessionPatch: Partial<NormalizedStatusContext['session']> =
     harnessId === 'agy'
-      ? { durationMs: 642_000, apiDurationMs: 118_500, turnCount: 9, compactionCount: 1 }
+      ? {
+          durationMs: 642_000,
+          apiDurationMs: 118_500,
+          turnCount: 9,
+          compactionCount: 1,
+          compactionDetails: { auto: 1, manual: 0, unknown: 0, reclaimedTokens: 128_000 },
+        }
       : harnessId === 'codex'
         ? {}
-        : { turnCount: 8, compactionCount: 0 };
+        : harnessId === 'claude'
+          ? {
+              turnCount: 8,
+              compactionCount: 1,
+              compactionDetails: { auto: 1, manual: 0, unknown: 0, reclaimedTokens: 84_500 },
+              voiceEnabled: true,
+              remoteControlEnabled: true,
+              skills: {
+                current: 'code-review',
+                totalCalls: 3,
+                recent: ['plan', 'test-runner', 'code-review'],
+              },
+            }
+          : {
+              turnCount: 8,
+              compactionCount: 1,
+              compactionDetails: { auto: 0, manual: 1, unknown: 0, reclaimedTokens: 62_400 },
+            };
   const mockSpeed =
     parsed.speed ??
     (harnessId === 'agy'
@@ -467,32 +539,78 @@ export function getMockStatusContext(
   const mockHarness =
     harnessId === 'grok' && !parsed.harness.planTier
       ? { ...parsed.harness, planTier: 'Premium' }
-      : parsed.harness;
-  const mockQuotas =
-    parsed.quotas ??
-    (harnessId === 'grok'
-      ? {
-          weekly: {
-            label: 'plan',
-            usedPercent: 28,
-            remainingPercent: 72,
-            resetsAt: now + (7 * 24 + 22) * 3_600_000,
-          },
-          extra: {
-            'on-demand': {
-              label: 'on-demand',
-              usedPercent: 24.8,
-              remainingPercent: 75.2,
-              remainingAmount: 37.6,
-              usedUsd: 12.4,
-              limitUsd: 50,
-              currency: 'USD',
-              period: 'on-demand',
-              resetsAt: now + (7 * 24 + 22) * 3_600_000,
+      : harnessId === 'claude'
+        ? {
+            ...parsed.harness,
+            serviceStatus: parsed.harness.serviceStatus ?? {
+              indicator: 'none',
+              description: 'All Systems Operational',
+              history: [
+                'none',
+                'none',
+                'minor',
+                'none',
+                'none',
+                'none',
+                'none',
+                'none',
+              ] as ServiceStatusHistoryLevel[],
+              stale: false,
             },
+          }
+        : parsed.harness;
+  const mockQuotas =
+    harnessId === 'claude'
+      ? {
+          ...parsed.quotas,
+          extraUsage: parsed.quotas?.extraUsage ?? {
+            enabled: true,
+            utilization: 34.5,
+            usedUsd: 17.25,
+            limitUsd: 50,
+            remainingUsd: 32.75,
+            todayUsd: 4.5,
+            dailyBudgetUsd: 3.64,
+            currency: 'USD',
+            resetsAt: now + 9 * 86_400_000,
           },
         }
-      : undefined);
+      : (parsed.quotas ??
+        (harnessId === 'grok'
+          ? {
+              weekly: {
+                label: 'plan',
+                usedPercent: 28,
+                remainingPercent: 72,
+                resetsAt: now + (7 * 24 + 22) * 3_600_000,
+              },
+              extra: {
+                'on-demand': {
+                  label: 'on-demand',
+                  usedPercent: 24.8,
+                  remainingPercent: 75.2,
+                  remainingAmount: 37.6,
+                  usedUsd: 12.4,
+                  limitUsd: 50,
+                  currency: 'USD',
+                  period: 'on-demand',
+                  resetsAt: now + (7 * 24 + 22) * 3_600_000,
+                },
+              },
+            }
+          : undefined));
+
+  const mergedPr = parsed.vcs?.pr
+    ? {
+        ...gitMock.pr,
+        ...parsed.vcs.pr,
+        ...(parsed.vcs.pr.ciChecks
+          ? { ciChecks: parsed.vcs.pr.ciChecks }
+          : gitMock.pr?.ciChecks
+            ? { ciChecks: gitMock.pr.ciChecks }
+            : {}),
+      }
+    : gitMock.pr;
 
   return {
     ...parsed,
@@ -515,6 +633,7 @@ export function getMockStatusContext(
       ...parsed.vcs,
       branch: parsed.vcs?.branch ?? gitMock.branch,
       dirty: parsed.vcs?.dirty ?? gitMock.dirty,
+      ...(mergedPr ? { pr: mergedPr } : {}),
     },
   };
 }

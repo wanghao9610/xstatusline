@@ -1,5 +1,12 @@
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { QuotaBucket, WidgetContext, WidgetDefinition } from '../core/types.js';
+import { computeExtraUsageDailyBudget } from '../enrichers/claude-usage.js';
+import {
+  FIVE_HOUR_MIN_ELAPSED_MS,
+  WEEKLY_MIN_ELAPSED_MS,
+  computeWeeklyLimitEtaMs,
+  type FiveHourForecastResult,
+} from '../enrichers/usage-history.js';
 import {
   buildWidgetSegment,
   formatResetCountdown,
@@ -13,6 +20,64 @@ import { formatMetricNumber } from './number-format.js';
 
 const FIVE_HOURS_SECONDS = 18_000;
 const SEVEN_DAYS_SECONDS = 604_800;
+
+const fiveHourForecastByBucket = new WeakMap<QuotaBucket, FiveHourForecastResult>();
+
+/**
+ * Attach a precomputed rolling 5-hour forecast result onto a `QuotaBucket` instance
+ * without mutating its JSON-serialized telemetry shape.
+ */
+export function setFiveHourForecast(bucket: QuotaBucket, forecast: FiveHourForecastResult): void {
+  fiveHourForecastByBucket.set(bucket, forecast);
+}
+
+function parseFiveHourForecast(value: unknown): FiveHourForecastResult | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const rec = value as Record<string, unknown>;
+  const projectedUsedPercent =
+    typeof rec.projectedUsedPercent === 'number' &&
+    Number.isFinite(rec.projectedUsedPercent) &&
+    rec.projectedUsedPercent >= 0
+      ? rec.projectedUsedPercent
+      : undefined;
+  const limitEtaMs =
+    typeof rec.limitEtaMs === 'number' && Number.isFinite(rec.limitEtaMs) && rec.limitEtaMs > 0
+      ? rec.limitEtaMs
+      : undefined;
+  if (projectedUsedPercent === undefined && limitEtaMs === undefined) {
+    return undefined;
+  }
+  return {
+    ...(projectedUsedPercent !== undefined ? { projectedUsedPercent } : {}),
+    ...(limitEtaMs !== undefined ? { limitEtaMs } : {}),
+  };
+}
+
+/**
+ * Retrieve an optional precomputed 5-hour rolling forecast from widget metadata,
+ * pipeline WeakMap attachment, or a runtime `fiveHourForecast` field on the bucket.
+ */
+export function getFiveHourForecast(
+  bucket: QuotaBucket | undefined,
+  widgetConfig?: Pick<WidgetConfig, 'metadata'>,
+): FiveHourForecastResult | undefined {
+  const fromMeta = parseFiveHourForecast(widgetConfig?.metadata?.fiveHourForecast);
+  if (fromMeta) {
+    return fromMeta;
+  }
+  if (!bucket) {
+    return undefined;
+  }
+  const fromMap = fiveHourForecastByBucket.get(bucket);
+  if (fromMap && (fromMap.projectedUsedPercent !== undefined || fromMap.limitEtaMs !== undefined)) {
+    return fromMap;
+  }
+  return parseFiveHourForecast(
+    (bucket as QuotaBucket & { fiveHourForecast?: unknown }).fiveHourForecast,
+  );
+}
 
 const QUOTA_BAR_CHARS: Record<string, { filled: string; empty: string }> = {
   blocks: { filled: '█', empty: '░' },
@@ -294,6 +359,7 @@ function renderQuotaWidget(
 
   const showPace = widgetConfig.showPace === true;
   const showForecast = widgetConfig.showForecast === true;
+  const showLimitEta = widgetConfig.showLimitEta === true;
   const elapsedPct =
     showPace || showForecast || (widgetConfig.showBar && widgetConfig.showTimeCursor === true)
       ? computeElapsedPercent(bucket, defaultWindowSeconds, ctx.now)
@@ -301,6 +367,11 @@ function renderQuotaWidget(
 
   let paceMarker: string | undefined;
   let forecastStr: string | undefined;
+  let limitEtaStr: string | undefined;
+  const fiveHourForecast =
+    defaultWindowSeconds === FIVE_HOURS_SECONDS && (showForecast || showLimitEta)
+      ? getFiveHourForecast(bucket, widgetConfig)
+      : undefined;
 
   if ((showPace || showForecast) && elapsedPct !== null) {
     if (showPace) {
@@ -319,8 +390,24 @@ function renderQuotaWidget(
         paceMarker = '=';
       }
     }
-    if (showForecast && elapsedPct >= 5) {
-      forecastStr = `→${Math.round((used / elapsedPct) * 100)}%`;
+    if (showForecast) {
+      if (fiveHourForecast?.projectedUsedPercent !== undefined) {
+        forecastStr = `→${Math.round(fiveHourForecast.projectedUsedPercent)}%`;
+      } else if (elapsedPct >= 5) {
+        forecastStr = `→${Math.round((used / elapsedPct) * 100)}%`;
+      }
+    }
+  } else if (showForecast && fiveHourForecast?.projectedUsedPercent !== undefined) {
+    forecastStr = `→${Math.round(fiveHourForecast.projectedUsedPercent)}%`;
+  }
+
+  if (showLimitEta) {
+    const etaMs =
+      defaultWindowSeconds === FIVE_HOURS_SECONDS
+        ? fiveHourForecast?.limitEtaMs
+        : computeWeeklyLimitEtaMs(bucket, ctx.now);
+    if (etaMs !== undefined && etaMs > 0) {
+      limitEtaStr = `limit in ${formatQuotaDuration(etaMs, widgetConfig.hoursOnly === true)}`;
     }
   }
 
@@ -339,6 +426,9 @@ function renderQuotaWidget(
     }
     if (forecastStr) {
       parts.push(forecastStr);
+    }
+    if (limitEtaStr) {
+      parts.push(limitEtaStr);
     }
     if (countdown) {
       parts.push(`(${countdown})`);
@@ -567,6 +657,229 @@ export const spendLimitWidget: WidgetDefinition = {
   },
 };
 
+export const extraUsageWidget: WidgetDefinition = {
+  type: 'extra-usage',
+  name: 'Extra Usage (OAuth)',
+  description: 'Claude OAuth extra-usage spend, cap, daily spend, and daily budget',
+  category: 'cost-quota',
+  icon: '💳',
+  defaultPriority: 56,
+  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: {
+    metric: 'utilization',
+    direction: 'used',
+    weekdaysOnly: false,
+    showBar: false,
+    showReset: false,
+    warnAt: 70,
+    dangerAt: 90,
+  },
+  render(widgetConfig, ctx) {
+    const eu = ctx.status.quotas?.extraUsage;
+    if (!eu || eu.enabled !== true) {
+      return null;
+    }
+
+    const currencySymbol = currencyToSymbol(eu.currency);
+    const usedUsd =
+      typeof eu.usedUsd === 'number' && Number.isFinite(eu.usedUsd)
+        ? Math.max(0, eu.usedUsd)
+        : undefined;
+    const limitUsd =
+      typeof eu.limitUsd === 'number' && Number.isFinite(eu.limitUsd) && eu.limitUsd > 0
+        ? eu.limitUsd
+        : undefined;
+    const remainingUsd =
+      typeof eu.remainingUsd === 'number' && Number.isFinite(eu.remainingUsd)
+        ? Math.max(0, eu.remainingUsd)
+        : usedUsd !== undefined && limitUsd !== undefined
+          ? Math.max(0, limitUsd - usedUsd)
+          : undefined;
+    const usedPct =
+      typeof eu.utilization === 'number' && Number.isFinite(eu.utilization)
+        ? Math.max(0, eu.utilization)
+        : usedUsd !== undefined && limitUsd !== undefined
+          ? Math.max(0, (usedUsd / limitUsd) * 100)
+          : undefined;
+    const remainingPct = usedPct !== undefined ? Math.max(0, 100 - usedPct) : undefined;
+    const todayUsd =
+      typeof eu.todayUsd === 'number' && Number.isFinite(eu.todayUsd)
+        ? Math.max(0, eu.todayUsd)
+        : undefined;
+
+    const weekdaysOnly = widgetConfig.weekdaysOnly === true;
+    const dailyBudgetUsd = weekdaysOnly
+      ? remainingUsd !== undefined
+        ? computeExtraUsageDailyBudget(remainingUsd, ctx.now, { weekdaysOnly: true })
+        : typeof eu.dailyBudgetUsd === 'number' && Number.isFinite(eu.dailyBudgetUsd)
+          ? Math.max(0, eu.dailyBudgetUsd)
+          : undefined
+      : typeof eu.dailyBudgetUsd === 'number' && Number.isFinite(eu.dailyBudgetUsd)
+        ? Math.max(0, eu.dailyBudgetUsd)
+        : remainingUsd !== undefined
+          ? computeExtraUsageDailyBudget(remainingUsd, ctx.now, { weekdaysOnly: false })
+          : undefined;
+
+    const metric =
+      widgetConfig.metric === 'used' ||
+      widgetConfig.metric === 'remaining' ||
+      widgetConfig.metric === 'limit' ||
+      widgetConfig.metric === 'today' ||
+      widgetConfig.metric === 'daily-budget' ||
+      widgetConfig.metric === 'summary'
+        ? widgetConfig.metric
+        : 'utilization';
+    const direction = widgetConfig.direction === 'remaining' ? 'remaining' : 'used';
+
+    if (widgetConfig.hideWhenZero === true) {
+      if (metric === 'today' && (todayUsd ?? 0) <= 0) {
+        return null;
+      }
+      if (metric === 'daily-budget' && (dailyBudgetUsd ?? 0) <= 0) {
+        return null;
+      }
+      if (
+        metric !== 'today' &&
+        metric !== 'daily-budget' &&
+        (usedPct ?? 0) <= 0 &&
+        (usedUsd ?? 0) <= 0
+      ) {
+        return null;
+      }
+    }
+
+    const fmtCost = (value: number): string =>
+      formatMetricNumber(value, 'cost', widgetConfig, ctx.config, { currencySymbol });
+
+    let rawCore: string;
+    let displayCore: string;
+
+    if (metric === 'used') {
+      if (usedUsd === undefined) {
+        return null;
+      }
+      const fmt = fmtCost(usedUsd);
+      rawCore = fmt;
+      displayCore = `extra ${fmt}`;
+    } else if (metric === 'remaining') {
+      if (remainingUsd === undefined) {
+        return null;
+      }
+      const fmt = fmtCost(remainingUsd);
+      rawCore = fmt;
+      displayCore = `extra ${fmt} left`;
+    } else if (metric === 'limit') {
+      if (limitUsd === undefined) {
+        return null;
+      }
+      const fmt = fmtCost(limitUsd);
+      rawCore = fmt;
+      displayCore = `cap ${fmt}`;
+    } else if (metric === 'today') {
+      if (todayUsd === undefined) {
+        return null;
+      }
+      const fmt = fmtCost(todayUsd);
+      rawCore = fmt;
+      displayCore = `today ${fmt}`;
+    } else if (metric === 'daily-budget') {
+      if (dailyBudgetUsd === undefined) {
+        return null;
+      }
+      const fmt = fmtCost(dailyBudgetUsd);
+      rawCore = fmt;
+      displayCore = weekdaysOnly ? `${fmt}/wd` : `${fmt}/day`;
+    } else if (metric === 'summary') {
+      if (usedUsd !== undefined && limitUsd !== undefined) {
+        if (direction === 'remaining') {
+          const remVal = remainingUsd ?? Math.max(0, limitUsd - usedUsd);
+          const pctPart =
+            remainingPct !== undefined
+              ? ` (${formatPercent(remainingPct, widgetConfig, ctx)})`
+              : '';
+          rawCore = `${fmtCost(remVal)} left${pctPart}`;
+        } else {
+          const pctPart =
+            usedPct !== undefined ? ` (${formatPercent(usedPct, widgetConfig, ctx)})` : '';
+          rawCore = `${fmtCost(usedUsd)}/${fmtCost(limitUsd)}${pctPart}`;
+        }
+        displayCore =
+          todayUsd !== undefined && todayUsd > 0
+            ? `${rawCore} · ${fmtCost(todayUsd)} today`
+            : rawCore;
+      } else if (usedPct !== undefined) {
+        const pctStr = formatPercent(
+          direction === 'remaining' ? remainingPct! : usedPct,
+          widgetConfig,
+          ctx,
+        );
+        rawCore = pctStr;
+        displayCore = direction === 'remaining' ? `extra ${pctStr} left` : `extra ${pctStr}`;
+      } else {
+        return null;
+      }
+    } else {
+      // 'utilization'
+      if (usedPct === undefined) {
+        return null;
+      }
+      const displayPct = direction === 'remaining' ? remainingPct! : usedPct;
+      const pctStr = formatPercent(displayPct, widgetConfig, ctx);
+      rawCore = pctStr;
+      displayCore = direction === 'remaining' ? `extra ${pctStr} left` : `extra ${pctStr}`;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    let text: string;
+    if (raw) {
+      text = rawCore;
+    } else {
+      const parts: string[] = [];
+      if (widgetConfig.showBar === true && usedPct !== undefined) {
+        parts.push(renderQuotaBar(usedPct, widgetConfig, null));
+      }
+      parts.push(displayCore);
+      if (widgetConfig.showReset === true && eu.resetsAt !== undefined) {
+        const countdown = formatResetCountdown(eu.resetsAt, ctx.now);
+        if (countdown) {
+          parts.push(`(${countdown})`);
+        }
+      }
+      const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.spendLimit);
+      text = withIcon(glyph, parts.join(' '));
+    }
+
+    const color =
+      usedPct !== undefined
+        ? pickThresholdColor(
+            usedPct,
+            widgetConfig.warnAt ?? 70,
+            widgetConfig.dangerAt ?? 90,
+            'widgets.quota',
+          )
+        : 'widgets.quota';
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: color,
+      meta: {
+        codexColor: 'status-limit',
+        metric,
+        utilization: usedPct,
+        usedUsd,
+        limitUsd,
+        remainingUsd,
+        todayUsd,
+        dailyBudgetUsd,
+        weekdaysOnly,
+      },
+    });
+  },
+};
+
 export const modelQuotaWidget: WidgetDefinition = {
   type: 'model-quota',
   name: 'Model-Scoped Quota',
@@ -725,6 +1038,8 @@ export const quotaTimerWidget: WidgetDefinition = {
     let rawValueText: string;
     let displayCore: string;
     let defaultFg = 'widgets.quota';
+    let resolvedLimitEtaMs: number | undefined;
+    let resolvedProjectedPct: number | undefined;
 
     if (metric === 'elapsed') {
       if (elapsedMs === null) {
@@ -736,8 +1051,6 @@ export const quotaTimerWidget: WidgetDefinition = {
       if (
         !Number.isFinite(bucket.usedPercent) ||
         bucket.usedPercent <= 0 ||
-        elapsedMs === null ||
-        elapsedMs <= 0 ||
         remainingMs === null ||
         remainingMs <= 0
       ) {
@@ -747,31 +1060,80 @@ export const quotaTimerWidget: WidgetDefinition = {
         rawValueText = 'limit reached';
         displayCore = 'limit reached';
         defaultFg = 'danger';
+      } else if (windowKey === '5h') {
+        const forecast = getFiveHourForecast(bucket, widgetConfig);
+        if (forecast) {
+          if (forecast.limitEtaMs !== undefined && forecast.limitEtaMs > 0) {
+            resolvedLimitEtaMs = forecast.limitEtaMs;
+            const etaStr = formatQuotaDuration(forecast.limitEtaMs, hoursOnly);
+            rawValueText = etaStr;
+            displayCore = `limit in ${etaStr}`;
+            defaultFg = forecast.limitEtaMs < 1_800_000 ? 'danger' : 'warn';
+          } else if (forecast.projectedUsedPercent !== undefined) {
+            rawValueText = 'safe';
+            displayCore = 'safe';
+            defaultFg = 'success';
+          } else {
+            return null;
+          }
+        } else {
+          if (elapsedMs === null || elapsedMs < FIVE_HOUR_MIN_ELAPSED_MS) {
+            return null;
+          }
+          const remainingCapacity = 100 - bucket.usedPercent;
+          const etaMs = (remainingCapacity / bucket.usedPercent) * elapsedMs;
+          if (etaMs >= remainingMs) {
+            rawValueText = 'safe';
+            displayCore = 'safe';
+            defaultFg = 'success';
+          } else {
+            resolvedLimitEtaMs = Math.round(etaMs);
+            const etaStr = formatQuotaDuration(etaMs, hoursOnly);
+            rawValueText = etaStr;
+            displayCore = `limit in ${etaStr}`;
+            defaultFg = etaMs < 1_800_000 ? 'danger' : 'warn';
+          }
+        }
       } else {
-        const remainingCapacity = 100 - bucket.usedPercent;
-        const etaMs = (remainingCapacity / bucket.usedPercent) * elapsedMs;
-        if (etaMs >= remainingMs) {
+        const weeklyEtaMs = computeWeeklyLimitEtaMs(bucket, ctx.now);
+        if (weeklyEtaMs !== undefined) {
+          resolvedLimitEtaMs = weeklyEtaMs;
+          const etaStr = formatQuotaDuration(weeklyEtaMs, hoursOnly);
+          rawValueText = etaStr;
+          displayCore = `limit in ${etaStr}`;
+          defaultFg = weeklyEtaMs < 1_800_000 ? 'danger' : 'warn';
+        } else if (elapsedMs === null || elapsedMs < WEEKLY_MIN_ELAPSED_MS) {
+          return null;
+        } else {
           rawValueText = 'safe';
           displayCore = 'safe';
           defaultFg = 'success';
-        } else {
-          const etaStr = formatQuotaDuration(etaMs, hoursOnly);
-          rawValueText = etaStr;
-          displayCore = `limit in ${etaStr}`;
-          defaultFg = etaMs < 1_800_000 ? 'danger' : 'warn';
         }
       }
     } else if (metric === 'forecast') {
-      if (
-        !Number.isFinite(bucket.usedPercent) ||
-        elapsedPct === null ||
-        elapsedPct < 1 ||
-        remainingMs === null ||
-        remainingMs <= 0
-      ) {
+      if (!Number.isFinite(bucket.usedPercent) || remainingMs === null || remainingMs <= 0) {
         return null;
       }
-      const projectedPct = (bucket.usedPercent / elapsedPct) * 100;
+      let projectedPct: number | undefined;
+      if (windowKey === '5h') {
+        const forecast = getFiveHourForecast(bucket, widgetConfig);
+        if (forecast?.projectedUsedPercent !== undefined) {
+          projectedPct = forecast.projectedUsedPercent;
+        } else if (
+          elapsedMs !== null &&
+          elapsedMs >= FIVE_HOUR_MIN_ELAPSED_MS &&
+          elapsedPct !== null &&
+          elapsedPct >= 1
+        ) {
+          projectedPct = (bucket.usedPercent / elapsedPct) * 100;
+        }
+      } else if (elapsedPct !== null && elapsedPct >= 1) {
+        projectedPct = (bucket.usedPercent / elapsedPct) * 100;
+      }
+      if (projectedPct === undefined) {
+        return null;
+      }
+      resolvedProjectedPct = projectedPct;
       const pctStr = formatPercent(projectedPct, widgetConfig, ctx);
       rawValueText = pctStr;
       displayCore = `→${pctStr}`;
@@ -825,6 +1187,10 @@ export const quotaTimerWidget: WidgetDefinition = {
         window: windowKey,
         metric,
         resetsAt: bucket.resetsAt,
+        ...(resolvedLimitEtaMs !== undefined ? { limitEtaMs: resolvedLimitEtaMs } : {}),
+        ...(resolvedProjectedPct !== undefined
+          ? { projectedUsedPercent: resolvedProjectedPct }
+          : {}),
       },
     });
   },
@@ -932,6 +1298,7 @@ export const QUOTA_WIDGETS: WidgetDefinition[] = [
   rateLimit5hWidget,
   rateLimitWeeklyWidget,
   spendLimitWidget,
+  extraUsageWidget,
   modelQuotaWidget,
   quotaTimerWidget,
   bankedResetsWidget,
