@@ -359,6 +359,7 @@ xsl --hook                            # `xsl hook` 的快捷别名
 | `capture` | 透明抓包代理模式：正常渲染状态栏的同时将真实宿主 stdin payload 记录至 `~/.config/xstatusline/captures/`（或 `--out`，权限 `0o600` 仅属主可读）以便排障。参数：`--harness <id>`、`--out <目录>`（`--out-dir`）、`--redact`、`--width <列数>`、`--color-level <none\|16\|256\|truecolor\|0\|1\|2\|3>`、`--config <文件>`、`--home <目录>`、`--no-enrich`（`--skip-enrichers`） |
 | `export [file]` | 将当前配置导出为标准 `settings.json` 或紧凑的 `xsl1:...` 分享码（stdout 保持纯净以便管道传输；写文件采用原子落盘，目标已存在时需传 `--force`）。参数：`-o` / `--output <文件>`（`-` 表示 stdout）、`--format <json\|code>`、`--code`、`-c` / `--clipboard`、`--compact`、`--strip-commands`、`-f` / `--force`（覆盖前创建 `.bak` 备份）、`--config <文件>` |
 | `import [source]` | 从 JSON/分享码文件、`xsl1:...` 分享码、`-`（或管道 stdin）或系统剪贴板导入配置，自动识别原生 `xstatusline` JSON、`xsl1:...` 分享码与 `ccstatusline`（v1–v4）。检测到 `custom-command` 时默认拦截写盘，需显式传入 `--allow-commands` 或 `--strip-commands`。参数：`--from <auto\|xstatusline\|ccstatusline>`（默认 `auto`；`--from ccstatusline` 省略路径时默认读取 `~/.config/ccstatusline/settings.json`）、`--path <文件>`、`--code <字符串>`、`-c` / `--clipboard`、`--merge`（合并覆盖导入对象中显式存在的字段，保留本地其余设置与未触及的宿主覆盖）、`--output <文件>`（`--config <文件>`）、`--allow-commands`、`--strip-commands`、`-n` / `--dry-run`、`-f` / `--force`（覆盖前自动创建 `.bak` 备份）、`--json` |
+| `update [action]` | 检查新版本（npm Registry 优先 + GitHub Releases 兜底）、执行手动更新（自动识别 `npm`/`pnpm`/`yarn`/`bun` 全局安装与干净的本地 Git 源码仓库）或管理自动更新策略。快捷子操作：`check`、`status`、`auto`（`enable`）、`notify`、`off`（`disable`）。参数：`-c` / `--check`、`--status`、`--dry-run`、`-y` / `--yes`、`-f` / `--force`、`--version <semver>`、`--channel <latest\|beta\|next>`、`--method <auto\|npm\|pnpm\|yarn\|bun\|git>`、`--source <auto\|npm\|github>`、`--registry <url>`、`--mode <notify\|auto\|off>`、`--interval <小时>`、`--set-channel <通道>`、`--config <文件>`、`--json` |
 | `mcp` / `serve` | 启动面向 Codex CLI（`>=0.173.0`）的 stdio JSON-RPC 2.0 MCP 状态栏服务，支持 `settings.json` 实时热重载与按 Thread 状态化计时。参数：`--harness <codex>`、`--capture-dir <目录>`（`--capture <目录>`）、`--redact`、`--config <文件>`、`--no-enrich`（`--skip-enrichers`） |
 | `help [subcommand]` | 查看全局帮助或指定子命令帮助（如 `xsl help install`）。 |
 
@@ -478,6 +479,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
   - `inheritSeparatorColors`：布尔值；非 Powerline 模式下默认/手动分隔符自动继承前一个可见组件的 `fg`/`bg`
   - `numberFormat`：`{ token?, speed?, percent?, memory?, cost? }`，每项支持 `{ style?: "precise" | "compact" | "whole", decimals?: 0..6 }`（按指标类型全局覆盖，优先级高于单组件设置）
   - `cache`：`{ gitTtlSeconds?, customCommandTtlSeconds?, terminalWidthTtlSeconds? }`（`gitTtlSeconds: 0` 表示按 `.git/HEAD` 与 `.git/index` mtime 自动失效，零轮询开销）
+  - `update` *（全局）*：`{ mode?: "notify" | "auto" | "off", checkIntervalHours?: 1..720, channel?: "latest" | "beta" | "next" }`（默认每 `24h` 在 `latest` 通道执行 `notify` 检查提示；也可经 `xsl update` 或 TUI 主菜单按 `u` / **Terminal Options** 调整）
   - `maxLines`：整数 `1`–`10`（全局或按宿主限制最大渲染行数）
   - `lines`：Widget 行数组（在 `overrides.<harness>.lines` 中可为指定宿主独立覆盖整套行与 Widget 布局）
   - `powerline`：`{ enabled, style, startCap, endCap, autoAlign, continueThemeAcrossLines }`
@@ -499,7 +501,9 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 下调 `context-usable` 使用的 Claude Code 自动压缩阈值百分比（`1`–`100`，上限 `80%`） |
 | `DISABLE_AUTO_COMPACT` | 设为 `1` / `true` / `yes` / `on` 时将 Claude 100% 上下文视为可用（同时兼容 `DISABLE_COMPACT`） |
 | `GROK_HOME` | 自定义 Grok CLI 数据目录（`$GROK_HOME/config.toml`、`auth.json` 与 `.usage-cache.json`） |
-| `XSTATUSLINE_NO_NETWORK` | 设为 `1` / `true` / `yes` 以完全禁用**全部**联网增强器（Grok 额度、Claude OAuth Usage API、`claude-status` 与 `pr-status`/`git-ci-status` `gh`/`glab` 查询） |
+| `XSTATUSLINE_NO_NETWORK` | 设为 `1` / `true` / `yes` 以完全禁用**全部**联网增强器与更新检查（Grok 额度、Claude OAuth Usage API、`claude-status`、`pr-status`/`git-ci-status` `gh`/`glab` 查询以及 `xsl update` 检查） |
+| `XSTATUSLINE_NO_UPDATE_CHECK` | 设为 `1` / `true` / `yes` 以关闭自动后台更新检查（在 `CI=1` 环境下同样自动跳过） |
+| `XSTATUSLINE_UPDATE_REGISTRY` | 为 `xsl update` 指定自定义 npm Registry 地址（仅允许 `https://` 或本机回环 `http://`） |
 | `GROK_CLI_CHAT_PROXY_BASE_URL` | 覆盖 Grok 额度查询的账单代理基地址 |
 | `XSTATUSLINE_REVIEW_HOSTS` | 逗号分隔的 `pr-status` 与 `git-ci-status` 自托管/企业版 GitHub 或 GitLab 主机白名单（如 `gitlab.corp.example,github:git.internal`；默认仅精确匹配 `github.com` 与 `gitlab.com`） |
 | `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` | 共享 HTTP/HTTPS/SOCKS5 代理配置，统一服务于 Grok 额度、Claude OAuth 用量与 `claude-status` 请求（macOS 下自动读取 `scutil --proxy`） |

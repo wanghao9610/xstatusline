@@ -143,6 +143,41 @@ export const CacheSettingsSchema = z.object({
 });
 export type CacheSettings = z.infer<typeof CacheSettingsSchema>;
 
+export const UPDATE_MODES = ['notify', 'auto', 'off'] as const;
+export const UpdateModeSchema = z.enum(UPDATE_MODES);
+export type UpdateMode = z.infer<typeof UpdateModeSchema>;
+
+export const UPDATE_CHANNELS = ['latest', 'beta', 'next'] as const;
+export const UpdateChannelSchema = z.enum(UPDATE_CHANNELS);
+export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
+
+export const UpdateSettingsSchema = z.object({
+  mode: UpdateModeSchema.optional(),
+  checkIntervalHours: z.number().int().min(1).max(720).optional(),
+  channel: UpdateChannelSchema.optional(),
+});
+export type UpdateSettings = z.infer<typeof UpdateSettingsSchema>;
+
+export interface ResolvedUpdateSettings {
+  mode: UpdateMode;
+  checkIntervalHours: number;
+  channel: UpdateChannel;
+}
+
+export const DEFAULT_UPDATE_SETTINGS: ResolvedUpdateSettings = {
+  mode: 'notify',
+  checkIntervalHours: 24,
+  channel: 'latest',
+};
+
+export function resolveUpdateSettings(update?: UpdateSettings): ResolvedUpdateSettings {
+  return {
+    mode: update?.mode ?? DEFAULT_UPDATE_SETTINGS.mode,
+    checkIntervalHours: update?.checkIntervalHours ?? DEFAULT_UPDATE_SETTINGS.checkIntervalHours,
+    channel: update?.channel ?? DEFAULT_UPDATE_SETTINGS.channel,
+  };
+}
+
 export const DimModeSchema = z.union([z.boolean(), z.literal('parens')]);
 export type DimMode = z.infer<typeof DimModeSchema>;
 
@@ -335,6 +370,7 @@ export const StatuslineConfigSchema = z.object({
   inheritSeparatorColors: z.boolean().optional(),
   numberFormat: GlobalNumberFormatSchema.optional(),
   cache: CacheSettingsSchema.optional(),
+  update: UpdateSettingsSchema.optional(),
   maxLines: z.number().int().min(1).max(10).optional(),
   powerline: PowerlineConfigSchema.default({
     enabled: true,

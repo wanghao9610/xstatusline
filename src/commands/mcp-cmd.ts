@@ -15,6 +15,7 @@ import {
   type CodexWidthTracker,
 } from '../mcp/codex-server.js';
 import { saveCaptureSnapshot } from './capture-cmd.js';
+import { maybeScheduleBackgroundUpdate } from '../update/updater.js';
 
 export interface McpCommandOptions {
   harness?: string;
@@ -154,6 +155,17 @@ export function createCodexMcpRenderFn(
  * Start the stdio MCP statusline provider server (currently Codex CLI 0.173+).
  */
 export async function runMcpCommand(options: McpCommandOptions = {}): Promise<void> {
+  if (!options.skipEnrichers) {
+    try {
+      const loaded = loadConfigSafe({ configPath: options.configPath });
+      maybeScheduleBackgroundUpdate({
+        config: loaded.config,
+        configPath: options.configPath,
+      });
+    } catch {
+      // Never block Codex MCP startup on background update scheduling
+    }
+  }
   const renderFn = createCodexMcpRenderFn(options);
   const server = startCodexMcpServer(renderFn, {
     input: options.input,

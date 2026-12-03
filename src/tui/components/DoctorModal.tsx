@@ -129,6 +129,14 @@ export function DoctorModal({
             'Benchmark',
             `⚡ avg ${report.benchmark.avgMs}ms · min ${report.benchmark.minMs}ms · max ${report.benchmark.maxMs}ms (${report.benchmark.iterations} runs)`,
           )}
+          {kvRow(
+            'Update',
+            report.update.updateAvailable && report.update.latestVersion
+              ? `↑ v${report.update.currentVersion} -> v${report.update.latestVersion} (${report.update.installMethod} · ${report.update.mode})`
+              : `v${report.update.currentVersion} (${report.update.installMethod} · mode: ${report.update.mode} · ${report.update.checkIntervalHours}h)`,
+            0,
+            report.update.updateAvailable ? TUI_COLORS.success : undefined,
+          )}
 
           {report.config.warnings.length > 0 ? (
             <Box flexDirection="column" marginTop={1}>

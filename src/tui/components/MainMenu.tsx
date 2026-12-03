@@ -42,12 +42,14 @@ export interface MainMenuProps {
   activeScope: ConfigScope;
   isDirty: boolean;
   harnessStatuses?: HarnessInstallStatus[];
+  updateNotice?: { latestVersion: string; currentVersion: string } | null;
   width?: number;
   compact?: boolean;
   layout?: LayoutTokens;
   heroRows?: 1 | 3;
   isActive?: boolean;
   onSelect: (action: MainMenuActionId) => void;
+  onOpenUpdate?: () => void;
   onReturnGlobal?: () => void;
 }
 
@@ -63,12 +65,14 @@ export function MainMenu({
   activeScope,
   isDirty,
   harnessStatuses,
+  updateNotice = null,
   width = 76,
   compact = false,
   layout,
   heroRows,
   isActive = true,
   onSelect,
+  onOpenUpdate,
   onReturnGlobal,
 }: MainMenuProps): React.ReactElement {
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -292,6 +296,10 @@ export function MainMenu({
         });
         return;
       }
+      if (input === 'u' && onOpenUpdate) {
+        onOpenUpdate();
+        return;
+      }
       if (key.return) {
         const chosen = items[safeSelected];
         if (chosen) {
@@ -321,6 +329,10 @@ export function MainMenu({
         </Text>
         {scopeBadge.isOverride ? (
           <Text color={TUI_COLORS.muted}>Esc to return to Global</Text>
+        ) : updateNotice ? (
+          <Text bold color={TUI_COLORS.success}>
+            ↑ v{updateNotice.latestVersion} available (u)
+          </Text>
         ) : null}
       </Box>
 
@@ -358,7 +370,11 @@ export function MainMenu({
       </Box>
 
       <KeyHintBar
-        hints="↑↓/jk Navigate · Enter Select · Tab/1-4 Preview · v Compare All · w Width · ^S Save"
+        hints={
+          onOpenUpdate
+            ? '↑↓/jk Navigate · Enter Select · u Update · Tab/1-4 Preview · v All · w Width · ^S Save'
+            : '↑↓/jk Navigate · Enter Select · Tab/1-4 Preview · v Compare All · w Width · ^S Save'
+        }
         width={width}
         compact={tokens.compact}
         layout={tokens}

@@ -38,6 +38,7 @@ const SUBCOMMANDS = new Set([
   'capture',
   'export',
   'import',
+  'update',
 ]);
 
 function formatMainHelp(): string {
@@ -60,6 +61,7 @@ function formatMainHelp(): string {
     '  capture                  Save stdin payload snapshots while passing through live rendering',
     '  export                   Export config to JSON, compact share code (xsl1:), or clipboard',
     '  import                   Import JSON, share code (xsl1:), clipboard, stdin, or ccstatusline',
+    '  update                   Check for updates, upgrade xsl, or configure auto-update policy',
     '  mcp, serve               Run Codex CLI stdio JSON-RPC 2.0 MCP statusline provider',
     '  help [command]           Show top-level or subcommand help',
     '',
@@ -85,6 +87,7 @@ function formatMainHelp(): string {
     '  xsl doctor                                     # Inspect environment & latency',
     '  xsl export --code --clipboard                  # Copy share code to clipboard',
     '  xsl import --from ccstatusline --dry-run       # Preview ccstatusline migration',
+    '  xsl update --check                             # Check for newer releases',
     '  xsl mcp --harness codex                        # Start Codex MCP statusline server',
     '  cat payload.json | xsl --harness claude        # Pipe stdin JSON directly',
     '',
@@ -850,6 +853,10 @@ export async function runCli(argv: string[]): Promise<number> {
       case 'import': {
         const { runImportCommand } = await import('./commands/import-cmd.js');
         return runImportCommand(subArgv);
+      }
+      case 'update': {
+        const { runUpdateCommand } = await import('./commands/update-cmd.js');
+        return runUpdateCommand(subArgv);
       }
       default:
         return 0;

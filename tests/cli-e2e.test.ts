@@ -1102,4 +1102,99 @@ describe('CLI & Commands Unit Checks (direct imports)', () => {
     expect(formatted16).toMatch(/\x1b\[(3\d|9\d)m/);
     expect(formatted16).not.toContain('38;2;');
   });
+
+  it('supports `update --status`, `--mode`/`--interval` config persistence, offline `--dry-run`, and reports update status in `doctor --json`', async () => {
+    const updDir = path.join(tempDir, 'update-e2e');
+    const cacheDir = path.join(updDir, 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const cfgPath = path.join(updDir, 'settings.json');
+    saveConfig(createDefaultConfig(), { configPath: cfgPath });
+
+    const extraEnv = {
+      XDG_CACHE_HOME: cacheDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Offline `update --status --json`
+    const statusRes = await runCliWithStdin(
+      ['update', '--status', '--config', cfgPath, '--json'],
+      '',
+      extraEnv,
+    );
+    expect(statusRes.code).toBe(0);
+    const statusJson = JSON.parse(statusRes.stdout) as {
+      currentVersion: string;
+      policy: { mode: string; checkIntervalHours: number; channel: string };
+      install: { method: string };
+    };
+    expect(statusJson.currentVersion).toMatch(/^\d+\.\d+\.\d+/);
+    expect(statusJson.policy).toEqual({
+      mode: 'notify',
+      checkIntervalHours: 24,
+      channel: 'latest',
+    });
+    expect(statusJson.install.method).toBeTruthy();
+
+    // 2. Persist auto-update policy via CLI
+    const setRes = await runCliWithStdin(
+      [
+        'update',
+        '--mode',
+        'auto',
+        '--interval',
+        '12',
+        '--set-channel',
+        'beta',
+        '--config',
+        cfgPath,
+        '--json',
+      ],
+      '',
+      extraEnv,
+    );
+    expect(setRes.code).toBe(0);
+    const setJson = JSON.parse(setRes.stdout) as {
+      ok: boolean;
+      update: { mode: string; checkIntervalHours: number; channel: string };
+    };
+    expect(setJson.ok).toBe(true);
+    expect(setJson.update).toEqual({ mode: 'auto', checkIntervalHours: 12, channel: 'beta' });
+
+    // 3. Offline `--dry-run` with explicit `--method npm --version 0.9.0`
+    const dryRes = await runCliWithStdin(
+      [
+        'update',
+        '--dry-run',
+        '--method',
+        'npm',
+        '--version',
+        '0.9.0',
+        '--config',
+        cfgPath,
+        '--json',
+      ],
+      '',
+      extraEnv,
+    );
+    expect(dryRes.code).toBe(0);
+    const dryJson = JSON.parse(dryRes.stdout) as {
+      ok: boolean;
+      updated: boolean;
+      plan: { method: string; steps: Array<{ display: string }> };
+    };
+    expect(dryJson.ok).toBe(true);
+    expect(dryJson.updated).toBe(false);
+    expect(dryJson.plan.method).toBe('npm');
+    expect(dryJson.plan.steps[0]?.display).toBe('npm install -g xstatusline@0.9.0');
+
+    // 4. `doctor --json` surfaces the persisted update policy
+    const docRes = await runCliWithStdin(['doctor', '--json', '--config', cfgPath], '', extraEnv);
+    expect(docRes.code).toBe(0);
+    const docJson = JSON.parse(docRes.stdout) as {
+      update: { mode: string; checkIntervalHours: number; channel: string };
+    };
+    expect(docJson.update.mode).toBe('auto');
+    expect(docJson.update.checkIntervalHours).toBe(12);
+    expect(docJson.update.channel).toBe('beta');
+  });
 });

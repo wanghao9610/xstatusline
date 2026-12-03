@@ -1,10 +1,19 @@
 import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { Box, Text, useApp } from 'ink';
 import type { ClipboardProvider } from '../commands/clipboard.js';
-import type { StatuslineConfig } from '../config/schema.js';
+import { resolveUpdateSettings, type StatuslineConfig } from '../config/schema.js';
 import { loadConfigSafe, saveConfig } from '../config/store.js';
 import type { HarnessInstallStatus } from '../core/types.js';
+import { APP_VERSION } from '../core/version.js';
 import { detectAllHarnesses } from '../installers/manager.js';
+import {
+  checkForUpdates,
+  isNewerVersion,
+  maybeScheduleBackgroundUpdate,
+  readUpdateState,
+  type executeUpdate,
+  type UpdateCheckResult,
+} from '../update/updater.js';
 import { ColorMenu } from './components/ColorMenu.js';
 import { ConfirmModal } from './components/ConfirmModal.js';
 import { GlobalOverridesMenu } from './components/GlobalOverridesMenu.js';
@@ -17,6 +26,7 @@ import { PowerlineSetup } from './components/PowerlineSetup.js';
 import { StatusLinePreview } from './components/StatusLinePreview.js';
 import { TerminalOptionsMenu } from './components/TerminalOptionsMenu.js';
 import { TransferMenu } from './components/TransferMenu.js';
+import { UpdateModal } from './components/UpdateModal.js';
 import { InputLockProvider, useSafeInput } from './hooks/useSafeInput.js';
 import { useTerminalSize } from './hooks/useTerminalSize.js';
 import { HARNESS_META, resetHarnessOverride } from './state/scope-helpers.js';
@@ -36,6 +46,8 @@ export interface AppProps {
   configPath?: string;
   homeDir?: string;
   clipboard?: ClipboardProvider;
+  checkUpdatesImpl?: typeof checkForUpdates;
+  executeUpdateImpl?: typeof executeUpdate;
   onExit?: () => void;
 }
 
@@ -56,6 +68,8 @@ function AppShell({
   configPath,
   homeDir,
   clipboard,
+  checkUpdatesImpl,
+  executeUpdateImpl,
   onExit,
 }: AppProps): React.ReactElement {
   const { exit } = useApp();
@@ -111,6 +125,12 @@ function AppShell({
   });
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [resetScopeConfirmOpen, setResetScopeConfirmOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<{
+    latestVersion: string;
+    currentVersion: string;
+  } | null>(null);
   const [harnessStatuses, setHarnessStatuses] = useState<HarnessInstallStatus[]>([]);
 
   const doExit = useCallback(() => {
@@ -188,6 +208,63 @@ function AppShell({
     };
   }, [homeDir]);
 
+  // Non-blocking startup update check (honors update.mode, cache TTL, and NO_NETWORK/CI/test guards)
+  useEffect(() => {
+    let cancelled = false;
+    const settings = resolveUpdateSettings(initialLoadRef.current?.config.update);
+    if (settings.mode === 'off') {
+      return;
+    }
+
+    // Surface recent background auto-update success if binary has not been restarted yet
+    if (!checkUpdatesImpl) {
+      const cached = readUpdateState();
+      if (
+        cached.lastAutoUpdateStatus === 'success' &&
+        cached.lastAutoUpdateTo &&
+        isNewerVersion(cached.lastAutoUpdateTo, APP_VERSION)
+      ) {
+        setToast({
+          kind: 'success',
+          text: `Auto-updated to v${cached.lastAutoUpdateTo} — restart xsl to apply`,
+        });
+      }
+    }
+
+    const checkFn = checkUpdatesImpl ?? checkForUpdates;
+    void checkFn({
+      currentVersion: APP_VERSION,
+      channel: settings.channel,
+      checkIntervalHours: settings.checkIntervalHours,
+      force: false,
+      isAutomatic: true,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setUpdateCheckResult(res);
+        if (res.updateAvailable && res.latestVersion) {
+          setUpdateNotice({
+            latestVersion: res.latestVersion,
+            currentVersion: res.currentVersion,
+          });
+          if (settings.mode === 'auto' && res.install.canAutoUpdate && !checkUpdatesImpl) {
+            maybeScheduleBackgroundUpdate({
+              config: initialLoadRef.current?.config,
+              configPath,
+              onlyWhenAuto: true,
+            });
+          }
+        }
+      })
+      .catch(() => {
+        // Never disrupt TUI startup on background update check failure.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [checkUpdatesImpl, configPath, setToast]);
+
   // Always-active global hotkeys: Ctrl+S (save) and Ctrl+C (safe exit guard)
   useSafeInput(
     (input, key) => {
@@ -211,7 +288,12 @@ function AppShell({
   // Global preview hotkeys (automatically disabled whenever inputLocked is true!)
   useSafeInput(
     (input, key) => {
-      if (exitConfirmOpen || resetScopeConfirmOpen || overwriteCorruptConfirm !== null) {
+      if (
+        exitConfirmOpen ||
+        resetScopeConfirmOpen ||
+        overwriteCorruptConfirm !== null ||
+        updateModalOpen
+      ) {
         return;
       }
       if (key.tab) {
@@ -305,7 +387,8 @@ function AppShell({
     dispatch({ type: 'SET_DRAFT', config: imported });
   }, []);
 
-  const hasModal = exitConfirmOpen || resetScopeConfirmOpen || overwriteCorruptConfirm !== null;
+  const hasModal =
+    exitConfirmOpen || resetScopeConfirmOpen || overwriteCorruptConfirm !== null || updateModalOpen;
   const contentWidth = layout.maxContentWidth;
   const heroMode: BrandHeroMode = state.screen.name === 'main' ? 'auto' : 'compact';
   const heroRows = resolveHeroRows(heroMode, contentWidth, rows, state.compareAll);
@@ -398,6 +481,31 @@ function AppShell({
             }}
             onCancel={() => setResetScopeConfirmOpen(false)}
           />
+        ) : updateModalOpen ? (
+          <UpdateModal
+            config={state.draftConfig}
+            initialCheck={updateCheckResult}
+            width={contentWidth}
+            compact={layout.compact}
+            layout={layout}
+            isActive={updateModalOpen}
+            checkUpdatesImpl={checkUpdatesImpl}
+            executeUpdateImpl={executeUpdateImpl}
+            onChangeConfig={handleConfigChange}
+            onNotify={setToast}
+            onCheckComplete={(res) => {
+              setUpdateCheckResult(res);
+              if (res.updateAvailable && res.latestVersion) {
+                setUpdateNotice({
+                  latestVersion: res.latestVersion,
+                  currentVersion: res.currentVersion,
+                });
+              } else {
+                setUpdateNotice(null);
+              }
+            }}
+            onClose={() => setUpdateModalOpen(false)}
+          />
         ) : null}
 
         <Box display={hasModal ? 'none' : 'flex'} flexDirection="column">
@@ -407,12 +515,14 @@ function AppShell({
               activeScope={state.activeScope}
               isDirty={state.isDirty}
               harnessStatuses={harnessStatuses}
+              updateNotice={updateNotice}
               width={contentWidth}
               compact={layout.compact}
               layout={layout}
               heroRows={heroRows}
               isActive={!hasModal}
               onSelect={handleMainMenuSelect}
+              onOpenUpdate={() => setUpdateModalOpen(true)}
               onReturnGlobal={() => dispatch({ type: 'SET_SCOPE', scope: 'global' })}
             />
           ) : state.screen.name === 'lines' ? (
@@ -487,6 +597,7 @@ function AppShell({
               layout={layout}
               isActive={!hasModal}
               onChangeConfig={handleConfigChange}
+              onOpenUpdate={() => setUpdateModalOpen(true)}
               onBack={() => dispatch({ type: 'NAVIGATE', screen: { name: 'main' } })}
             />
           ) : state.screen.name === 'global-overrides' ? (

@@ -4,7 +4,11 @@ import {
   COLOR_LEVELS,
   FLEX_MODES,
   TRUNCATE_MODES,
+  UPDATE_CHANNELS,
+  UPDATE_MODES,
+  resolveUpdateSettings,
   type StatuslineConfig,
+  type UpdateSettings,
 } from '../../config/schema.js';
 import { padRight } from '../../render/width.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
@@ -36,6 +40,7 @@ export interface TerminalOptionsMenuProps {
   layout?: LayoutTokens;
   isActive?: boolean;
   onChangeConfig: (next: StatuslineConfig) => void;
+  onOpenUpdate?: () => void;
   onBack: () => void;
 }
 
@@ -45,7 +50,9 @@ const CODEX_MAX_ITEMS_OPTIONS: Array<number | undefined> = [undefined, 3, 4, 5, 
 const GIT_CACHE_TTL_OPTIONS: readonly number[] = [0, 2, 5, 15, 30, 60];
 const CUSTOM_CMD_CACHE_TTL_OPTIONS: readonly number[] = [0, 5, 15, 30, 60];
 const WIDTH_CACHE_TTL_OPTIONS: readonly number[] = [0, 5, 15, 60, 300];
-const ROW_COUNT = 10;
+const UPDATE_INTERVAL_OPTIONS: readonly number[] = [6, 12, 24, 72, 168];
+const OVERRIDE_ROW_COUNT = 10;
+const GLOBAL_ROW_COUNT = 13;
 
 function formatGitTtl(seconds: number | undefined): string {
   const val = seconds ?? 0;
@@ -64,12 +71,30 @@ export function TerminalOptionsMenu({
   layout,
   isActive = true,
   onChangeConfig,
+  onOpenUpdate,
   onBack,
 }: TerminalOptionsMenuProps): React.ReactElement {
   const [selectedRow, setSelectedRow] = useState(0);
   const tokens = resolveLayoutTokens(layout, width, compact);
   const effective = getEffectiveConfigForScope(config, scope);
   const scopeBadge = getScopeBadgeInfo(scope);
+  const rowCount = scope === 'global' ? GLOBAL_ROW_COUNT : OVERRIDE_ROW_COUNT;
+  const updateSettings = resolveUpdateSettings(config.update);
+
+  const patchGlobalUpdate = (patch: Partial<UpdateSettings>) => {
+    const next: UpdateSettings = {
+      ...config.update,
+      ...patch,
+    };
+    const cleaned: UpdateSettings = {};
+    if (next.mode !== undefined) cleaned.mode = next.mode;
+    if (next.checkIntervalHours !== undefined) cleaned.checkIntervalHours = next.checkIntervalHours;
+    if (next.channel !== undefined) cleaned.channel = next.channel;
+    onChangeConfig({
+      ...config,
+      update: Object.keys(cleaned).length > 0 ? cleaned : undefined,
+    });
+  };
 
   const cycleRow = (row: number, dir: 1 | -1) => {
     if (row === 0) {
@@ -165,6 +190,30 @@ export function TerminalOptionsMenu({
           (base + dir + WIDTH_CACHE_TTL_OPTIONS.length) % WIDTH_CACHE_TTL_OPTIONS.length
         ];
       onChangeConfig(updateCacheSettingsForScope(config, scope, { terminalWidthTtlSeconds: next }));
+      return;
+    }
+    if (scope === 'global' && row === 10) {
+      const idx = UPDATE_MODES.indexOf(updateSettings.mode);
+      const base = idx >= 0 ? idx : 0;
+      const next = UPDATE_MODES[(base + dir + UPDATE_MODES.length) % UPDATE_MODES.length]!;
+      patchGlobalUpdate({ mode: next });
+      return;
+    }
+    if (scope === 'global' && row === 11) {
+      const idx = UPDATE_INTERVAL_OPTIONS.indexOf(updateSettings.checkIntervalHours);
+      const base = idx >= 0 ? idx : 0;
+      const next =
+        UPDATE_INTERVAL_OPTIONS[
+          (base + dir + UPDATE_INTERVAL_OPTIONS.length) % UPDATE_INTERVAL_OPTIONS.length
+        ]!;
+      patchGlobalUpdate({ checkIntervalHours: next });
+      return;
+    }
+    if (scope === 'global' && row === 12) {
+      const idx = UPDATE_CHANNELS.indexOf(updateSettings.channel);
+      const base = idx >= 0 ? idx : 0;
+      const next = UPDATE_CHANNELS[(base + dir + UPDATE_CHANNELS.length) % UPDATE_CHANNELS.length]!;
+      patchGlobalUpdate({ channel: next });
     }
   };
 
@@ -180,6 +229,12 @@ export function TerminalOptionsMenu({
         onChangeConfig(
           updateCacheSettingsForScope(config, 'global', { terminalWidthTtlSeconds: undefined }),
         );
+      } else if (row === 10) {
+        patchGlobalUpdate({ mode: undefined });
+      } else if (row === 11) {
+        patchGlobalUpdate({ checkIntervalHours: undefined });
+      } else if (row === 12) {
+        patchGlobalUpdate({ channel: undefined });
       }
       return;
     }
@@ -205,11 +260,11 @@ export function TerminalOptionsMenu({
         return;
       }
       if (key.upArrow || input === 'k') {
-        setSelectedRow((prev) => (prev > 0 ? prev - 1 : ROW_COUNT - 1));
+        setSelectedRow((prev) => (prev > 0 ? prev - 1 : rowCount - 1));
         return;
       }
       if (key.downArrow || input === 'j') {
-        setSelectedRow((prev) => (prev + 1) % ROW_COUNT);
+        setSelectedRow((prev) => (prev + 1) % rowCount);
         return;
       }
       if (key.leftArrow) {
@@ -218,6 +273,10 @@ export function TerminalOptionsMenu({
       }
       if (key.rightArrow || key.return || input === ' ') {
         cycleRow(selectedRow, 1);
+        return;
+      }
+      if (input === 'u' && onOpenUpdate) {
+        onOpenUpdate();
         return;
       }
       if (input === 'r') {
@@ -279,6 +338,25 @@ export function TerminalOptionsMenu({
       value: formatCycleValue(formatSecondsTtl(effective.cache?.terminalWidthTtlSeconds)),
       hint: '(0s · 5s · 15s · 60s · 300s)',
     },
+    ...(scope === 'global'
+      ? [
+          {
+            label: 'Auto-Update Mode',
+            value: formatCycleValue(updateSettings.mode),
+            hint: '(notify · auto · off)',
+          },
+          {
+            label: 'Update Check Interval',
+            value: formatCycleValue(`${updateSettings.checkIntervalHours}h`),
+            hint: '(6h · 12h · 24h · 72h · 168h)',
+          },
+          {
+            label: 'Update Channel',
+            value: formatCycleValue(updateSettings.channel),
+            hint: '(latest · beta · next)',
+          },
+        ]
+      : []),
   ];
 
   const labelTextWidth = computeColumnWidth(
@@ -391,7 +469,9 @@ export function TerminalOptionsMenu({
         hints={
           scope !== 'global'
             ? '↑↓/jk Select · ←→/Space/Enter Change · r Reset Field · Esc Back'
-            : '↑↓/jk Select · ←→/Space/Enter Change · r Reset TTL · Esc Back'
+            : onOpenUpdate
+              ? '↑↓/jk Select · ←→/Space Change · u Update Manager · r Reset · Esc Back'
+              : '↑↓/jk Select · ←→/Space/Enter Change · r Reset TTL · Esc Back'
         }
         width={width}
         compact={tokens.compact}

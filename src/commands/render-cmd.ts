@@ -7,6 +7,7 @@ import {
   recordClaudeHookEvent,
 } from '../enrichers/claude-hooks.js';
 import { renderJsonDebug } from '../render/plain.js';
+import { maybeScheduleBackgroundUpdate } from '../update/updater.js';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 
@@ -145,6 +146,19 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
 
     if (output.length > 0) {
       stdout.write(`${output}\n`);
+    }
+
+    // Opt-in automatic update scheduling: runs strictly AFTER stdout output, only when
+    // `update.mode === 'auto'`, throttled to once per checkIntervalHours via private cache.
+    if (!options.skipEnrichers && result.config.update?.mode === 'auto') {
+      maybeScheduleBackgroundUpdate({
+        updateSettings: result.config.update,
+        configPath: options.configPath,
+        cacheDir: options.cacheDir,
+        env: options.env,
+        now: options.now,
+        onlyWhenAuto: true,
+      });
     }
     return 0;
   } catch {

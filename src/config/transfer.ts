@@ -20,6 +20,7 @@ import {
   type LineConfig,
   type PowerlineConfig,
   type StatuslineConfig,
+  type UpdateSettings,
 } from './schema.js';
 import {
   MAX_IMPORT_BYTES,
@@ -93,6 +94,7 @@ const NATIVE_EXCLUSIVE_TOP_KEYS = new Set<string>([
   'globalFg',
   'globalBg',
   'cache',
+  'update',
   'maxLines',
   'codex',
   'overrides',
@@ -187,6 +189,9 @@ function collectPresentNestedKeys(safeRaw: Record<string, unknown>): PresentNest
   }
   if (isPlainObject(safeRaw.cache)) {
     nested.cache = Object.keys(safeRaw.cache);
+  }
+  if (isPlainObject(safeRaw.update)) {
+    nested.update = Object.keys(safeRaw.update);
   }
   if (isPlainObject(safeRaw.overrides)) {
     const overrideKeys: Record<string, string[]> = {};
@@ -539,6 +544,29 @@ function mergeCacheValues(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+function mergeUpdateValues(
+  base: UpdateSettings | undefined,
+  incoming: UpdateSettings | undefined,
+  presentKeys?: string[],
+): UpdateSettings | undefined {
+  if (!incoming) {
+    return base ? structuredClone(base) : undefined;
+  }
+  const merged: UpdateSettings = base ? structuredClone(base) : {};
+  const allowed = presentKeys ? new Set(presentKeys) : null;
+
+  const keys: Array<keyof UpdateSettings> = ['mode', 'checkIntervalHours', 'channel'];
+  for (const key of keys) {
+    if (allowed && !allowed.has(key)) continue;
+    const val = incoming[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 function mergePowerlineValues(
   base: PowerlineConfig,
   incoming: PowerlineConfig,
@@ -717,6 +745,14 @@ export function mergeImportedConfig(
     if (!presentCacheKeys || presentCacheKeys.length > 0) {
       merged.cache = mergeCacheValues(merged.cache, incoming.cache, presentCacheKeys);
       markUpdated('cache');
+    }
+  }
+
+  if (shouldOverlay('update') && incoming.update) {
+    const presentUpdateKeys = parsed.presentNestedKeys?.update;
+    if (!presentUpdateKeys || presentUpdateKeys.length > 0) {
+      merged.update = mergeUpdateValues(merged.update, incoming.update, presentUpdateKeys);
+      markUpdated('update');
     }
   }
 

@@ -2,11 +2,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { MOCK_RAW_PAYLOADS } from '../adapters/fixtures.js';
 import { expandHome, getConfigPath } from '../config/defaults.js';
-import type { StatuslineConfig } from '../config/schema.js';
+import {
+  resolveUpdateSettings,
+  type StatuslineConfig,
+  type UpdateChannel,
+  type UpdateMode,
+} from '../config/schema.js';
 import { loadConfigSafe } from '../config/store.js';
 import { runPipeline } from '../core/pipeline.js';
 import type { HarnessInstallStatus } from '../core/types.js';
+import { APP_VERSION } from '../core/version.js';
 import { detectJjRoot } from '../enrichers/jj.js';
+import {
+  detectInstallMethod,
+  isNewerVersion,
+  readUpdateState,
+  type InstallMethod,
+} from '../update/updater.js';
 import {
   configUsesSkillsWidget,
   detectAllHarnesses,
@@ -44,6 +56,21 @@ export interface DoctorJjReport {
   warning?: string;
 }
 
+export interface DoctorUpdateReport {
+  currentVersion: string;
+  installMethod: InstallMethod;
+  globalBinMismatch?: boolean;
+  mode: UpdateMode;
+  channel: UpdateChannel;
+  checkIntervalHours: number;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  lastCheckedAt?: number;
+  lastAutoUpdateStatus?: 'success' | 'failed' | 'skipped';
+  lastAutoUpdateTo?: string;
+  lastAutoUpdateError?: string;
+}
+
 export interface DoctorReport {
   nodeVersion: string;
   nodeSupported: boolean;
@@ -71,6 +98,7 @@ export interface DoctorReport {
   harnesses: HarnessInstallStatus[];
   claudeSkillsHooks: DoctorClaudeSkillsHooksReport;
   jj: DoctorJjReport;
+  update: DoctorUpdateReport;
   glyphSample: {
     powerline: string;
     nerdIcons: string;
@@ -236,6 +264,33 @@ export async function collectDoctorReport(
     maxMs: round2(Math.max(...timings)),
   };
 
+  const updatePolicy = resolveUpdateSettings(loaded.config.update);
+  const installInfo = detectInstallMethod({ env: effectiveEnv, envPath: effectiveEnvPath });
+  const updateState = readUpdateState({ env: effectiveEnv });
+  const updateAvailable = updateState.latestVersion
+    ? isNewerVersion(updateState.latestVersion, APP_VERSION)
+    : false;
+  const update: DoctorUpdateReport = {
+    currentVersion: APP_VERSION,
+    installMethod: installInfo.method,
+    ...(installInfo.globalBinMismatch ? { globalBinMismatch: true } : {}),
+    mode: updatePolicy.mode,
+    channel: updatePolicy.channel,
+    checkIntervalHours: updatePolicy.checkIntervalHours,
+    ...(updateState.latestVersion ? { latestVersion: updateState.latestVersion } : {}),
+    updateAvailable,
+    ...(updateState.lastCheckedAt !== undefined
+      ? { lastCheckedAt: updateState.lastCheckedAt }
+      : {}),
+    ...(updateState.lastAutoUpdateStatus
+      ? { lastAutoUpdateStatus: updateState.lastAutoUpdateStatus }
+      : {}),
+    ...(updateState.lastAutoUpdateTo ? { lastAutoUpdateTo: updateState.lastAutoUpdateTo } : {}),
+    ...(updateState.lastAutoUpdateError
+      ? { lastAutoUpdateError: updateState.lastAutoUpdateError }
+      : {}),
+  };
+
   return {
     nodeVersion,
     nodeSupported,
@@ -262,6 +317,7 @@ export async function collectDoctorReport(
     harnesses,
     claudeSkillsHooks,
     jj,
+    update,
     glyphSample: {
       powerline: '\uE0B0  \uE0B4  \uE0B8  \uE0B1',
       nerdIcons: '\u{F06C4}  \u{F0674}  \u{F0B05}  \u{F09F0}  \uE0A0  \uF07C  \uE62B',
@@ -308,6 +364,16 @@ export function formatDoctorReport(report: DoctorReport, useColor = true): strin
     `  Node.js:   v${report.nodeVersion} ${report.nodeSupported ? '✅ (>=20)' : '❌ (requires >=20)'}`,
   );
   lines.push(`  Platform:  ${report.platform}`);
+  const updateSummary =
+    report.update.updateAvailable && report.update.latestVersion
+      ? `v${report.update.currentVersion} -> v${report.update.latestVersion} available (${report.update.installMethod}, mode=${report.update.mode}; run \`xsl update\`)`
+      : `v${report.update.currentVersion} (${report.update.installMethod}, mode=${report.update.mode}, every ${report.update.checkIntervalHours}h)`;
+  lines.push(`  Version:   ${updateSummary}`);
+  if (report.update.lastAutoUpdateStatus === 'success' && report.update.lastAutoUpdateTo) {
+    lines.push(`  AutoUpd:   ✅ last auto-updated to v${report.update.lastAutoUpdateTo}`);
+  } else if (report.update.lastAutoUpdateStatus === 'failed' && report.update.lastAutoUpdateError) {
+    lines.push(`  AutoUpd:   ❗ last auto-update failed: ${report.update.lastAutoUpdateError}`);
+  }
   lines.push(
     `  Terminal:  ${report.terminal.width} cols · colorLevel=${report.terminal.colorLevel} · TERM=${report.terminal.term ?? 'unset'} · COLORTERM=${report.terminal.colorTerm ?? 'unset'}`,
   );

@@ -35,6 +35,7 @@ export interface PresentNestedKeys {
   codex?: string[];
   numberFormat?: string[];
   cache?: string[];
+  update?: string[];
   overrides?: Record<string, string[]>;
 }
 

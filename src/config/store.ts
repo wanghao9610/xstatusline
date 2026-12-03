@@ -229,6 +229,13 @@ export function mergeRawWithDefaults(raw: Record<string, unknown>): Record<strin
     };
   }
 
+  if (isPlainObject(safeRaw.update)) {
+    merged.update = {
+      ...(defaults.update ?? {}),
+      ...safeRaw.update,
+    };
+  }
+
   // Intentionally replace `defaults.overrides` when `raw.overrides` is present so
   // explicitly cleared harness overrides (e.g. removing the default `codex` override)
   // persist across reloads rather than being re-injected.
@@ -427,6 +434,7 @@ export function resolveConfigForHarness(
     inheritSeparatorColors: override?.inheritSeparatorColors ?? config.inheritSeparatorColors,
     numberFormat: mergeGlobalNumberFormat(config.numberFormat, override?.numberFormat),
     cache: mergeCacheSettings(config.cache, override?.cache),
+    ...(config.update ? { update: { ...config.update } } : {}),
     maxLines,
     powerline: mergedPowerline,
     codex: mergedCodex,
