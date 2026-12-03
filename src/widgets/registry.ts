@@ -9,6 +9,7 @@ import { harnessWidget } from './harness.js';
 import { modelWidget } from './model.js';
 import { QUOTA_WIDGETS } from './quota.js';
 import { SESSION_WIDGETS } from './session.js';
+import { SYSTEM_WIDGETS } from './system.js';
 import { TOKEN_WIDGETS } from './tokens.js';
 import { WORKSPACE_WIDGETS } from './workspace.js';
 
@@ -22,6 +23,7 @@ const ALL_WIDGET_DEFINITIONS: WidgetDefinition[] = [
   ...SESSION_WIDGETS,
   ...WORKSPACE_WIDGETS,
   ...GIT_WIDGETS,
+  ...SYSTEM_WIDGETS,
   ...CUSTOM_WIDGETS,
 ];
 

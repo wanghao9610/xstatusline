@@ -1,5 +1,21 @@
-import type { WidgetDefinition } from '../core/types.js';
-import { buildWidgetSegment, isHarnessCompatible, withIcon } from './helpers.js';
+import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
+import type { WidgetContext, WidgetDefinition } from '../core/types.js';
+import {
+  buildWidgetSegment,
+  isEffectiveRawValue,
+  isHarnessCompatible,
+  resolveWidgetGlyph,
+  withIcon,
+} from './helpers.js';
+import { formatMetricNumber } from './number-format.js';
+
+function hasCustomNumberFormat(
+  kind: NumberFormatKind,
+  widgetConfig: Pick<WidgetConfig, 'numberFormat'>,
+  ctx: Pick<WidgetContext, 'config'>,
+): boolean {
+  return Boolean(widgetConfig.numberFormat || ctx.config.numberFormat?.[kind]);
+}
 
 export const sessionCostWidget: WidgetDefinition = {
   type: 'session-cost',
@@ -36,18 +52,29 @@ export const sessionCostWidget: WidgetDefinition = {
 
     const precision = widgetConfig.precision ?? 2;
     const estPrefix = cost?.estimated === true ? '~' : '';
-    const formatted = `${estPrefix}$${usd.toFixed(precision)}`;
+    const useCustomFmt = hasCustomNumberFormat('cost', widgetConfig, ctx);
+    const amountStr = useCustomFmt
+      ? formatMetricNumber(usd, 'cost', widgetConfig, ctx.config)
+      : `$${usd.toFixed(precision)}`;
+    const formatted = `${estPrefix}${amountStr}`;
     const subagentSuffix =
       widgetConfig.showSubagent === true &&
       typeof cost?.subagentUsd === 'number' &&
       Number.isFinite(cost.subagentUsd) &&
       cost.subagentUsd > 0
-        ? ` +$${cost.subagentUsd.toFixed(precision)} sub`
+        ? ` +${
+            useCustomFmt
+              ? formatMetricNumber(cost.subagentUsd, 'cost', widgetConfig, ctx.config)
+              : `$${cost.subagentUsd.toFixed(precision)}`
+          } sub`
         : '';
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     let text: string;
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = formatted;
+    } else if (widgetConfig.glyph !== undefined) {
+      text = withIcon(widgetConfig.glyph, `${formatted}${subagentSuffix}`);
     } else if (ctx.icons.cost && ctx.icons.cost !== '$') {
       text = `${ctx.icons.cost}${formatted}${subagentSuffix}`;
     } else {
@@ -67,14 +94,14 @@ export const sessionCostWidget: WidgetDefinition = {
 export const costRateWidget: WidgetDefinition = {
   type: 'cost-rate',
   name: 'Cost Burn Rate',
-  description: 'Session spend burn rate in USD/hour ($0.00/hr baseline under 10s elapsed)',
+  description: 'Session spend burn rate in USD/hour (clock or active API duration basis)',
   category: 'cost-quota',
   icon: '📈',
   defaultPriority: 48,
   compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
-  defaultOptions: { precision: 2 },
+  defaultOptions: { precision: 2, basis: 'clock' },
   render(widgetConfig, ctx) {
     const isAgyEnterpriseWithoutCost =
       ctx.status.harness.id === 'agy' &&
@@ -84,8 +111,10 @@ export const costRateWidget: WidgetDefinition = {
       return null;
     }
 
+    const basis = widgetConfig.basis === 'api' ? 'api' : 'clock';
     const usd = ctx.status.cost?.totalUsd;
-    const durationMs = ctx.status.session.durationMs;
+    const durationMs =
+      basis === 'api' ? ctx.status.session.apiDurationMs : ctx.status.session.durationMs;
     const hasRate =
       usd !== undefined &&
       Number.isFinite(usd) &&
@@ -104,15 +133,24 @@ export const costRateWidget: WidgetDefinition = {
     }
 
     const precision = widgetConfig.precision ?? 2;
-    const numStr = perHour.toFixed(precision);
-    const text = widgetConfig.rawValue ? numStr : `$${numStr}/hr`;
+    const useCustomFmt = hasCustomNumberFormat('cost', widgetConfig, ctx);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    let text: string;
+    if (useCustomFmt) {
+      text = raw
+        ? formatMetricNumber(perHour, 'cost', widgetConfig, ctx.config, { currencySymbol: '' })
+        : `${formatMetricNumber(perHour, 'cost', widgetConfig, ctx.config)}/hr`;
+    } else {
+      const numStr = perHour.toFixed(precision);
+      text = raw ? numStr : `$${numStr}/hr`;
+    }
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
       defaultFg: isZero ? 'muted' : 'widgets.cost',
       defaultDim: isZero ? true : undefined,
-      meta: { codexColor: 'status-usage' },
+      meta: { codexColor: 'status-usage', basis },
     });
   },
 };
@@ -147,10 +185,10 @@ export const linesChangedWidget: WidgetDefinition = {
     if (addNum > 0 || added !== undefined) parts.push(`+${addNum}`);
     if (remNum > 0 || removed !== undefined) parts.push(`-${remNum}`);
     const core = parts.join(' ');
-    const text =
-      widgetConfig.rawValue || widgetConfig.showIcon !== true
-        ? core
-        : withIcon(ctx.icons.linesChanged, core);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.linesChanged : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? core : withIcon(glyph, core);
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,

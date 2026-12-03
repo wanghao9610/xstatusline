@@ -1,11 +1,45 @@
-import type { NormalizedStatusContext, WidgetDefinition } from '../core/types.js';
+import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
+import type { NormalizedStatusContext, WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
   buildWidgetSegment,
   formatCompactNumber,
+  isEffectiveRawValue,
   isHarnessCompatible,
   pickThresholdColor,
+  resolveWidgetGlyph,
   withIcon,
 } from './helpers.js';
+import { formatMetricNumber } from './number-format.js';
+
+function hasCustomNumberFormat(
+  kind: NumberFormatKind,
+  widgetConfig: Pick<WidgetConfig, 'numberFormat'>,
+  ctx: Pick<WidgetContext, 'config'>,
+): boolean {
+  return Boolean(widgetConfig.numberFormat || ctx.config.numberFormat?.[kind]);
+}
+
+function formatPercent(
+  value: number,
+  widgetConfig: Pick<WidgetConfig, 'numberFormat'>,
+  ctx: Pick<WidgetContext, 'config'>,
+): string {
+  if (hasCustomNumberFormat('percent', widgetConfig, ctx)) {
+    return formatMetricNumber(value, 'percent', widgetConfig, ctx.config);
+  }
+  return `${Math.round(value)}%`;
+}
+
+function formatTokens(
+  value: number,
+  widgetConfig: Pick<WidgetConfig, 'numberFormat'>,
+  ctx: Pick<WidgetContext, 'config'>,
+): string {
+  if (hasCustomNumberFormat('token', widgetConfig, ctx)) {
+    return formatMetricNumber(value, 'token', widgetConfig, ctx.config);
+  }
+  return formatCompactNumber(value);
+}
 
 function resolveContextUsedPercent(status: NormalizedStatusContext): number | undefined {
   const cw = status.contextWindow;
@@ -24,6 +58,7 @@ function resolveContextUsedPercent(status: NormalizedStatusContext): number | un
 
 const BAR_CHARS: Record<string, { filled: string; empty: string }> = {
   blocks: { filled: '█', empty: '░' },
+  line: { filled: '━', empty: '─' },
   braille: { filled: '⣿', empty: '⣀' },
   ascii: { filled: '#', empty: '-' },
   dots: { filled: '●', empty: '○' },
@@ -39,7 +74,14 @@ export const contextBarWidget: WidgetDefinition = {
   compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
-  defaultOptions: { width: 10, style: 'blocks', warnAt: 70, dangerAt: 85, showPercentage: false },
+  defaultOptions: {
+    width: 10,
+    style: 'blocks',
+    warnAt: 70,
+    dangerAt: 85,
+    showPercentage: false,
+    invertFill: false,
+  },
   render(widgetConfig, ctx) {
     const rawPct = resolveContextUsedPercent(ctx.status);
     if (rawPct === undefined && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
@@ -51,11 +93,13 @@ export const contextBarWidget: WidgetDefinition = {
       return null;
     }
 
-    const width = Math.max(3, Math.min(40, widgetConfig.width ?? 10));
     const styleKey = widgetConfig.style ?? 'blocks';
+    const defaultWidth = styleKey === 'line' ? 16 : 10;
+    const width = Math.max(3, Math.min(40, widgetConfig.width ?? defaultWidth));
     const chars = BAR_CHARS[styleKey] ?? BAR_CHARS.blocks;
     const clamped = Math.max(0, Math.min(100, usedPct));
-    const filledCount = Math.round((clamped / 100) * width);
+    const fillPct = widgetConfig.invertFill === true ? 100 - clamped : clamped;
+    const filledCount = Math.round((fillPct / 100) * width);
     const bar = chars.filled.repeat(filledCount) + chars.empty.repeat(width - filledCount);
 
     const warnAt = widgetConfig.warnAt ?? 70;
@@ -64,7 +108,9 @@ export const contextBarWidget: WidgetDefinition = {
       ? 'muted'
       : pickThresholdColor(usedPct, warnAt, dangerAt, 'widgets.context');
 
-    const text = widgetConfig.showPercentage ? `${bar} ${Math.round(usedPct)}%` : bar;
+    const text = widgetConfig.showPercentage
+      ? `${bar} ${formatPercent(usedPct, widgetConfig, ctx)}`
+      : bar;
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -110,13 +156,13 @@ export const contextPercentageWidget: WidgetDefinition = {
       ? 'muted'
       : pickThresholdColor(usedPct, warnAt, dangerAt, 'widgets.context');
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     let text: string;
     if (mode === 'remaining') {
-      const val = Math.round(remainingPct);
-      text = widgetConfig.rawValue ? `${val}%` : `${val}% left`;
+      const val = formatPercent(remainingPct, widgetConfig, ctx);
+      text = raw ? val : `${val} left`;
     } else {
-      const val = Math.round(usedPct);
-      text = `${val}%`;
+      text = formatPercent(usedPct, widgetConfig, ctx);
     }
 
     return buildWidgetSegment(widgetConfig, ctx, {
@@ -177,8 +223,9 @@ export const contextUsableWidget: WidgetDefinition = {
     const color = isZero
       ? 'muted'
       : pickThresholdColor(usablePct, warnAt, dangerAt, 'widgets.context');
-    const rounded = Math.round(usablePct);
-    const text = widgetConfig.rawValue ? `${rounded}%` : `usable ${rounded}%`;
+    const pctStr = formatPercent(usablePct, widgetConfig, ctx);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const text = raw ? pctStr : `usable ${pctStr}`;
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -227,13 +274,13 @@ export const contextLengthWidget: WidgetDefinition = {
     const showMax =
       widgetConfig.showMax !== false && typeof cw?.maxTokens === 'number' && cw.maxTokens > 0;
     const core = showMax
-      ? `${formatCompactNumber(used)}/${formatCompactNumber(cw!.maxTokens!)}`
-      : formatCompactNumber(used);
+      ? `${formatTokens(used, widgetConfig, ctx)}/${formatTokens(cw!.maxTokens!, widgetConfig, ctx)}`
+      : formatTokens(used, widgetConfig, ctx);
 
-    const text =
-      widgetConfig.rawValue || widgetConfig.showIcon !== true
-        ? core
-        : withIcon(ctx.icons.context, core);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.context : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? core : withIcon(glyph, core);
 
     const usedPct = resolveContextUsedPercent(ctx.status) ?? 0;
     const color = isZero
@@ -255,9 +302,76 @@ export const contextLengthWidget: WidgetDefinition = {
   },
 };
 
+export const contextWindowWidget: WidgetDefinition = {
+  type: 'context-window',
+  name: 'Context Window Size',
+  description: 'Maximum context window token capacity (e.g. 200k, 1M)',
+  category: 'context',
+  icon: '📏',
+  defaultPriority: 42,
+  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { showIcon: false },
+  render(widgetConfig, ctx) {
+    const maxTokens = ctx.status.contextWindow?.maxTokens;
+    if (maxTokens === undefined || !Number.isFinite(maxTokens) || maxTokens <= 0) {
+      return null;
+    }
+
+    const formatted = formatMetricNumber(maxTokens, 'token', widgetConfig, ctx.config);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.context : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? formatted : withIcon(glyph, formatted);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'widgets.context',
+      meta: { codexColor: 'status-metadata', maxTokens },
+    });
+  },
+};
+
+export const exceeds200kWidget: WidgetDefinition = {
+  type: 'exceeds-200k',
+  name: '>200k Alert',
+  description: 'High-visibility alert badge when session context exceeds 200k tokens',
+  category: 'context',
+  icon: '🚨',
+  defaultPriority: 90,
+  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { style: 'badge' },
+  render(widgetConfig, ctx) {
+    if (ctx.status.session.exceeds200k !== true) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const isBadge = widgetConfig.style !== 'text' && !raw;
+    const defaultIcon = ctx.icons.style === 'text' ? '' : ctx.icons.exceeds200k;
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? '>200k' : withIcon(glyph, '>200k');
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: isBadge ? ctx.theme.bg : 'danger',
+      defaultBg: isBadge ? 'danger' : undefined,
+      defaultBold: true,
+      meta: { codexColor: 'status-state', exceeds200k: true },
+    });
+  },
+};
+
 export const CONTEXT_WIDGETS: WidgetDefinition[] = [
   contextBarWidget,
   contextPercentageWidget,
   contextUsableWidget,
   contextLengthWidget,
+  contextWindowWidget,
+  exceeds200kWidget,
 ];

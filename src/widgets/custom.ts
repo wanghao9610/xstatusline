@@ -5,7 +5,43 @@ import { readCache, writeCache } from '../enrichers/cache.js';
 import { sanitizeSgrOnly, sanitizeTerminalText } from '../render/ansi.js';
 import { createFlexSegment, createSeparatorSegment } from '../render/ir.js';
 import { stripAnsiCodes, truncateAnsi } from '../render/width.js';
-import { buildWidgetSegment } from './helpers.js';
+import {
+  buildWidgetSegment,
+  isEffectiveRawValue,
+  resolveWidgetGlyph,
+  withIcon,
+} from './helpers.js';
+
+const ALLOWED_LINK_PROTOCOLS = new Set(['http:', 'https:', 'file:', 'vscode:', 'cursor:', 'zed:']);
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeStaticLinkUrl(rawUrl: string | undefined): { href: string; host: string } | null {
+  if (!rawUrl) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlCharacters(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_LINK_PROTOCOLS.has(parsed.protocol)) {
+      return null;
+    }
+    return { href: parsed.toString(), host: parsed.host };
+  } catch {
+    return null;
+  }
+}
 
 const CMD_CACHE_NAMESPACE = 'custom-cmd';
 const PREVIEW_CMD_MAX_WIDTH = 24;
@@ -247,9 +283,56 @@ export const customCommandWidget: WidgetDefinition = {
   },
 };
 
+export const linkWidget: WidgetDefinition = {
+  type: 'link',
+  name: 'Hyperlink',
+  description: 'Static clickable OSC 8 hyperlink with sanitized URL schemes',
+  category: 'layout-custom',
+  icon: '🔗',
+  defaultPriority: 55,
+  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { url: '', text: '', showIcon: true },
+  render(widgetConfig, ctx) {
+    const safeUrl = sanitizeStaticLinkUrl(widgetConfig.url);
+    if (!safeUrl) {
+      return null;
+    }
+
+    const explicitText = widgetConfig.text?.trim();
+    const explicitLabel = widgetConfig.label?.trim();
+    const useLabelAsText = !explicitText && Boolean(explicitLabel);
+    const displayText = sanitizeTerminalText(
+      explicitText || explicitLabel || safeUrl.host || safeUrl.href,
+    );
+    if (!displayText) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.link : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? displayText : withIcon(glyph, displayText);
+
+    return buildWidgetSegment(
+      useLabelAsText ? { ...widgetConfig, label: undefined } : widgetConfig,
+      ctx,
+      {
+        text,
+        defaultPriority: this.defaultPriority,
+        defaultFg: 'info',
+        linkUrl: safeUrl.href,
+        meta: { codexColor: 'accent', url: safeUrl.href },
+      },
+    );
+  },
+};
+
 export const CUSTOM_WIDGETS: WidgetDefinition[] = [
   separatorWidget,
   flexSeparatorWidget,
   customTextWidget,
   customCommandWidget,
+  linkWidget,
 ];

@@ -1,5 +1,55 @@
+import type { WidgetConfig } from '../config/schema.js';
 import type { WidgetDefinition } from '../core/types.js';
-import { buildWidgetSegment, formatDuration, isHarnessCompatible, withIcon } from './helpers.js';
+import {
+  buildWidgetSegment,
+  formatDuration,
+  isEffectiveRawValue,
+  isHarnessCompatible,
+  resolveWidgetGlyph,
+  withIcon,
+} from './helpers.js';
+
+const DEFAULT_EFFORT_LEVEL_COLORS: Record<string, string> = {
+  off: 'muted',
+  none: 'muted',
+  minimal: 'muted',
+  low: 'success',
+  medium: 'info',
+  med: 'info',
+  high: 'warn',
+  xhigh: 'danger',
+  max: 'danger',
+};
+
+function wrapEffortBrackets(value: string, brackets: WidgetConfig['brackets']): string {
+  switch (brackets) {
+    case '()':
+      return `(${value})`;
+    case '[]':
+      return `[${value}]`;
+    case '{}':
+      return `{${value}}`;
+    case '<>':
+      return `<${value}>`;
+    default:
+      return value;
+  }
+}
+
+function resolveEffortColor(effort: string, levelColors: WidgetConfig['levelColors']): string {
+  if (!levelColors) {
+    return 'accent';
+  }
+  if (levelColors === true) {
+    return DEFAULT_EFFORT_LEVEL_COLORS[effort] ?? 'accent';
+  }
+  for (const [key, color] of Object.entries(levelColors)) {
+    if (key.trim().toLowerCase() === effort && color.trim().length > 0) {
+      return color.trim();
+    }
+  }
+  return DEFAULT_EFFORT_LEVEL_COLORS[effort] ?? 'accent';
+}
 
 export const sessionClockWidget: WidgetDefinition = {
   type: 'session-clock',
@@ -8,7 +58,7 @@ export const sessionClockWidget: WidgetDefinition = {
   category: 'harness',
   icon: '🕒',
   defaultPriority: 45,
-  compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'hidden' },
+  compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   render(widgetConfig, ctx) {
@@ -24,7 +74,9 @@ export const sessionClockWidget: WidgetDefinition = {
     }
     const formatted = formatDuration(durationMs);
     if (!formatted) return null;
-    const text = widgetConfig.rawValue ? formatted : withIcon(ctx.icons.clock, formatted);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.clock);
+    const text = raw ? formatted : withIcon(glyph, formatted);
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -60,8 +112,9 @@ export const apiDurationWidget: WidgetDefinition = {
     const formatted = formatDuration(apiMs);
     if (!formatted) return null;
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     let text: string;
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = formatted;
     } else {
       const totalMs = ctx.status.session.durationMs;
@@ -86,11 +139,11 @@ export const apiDurationWidget: WidgetDefinition = {
 export const turnTimerWidget: WidgetDefinition = {
   type: 'turn-timer',
   name: 'Turn Timer',
-  description: 'Elapsed duration of the active agent turn (e.g. Grok turn timer)',
+  description: 'Elapsed duration of the active agent turn (Grok / Codex MCP)',
   category: 'harness',
   icon: '⏳',
   defaultPriority: 65,
-  compat: { claude: 'hidden', agy: 'hidden', grok: 'native', codex: 'hidden' },
+  compat: { claude: 'hidden', agy: 'hidden', grok: 'native', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   render(widgetConfig, ctx) {
@@ -100,7 +153,9 @@ export const turnTimerWidget: WidgetDefinition = {
     }
     const formatted = formatDuration(turnMs, { subsecond: true });
     if (!formatted) return null;
-    const text = widgetConfig.rawValue ? formatted : withIcon(ctx.icons.timer, formatted);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.timer);
+    const text = raw ? formatted : withIcon(glyph, formatted);
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -113,11 +168,11 @@ export const turnTimerWidget: WidgetDefinition = {
 export const turnCountWidget: WidgetDefinition = {
   type: 'turn-count',
   name: 'Turn Count',
-  description: 'Session user turn count and detected context compactions from transcript',
+  description: 'Session user turn count and detected context compactions',
   category: 'harness',
   icon: '🔢',
   defaultPriority: 38,
-  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'hidden' },
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { showCompactions: true, hideWhenZero: true },
@@ -133,9 +188,10 @@ export const turnCountWidget: WidgetDefinition = {
 
     const compactions = ctx.status.session.compactionCount ?? 0;
     const showCompactions = widgetConfig.showCompactions !== false && compactions > 0;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
 
     let text: string;
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = String(turns);
     } else if (showCompactions) {
       text = `${turns}t · ${compactions}c`;
@@ -168,7 +224,9 @@ export const sessionNameWidget: WidgetDefinition = {
     if (!name) {
       return null;
     }
-    const text = widgetConfig.rawValue ? name : withIcon(ctx.icons.sessionName, name);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.sessionName);
+    const text = raw ? name : withIcon(glyph, name);
     return buildWidgetSegment({ ...widgetConfig, maxLength: widgetConfig.maxLength ?? 24 }, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -178,10 +236,48 @@ export const sessionNameWidget: WidgetDefinition = {
   },
 };
 
+export const sessionIdWidget: WidgetDefinition = {
+  type: 'session-id',
+  name: 'Session ID',
+  description: 'Active session or thread identifier (truncated or full)',
+  category: 'harness',
+  icon: '🆔',
+  defaultPriority: 20,
+  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { length: 8 },
+  render(widgetConfig, ctx) {
+    const rawId = ctx.status.session.id?.trim();
+    if (!rawId) {
+      return null;
+    }
+    const displayId =
+      widgetConfig.length === 'full'
+        ? rawId
+        : rawId.slice(
+            0,
+            typeof widgetConfig.length === 'number' && widgetConfig.length > 0
+              ? widgetConfig.length
+              : 8,
+          );
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.sessionId);
+    const text = raw ? displayId : withIcon(glyph, displayId);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'muted',
+      meta: { codexColor: 'status-metadata', sessionId: rawId },
+    });
+  },
+};
+
 export const agentStateWidget: WidgetDefinition = {
   type: 'agent-state',
   name: 'Agent State',
-  description: 'Live agent activity state (thinking, working, tool_use, idle)',
+  description: 'Live agent activity state (thinking, working, tool_use, reviewing, error, idle)',
   category: 'harness',
   icon: '⚡',
   defaultPriority: 70,
@@ -196,6 +292,13 @@ export const agentStateWidget: WidgetDefinition = {
     }
 
     const lowered = rawState.toLowerCase();
+    if (
+      Array.isArray(widgetConfig.hideStates) &&
+      widgetConfig.hideStates.some((state) => state.trim().toLowerCase() === lowered)
+    ) {
+      return null;
+    }
+
     let stateIcon = ctx.icons.agentWorking;
     let defaultFg = 'widgets.agentState';
 
@@ -204,6 +307,18 @@ export const agentStateWidget: WidgetDefinition = {
     } else if (lowered === 'tool_use' || lowered === 'tool-use') {
       stateIcon = ctx.icons.agentToolUse;
       defaultFg = 'info';
+    } else if (lowered === 'reviewing') {
+      stateIcon = ctx.icons.agentReviewing;
+      defaultFg = 'info';
+    } else if (lowered === 'error' || lowered === 'failed') {
+      stateIcon = ctx.icons.agentError;
+      defaultFg = 'danger';
+    } else if (lowered === 'authenticating') {
+      stateIcon = ctx.icons.sandbox;
+      defaultFg = 'warn';
+    } else if (lowered === 'initializing') {
+      stateIcon = ctx.icons.agentWorking;
+      defaultFg = 'info';
     } else if (lowered === 'idle' || lowered === 'ready' || lowered === 'waiting') {
       stateIcon = ctx.icons.agentIdle;
       defaultFg = 'muted';
@@ -211,16 +326,47 @@ export const agentStateWidget: WidgetDefinition = {
       stateIcon = ctx.icons.agentWorking;
     }
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     // In `iconStyle: 'text'`, state icons (`idle`, `think`, `work`, `tool`) repeat `rawState`.
-    const showIcon =
-      widgetConfig.showIcon !== false && !widgetConfig.rawValue && ctx.icons.style !== 'text';
-    const text = showIcon ? withIcon(stateIcon, rawState) : rawState;
+    const showDefaultIcon = widgetConfig.showIcon !== false && ctx.icons.style !== 'text';
+    const glyph = resolveWidgetGlyph(widgetConfig, showDefaultIcon ? stateIcon : '');
+    const text = raw ? rawState : withIcon(glyph, rawState);
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
       defaultFg,
       meta: { codexColor: 'status-state' },
+    });
+  },
+};
+
+export const activeAgentWidget: WidgetDefinition = {
+  type: 'active-agent',
+  name: 'Active Agent',
+  description: 'Active named agent or persona (Claude --agent / AGY agent.name)',
+  category: 'harness',
+  icon: '🤖',
+  defaultPriority: 58,
+  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { showIcon: true },
+  render(widgetConfig, ctx) {
+    const activeName = ctx.status.agents?.activeName?.trim();
+    if (!activeName) {
+      return null;
+    }
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.activeAgent : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? activeName : withIcon(glyph, activeName);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'widgets.agentState',
+      meta: { codexColor: 'status-state', activeAgent: activeName },
     });
   },
 };
@@ -253,9 +399,10 @@ export const subagentsWidget: WidgetDefinition = {
     const runningList = subs.filter((s) => isActiveStatus(s.status));
     const running = runningList.length;
     const ratio = `${running}/${total}`;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
 
     let text: string;
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = ratio;
     } else {
       let core = `${ratio} agents`;
@@ -266,7 +413,9 @@ export const subagentsWidget: WidgetDefinition = {
           core = `${ratio} (${roles.join(', ')})`;
         }
       }
-      text = widgetConfig.showIcon === true ? withIcon(ctx.icons.subagents, core) : core;
+      const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.subagents : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = withIcon(glyph, core);
     }
 
     return buildWidgetSegment(widgetConfig, ctx, {
@@ -278,17 +427,125 @@ export const subagentsWidget: WidgetDefinition = {
   },
 };
 
+export const artifactsWidget: WidgetDefinition = {
+  type: 'artifacts',
+  name: 'Artifacts',
+  description: 'Session artifact count (Antigravity CLI)',
+  category: 'harness',
+  icon: '📦',
+  defaultPriority: 42,
+  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { hideWhenZero: true },
+  render(widgetConfig, ctx) {
+    const rawCount = ctx.status.agents?.artifacts;
+    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+      return null;
+    }
+    const count = Math.floor(rawCount);
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (hideWhenZero && count <= 0) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.artifacts);
+    const text = raw ? String(count) : withIcon(glyph, String(count));
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: count > 0 ? 'widgets.session' : 'muted',
+      defaultDim: count === 0 ? true : undefined,
+      meta: { codexColor: 'status-metadata', count },
+    });
+  },
+};
+
+export const backgroundTasksWidget: WidgetDefinition = {
+  type: 'background-tasks',
+  name: 'Background Tasks',
+  description: 'Active background task count (Antigravity CLI)',
+  category: 'harness',
+  icon: '📋',
+  defaultPriority: 46,
+  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { hideWhenZero: true },
+  render(widgetConfig, ctx) {
+    const rawCount = ctx.status.agents?.backgroundTasks;
+    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+      return null;
+    }
+    const count = Math.floor(rawCount);
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (hideWhenZero && count <= 0) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.tasks);
+    const text = raw ? String(count) : withIcon(glyph, String(count));
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: count > 0 ? 'info' : 'muted',
+      defaultDim: count === 0 ? true : undefined,
+      meta: { codexColor: 'status-state', count },
+    });
+  },
+};
+
+export const pendingInputWidget: WidgetDefinition = {
+  type: 'pending-input',
+  name: 'Queued Inputs',
+  description: 'Queued user input count waiting for the agent (Antigravity CLI)',
+  category: 'harness',
+  icon: '📥',
+  defaultPriority: 60,
+  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { hideWhenZero: true },
+  render(widgetConfig, ctx) {
+    const rawCount = ctx.status.session.pendingInputCount;
+    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+      return null;
+    }
+    const count = Math.floor(rawCount);
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (hideWhenZero && count <= 0) {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.queued);
+    const text = raw ? String(count) : withIcon(glyph, String(count));
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: count > 0 ? 'warn' : 'muted',
+      defaultDim: count === 0 ? true : undefined,
+      meta: { codexColor: 'status-state', count },
+    });
+  },
+};
+
 export const sandboxWidget: WidgetDefinition = {
   type: 'sandbox',
   name: 'Sandbox Status',
-  description: 'Execution sandbox / permission profile status (AGY & Codex)',
+  description: 'Execution sandbox / permission profile status (Claude, AGY & Codex)',
   category: 'harness',
   icon: '🔒',
   defaultPriority: 42,
-  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'enriched', agy: 'native', grok: 'hidden', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
-  defaultOptions: { style: 'text', hideWhenOff: false },
+  defaultOptions: { style: 'text', hideWhenOff: false, showNetwork: false, showFs: false },
   render(widgetConfig, ctx) {
     const sb = ctx.status.sandbox;
     if (!sb) {
@@ -298,21 +555,38 @@ export const sandboxWidget: WidgetDefinition = {
       return null;
     }
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     const style = widgetConfig.style ?? 'text';
-    const isBadge = style === 'badge' && !widgetConfig.rawValue;
+    const isBadge = style === 'badge' && !raw;
     let text: string;
 
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = sb.enabled ? 'on' : 'off';
-    } else if (style === 'profile') {
-      const label = sb.profileName || (sb.enabled ? 'sandbox' : 'unsandboxed');
-      text = widgetConfig.showIcon === true ? withIcon(ctx.icons.sandbox, label) : label;
-    } else if (style === 'badge') {
-      const label = sb.enabled ? 'SANDBOX' : 'UNSANDBOXED';
-      text = withIcon(ctx.icons.sandbox, label);
     } else {
-      const label = sb.enabled ? 'sandbox' : 'unsandboxed';
-      text = widgetConfig.showIcon === true ? withIcon(ctx.icons.sandbox, label) : label;
+      const baseLabel =
+        style === 'profile'
+          ? sb.profileName || (sb.enabled ? 'sandbox' : 'unsandboxed')
+          : style === 'badge'
+            ? sb.enabled
+              ? 'SANDBOX'
+              : 'UNSANDBOXED'
+            : sb.enabled
+              ? 'sandbox'
+              : 'unsandboxed';
+
+      const parts = [baseLabel];
+      if (widgetConfig.showNetwork === true && typeof sb.allowNetwork === 'boolean') {
+        parts.push(sb.allowNetwork ? 'net:on' : 'net:off');
+      }
+      const fsType = sb.fileSystemType?.trim();
+      if (widgetConfig.showFs === true && fsType) {
+        parts.push(`fs:${fsType}`);
+      }
+      const body = parts.join(' ');
+      const defaultIcon =
+        style === 'badge' || widgetConfig.showIcon === true ? ctx.icons.sandbox : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = withIcon(glyph, body);
     }
 
     const semanticColor = sb.enabled ? 'success' : 'warn';
@@ -330,14 +604,14 @@ export const sandboxWidget: WidgetDefinition = {
 export const cycleModeWidget: WidgetDefinition = {
   type: 'cycle-mode',
   name: 'Cycle / Approval Mode',
-  description: 'Agent execution mode (AGY cycle_mode: Auto/Plan; Codex approval policy)',
+  description: 'Agent execution mode (AGY cycle_mode: Auto/Plan/Accept Edits; Codex approval)',
   category: 'harness',
   icon: '🧭',
   defaultPriority: 50,
   compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
-  defaultOptions: { style: 'text' },
+  defaultOptions: { style: 'text', showReviewer: false },
   render(widgetConfig, ctx) {
     const rawMode = ctx.status.session.cycleMode?.trim();
     if (!rawMode) {
@@ -345,23 +619,40 @@ export const cycleModeWidget: WidgetDefinition = {
     }
 
     const lower = rawMode.toLowerCase();
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     const useSymbols = ctx.icons.style !== 'text' && ctx.icons.style !== 'none';
     let text: string;
 
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = rawMode;
-    } else if (lower === 'auto') {
-      text = useSymbols ? '⚡ Auto' : 'Auto';
-    } else if (lower === 'plan') {
-      text = useSymbols ? '◫ Plan' : 'Plan';
-    } else if (lower === 'ask') {
-      text = 'Ask';
     } else {
-      text = rawMode;
+      let core: string;
+      if (lower === 'auto') {
+        core = useSymbols ? '⚡ Auto' : 'Auto';
+      } else if (lower === 'plan') {
+        core = useSymbols ? '◫ Plan' : 'Plan';
+      } else if (lower === 'accept-edits' || lower === 'accept_edits' || lower === 'acceptedits') {
+        core = useSymbols ? '✎ Accept Edits' : 'Accept Edits';
+      } else if (lower === 'ask') {
+        core = 'Ask';
+      } else {
+        core = rawMode;
+      }
+
+      const reviewer = ctx.status.session.approvalReviewer?.trim();
+      if (widgetConfig.showReviewer === true && reviewer) {
+        core = `${core} (${reviewer})`;
+      }
+      text = core;
     }
 
-    const isBadge = widgetConfig.style === 'badge' && !widgetConfig.rawValue;
-    const accent = lower === 'auto' || lower === 'never' ? 'warn' : 'info';
+    const isBadge = widgetConfig.style === 'badge' && !raw;
+    const accent =
+      lower === 'auto' || lower === 'never'
+        ? 'warn'
+        : lower === 'accept-edits' || lower === 'accept_edits' || lower === 'acceptedits'
+          ? 'accent'
+          : 'info';
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -395,16 +686,50 @@ export const outputStyleWidget: WidgetDefinition = {
       return null;
     }
 
-    const text =
-      widgetConfig.rawValue || widgetConfig.showIcon !== true
-        ? styleName
-        : withIcon(ctx.icons.outputStyle, styleName);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.outputStyle : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? styleName : withIcon(glyph, styleName);
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
       defaultFg: 'secondary',
       meta: { codexColor: 'status-mode' },
+    });
+  },
+};
+
+export const profileWidget: WidgetDefinition = {
+  type: 'profile',
+  name: 'Harness Profile',
+  description: 'Active CLI configuration profile (Codex config.profile)',
+  category: 'harness',
+  icon: '🪪',
+  defaultPriority: 34,
+  compat: { claude: 'hidden', agy: 'hidden', grok: 'hidden', codex: 'native' },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { hideDefault: true },
+  render(widgetConfig, ctx) {
+    const profile = ctx.status.harness.profile?.trim();
+    if (!profile) {
+      return null;
+    }
+    const hideDefault = widgetConfig.hideDefault !== false;
+    if (hideDefault && profile.toLowerCase() === 'default') {
+      return null;
+    }
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.profile);
+    const text = raw ? profile : withIcon(glyph, profile);
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg: 'secondary',
+      meta: { codexColor: 'status-mode', profile },
     });
   },
 };
@@ -437,11 +762,9 @@ export const thinkingWidget: WidgetDefinition = {
       return null;
     }
 
-    const text = widgetConfig.rawValue
-      ? isActive && mode === 'active'
-        ? 'active'
-        : 'on'
-      : withIcon(ctx.icons.thinking, 'think');
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.thinking);
+    const text = raw ? (isActive && mode === 'active' ? 'active' : 'on') : withIcon(glyph, 'think');
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -468,8 +791,10 @@ export const toolConfirmationWidget: WidgetDefinition = {
       return null;
     }
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     const badgeText = widgetConfig.label?.trim() || 'CONFIRM';
-    const text = widgetConfig.rawValue ? badgeText : withIcon(ctx.icons.confirm, badgeText);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.confirm);
+    const text = raw ? badgeText : withIcon(glyph, badgeText);
 
     // Clear `label` before buildWidgetSegment because `label` overrides the badge text itself
     // rather than acting as a separate prefix (avoids "APPROVE ❗ APPROVE").
@@ -486,13 +811,14 @@ export const toolConfirmationWidget: WidgetDefinition = {
 export const effortWidget: WidgetDefinition = {
   type: 'effort',
   name: 'Reasoning Effort',
-  description: 'Active model reasoning effort level (low, medium, high, max)',
+  description: 'Active model reasoning effort level (low, medium, high, xhigh, max)',
   category: 'harness',
   icon: '🔥',
   defaultPriority: 55,
   compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
+  defaultOptions: { brackets: 'off', levelColors: false },
   render(widgetConfig, ctx) {
     const effort = (ctx.status.session.effort ?? ctx.status.model?.reasoningEffort)
       ?.trim()
@@ -500,12 +826,18 @@ export const effortWidget: WidgetDefinition = {
     if (!effort) {
       return null;
     }
-    const text = widgetConfig.rawValue ? effort : withIcon(ctx.icons.effort, effort);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const wrapped = wrapEffortBrackets(effort, widgetConfig.brackets);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.effort : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? effort : withIcon(glyph, wrapped);
+    const defaultFg = resolveEffortColor(effort, widgetConfig.levelColors);
+
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: 'accent',
-      meta: { codexColor: 'status-mode' },
+      defaultFg,
+      meta: { codexColor: 'status-mode', effort },
     });
   },
 };
@@ -527,10 +859,10 @@ export const vimModeWidget: WidgetDefinition = {
     }
     const upper = mode.toUpperCase();
     const isInsert = upper.includes('INSERT');
-    const text =
-      widgetConfig.showIcon === true && !widgetConfig.rawValue
-        ? withIcon(ctx.icons.vim, upper)
-        : upper;
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.vim : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? upper : withIcon(glyph, upper);
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -556,8 +888,10 @@ export const fastModeWidget: WidgetDefinition = {
     if (ctx.status.session.fastMode !== true) {
       return null;
     }
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     const fastIcon = ctx.icons.fastMode.toUpperCase() === 'FAST' ? '' : ctx.icons.fastMode;
-    const text = widgetConfig.rawValue ? 'FAST' : withIcon(fastIcon, 'FAST');
+    const glyph = resolveWidgetGlyph(widgetConfig, fastIcon);
+    const text = raw ? 'FAST' : withIcon(glyph, 'FAST');
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -583,15 +917,11 @@ export const versionWidget: WidgetDefinition = {
     if (!ver) {
       return null;
     }
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
     const normalized = ver.startsWith('v') ? ver : `v${ver}`;
-    let text: string;
-    if (widgetConfig.rawValue) {
-      text = ver;
-    } else if (ctx.icons.version && ctx.icons.version !== 'v') {
-      text = withIcon(ctx.icons.version, normalized);
-    } else {
-      text = normalized;
-    }
+    const defaultIcon = ctx.icons.version && ctx.icons.version !== 'v' ? ctx.icons.version : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? ver : withIcon(glyph, normalized);
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -608,7 +938,7 @@ export const accountWidget: WidgetDefinition = {
   category: 'harness',
   icon: '👤',
   defaultPriority: 30,
-  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'enriched', agy: 'native', grok: 'enriched', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { showPlan: true, showEmail: false },
@@ -629,7 +959,9 @@ export const accountWidget: WidgetDefinition = {
     }
 
     const core = parts.join(' · ');
-    const text = widgetConfig.rawValue ? core : withIcon(ctx.icons.account, core);
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.account);
+    const text = raw ? core : withIcon(glyph, core);
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
@@ -645,11 +977,17 @@ export const SESSION_WIDGETS: WidgetDefinition[] = [
   turnTimerWidget,
   turnCountWidget,
   sessionNameWidget,
+  sessionIdWidget,
   agentStateWidget,
+  activeAgentWidget,
   subagentsWidget,
+  artifactsWidget,
+  backgroundTasksWidget,
+  pendingInputWidget,
   sandboxWidget,
   cycleModeWidget,
   outputStyleWidget,
+  profileWidget,
   thinkingWidget,
   toolConfirmationWidget,
   effortWidget,
