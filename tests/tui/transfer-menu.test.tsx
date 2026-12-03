@@ -658,6 +658,217 @@ describe('TransferMenu — Import Flows (File Retry, Clipboard, Multiline Paste)
       unmount();
     }
   });
+
+  it('supports Merge vs Replace All mode (preserves untouched keys/lines and gates/strips only newly introduced custom commands)', async () => {
+    const baseCfg: StatuslineConfig = {
+      ...createDefaultConfig(),
+      theme: 'nord',
+      defaultPaddingSide: 'left',
+      powerline: {
+        ...createDefaultConfig().powerline,
+        style: 'round',
+      },
+      lines: [
+        [
+          { id: 'local-1', type: 'custom-text', text: 'KEEP_ME' },
+          { id: 'local-cmd', type: 'custom-command', command: 'echo pre-existing-global' },
+        ],
+      ],
+      overrides: {
+        ...createDefaultConfig().overrides,
+        claude: {
+          lines: [[{ id: 'c-local', type: 'custom-command', command: 'echo pre-existing-claude' }]],
+        },
+      },
+    };
+
+    // 1. Toggle to Merge mode with 'm' and import a partial JSON overlay (theme + minimalistMode only)
+    {
+      const partialPatch = JSON.stringify({ theme: 'one-dark', minimalistMode: true });
+      const mockCb = createMockClipboard(partialPatch);
+      let imported: StatuslineConfig | null = null;
+      let meta: TransferImportMeta | undefined;
+      const toasts: ToastMessage[] = [];
+
+      const { lastFrame, stdin, unmount } = renderWithInputLock(
+        <TransferMenu
+          config={baseCfg}
+          isDirty={false}
+          width={96}
+          clipboard={mockCb.provider}
+          onImportConfig={(cfg, m) => {
+            imported = cfg;
+            meta = m;
+          }}
+          onNotify={(t) => toasts.push(t)}
+          onBack={() => {}}
+        />,
+      );
+      await tick();
+
+      expect(stripAnsiCodes(lastFrame() ?? '')).toContain('[Replace All]');
+
+      // Press 'm' -> switches to Merge mode immediately
+      stdin.write('m');
+      await tick();
+      const mergeFrame = stripAnsiCodes(lastFrame() ?? '');
+      expect(mergeFrame).toContain('[Merge]');
+      expect(mergeFrame).toContain('Preserves untouched settings');
+
+      // Row 5: Import from Clipboard -> merges cleanly without triggering ImportSecurityModal (no new commands!)
+      for (let i = 0; i < 5; i += 1) {
+        stdin.write('j');
+        await tick(20);
+      }
+      stdin.write('\r');
+      await tick(60);
+
+      expect(imported).not.toBeNull();
+      expect(imported!.theme).toBe('one-dark');
+      expect(imported!.minimalistMode).toBe(true);
+      // Untouched settings, lines, and local custom commands are preserved!
+      expect(imported!.defaultPaddingSide).toBe('left');
+      expect(imported!.powerline.style).toBe('round');
+      expect(imported!.lines[0]?.[0]?.text).toBe('KEEP_ME');
+      expect(findCustomCommands(imported!).map((c) => c.command)).toEqual([
+        'echo pre-existing-global',
+        'echo pre-existing-claude',
+      ]);
+      expect(meta?.importMode).toBe('merge');
+      expect(meta?.updatedKeys).toEqual(['theme', 'minimalistMode']);
+      expect(toasts.some((t) => t.kind === 'success' && t.text.includes('Merged'))).toBe(true);
+
+      unmount();
+    }
+
+    // 2. Merge mode introducing a NEW custom-command alongside a pre-existing command:
+    //    ImportSecurityModal lists ONLY the new command; Strip (S) removes ONLY the new command and preserves pre-existing local commands!
+    {
+      const incomingWithNewCmd = JSON.stringify({
+        theme: 'monokai',
+        lines: [
+          [
+            { id: 'local-cmd', type: 'custom-command', command: 'echo pre-existing-global' },
+            { id: 'new-cmd', type: 'custom-command', command: 'echo newly-introduced-cmd' },
+            { id: 'm1', type: 'model' },
+          ],
+        ],
+      });
+      const mockCb = createMockClipboard(incomingWithNewCmd);
+      let imported: StatuslineConfig | null = null;
+      let meta: TransferImportMeta | undefined;
+      const toasts: ToastMessage[] = [];
+
+      const { lastFrame, stdin, unmount } = renderWithInputLock(
+        <TransferMenu
+          config={baseCfg}
+          isDirty={false}
+          width={96}
+          clipboard={mockCb.provider}
+          onImportConfig={(cfg, m) => {
+            imported = cfg;
+            meta = m;
+          }}
+          onNotify={(t) => toasts.push(t)}
+          onBack={() => {}}
+        />,
+      );
+      await tick();
+
+      // Navigate to Row 7 (Import Mode) and toggle with Space -> Merge
+      for (let i = 0; i < 7; i += 1) {
+        stdin.write('j');
+        await tick(20);
+      }
+      stdin.write(' ');
+      await tick();
+      expect(stripAnsiCodes(lastFrame() ?? '')).toContain('[Merge]');
+
+      // Move up 2 rows to Row 5 (Import from Clipboard) and press Enter
+      stdin.write('k');
+      await tick(20);
+      stdin.write('k');
+      await tick(20);
+      stdin.write('\r');
+      await tick();
+
+      const secFrame = stripAnsiCodes(lastFrame() ?? '');
+      expect(secFrame).toContain('Security Review: 1 Custom Shell Command Detected');
+      expect(secFrame).toContain('Mode: Merge');
+      expect(secFrame).toContain('echo newly-introduced-cmd');
+      expect(secFrame).not.toContain('echo pre-existing-global');
+      expect(secFrame).not.toContain('echo pre-existing-claude');
+      expect(imported).toBeNull();
+
+      // Press 'S' (Strip) -> removes ONLY echo newly-introduced-cmd, keeping both pre-existing commands!
+      stdin.write('S');
+      await tick(60);
+
+      expect(imported).not.toBeNull();
+      expect(imported!.theme).toBe('monokai');
+      expect(imported!.defaultPaddingSide).toBe('left');
+      expect(findCustomCommands(imported!).map((c) => c.command)).toEqual([
+        'echo pre-existing-global',
+        'echo pre-existing-claude',
+      ]);
+      expect(imported!.lines[0]?.some((w) => w.type === 'model')).toBe(true);
+      expect(meta?.importMode).toBe('merge');
+      expect(meta?.strippedCommandsCount).toBe(1);
+      expect(toasts.some((t) => t.kind === 'success' && t.text.includes('stripped 1 new'))).toBe(
+        true,
+      );
+
+      unmount();
+    }
+
+    // 3. Merge mode Trust (A) keeps both newly introduced and pre-existing custom commands
+    {
+      const incomingWithNewCmd = JSON.stringify({
+        lines: [
+          [
+            { id: 'm1', type: 'model' },
+            { id: 'new-cmd', type: 'custom-command', command: 'echo trusted-new-cmd' },
+          ],
+        ],
+      });
+      const mockCb = createMockClipboard(incomingWithNewCmd);
+      let imported: StatuslineConfig | null = null;
+
+      const { stdin, unmount } = renderWithInputLock(
+        <TransferMenu
+          config={baseCfg}
+          isDirty={false}
+          width={96}
+          clipboard={mockCb.provider}
+          onImportConfig={(cfg) => {
+            imported = cfg;
+          }}
+          onNotify={() => {}}
+          onBack={() => {}}
+        />,
+      );
+      await tick();
+
+      stdin.write('m');
+      await tick();
+      for (let i = 0; i < 5; i += 1) {
+        stdin.write('j');
+        await tick(20);
+      }
+      stdin.write('\r');
+      await tick();
+      stdin.write('A');
+      await tick(60);
+
+      expect(imported).not.toBeNull();
+      expect(findCustomCommands(imported!).map((c) => c.command)).toEqual([
+        'echo trusted-new-cmd',
+        'echo pre-existing-claude',
+      ]);
+      expect(imported!.theme).toBe('nord');
+      unmount();
+    }
+  });
 });
 
 describe('InstallMenu [I] ccstatusline Security Review & Full App Integration', () => {

@@ -589,6 +589,125 @@ describe('CLI E2E (dist/cli.js)', () => {
     expect(savedAllowed.lines[0]!.map((w) => w.type)).toEqual(['model', 'custom-command']);
   });
 
+  it('merges partial JSON via `import --merge`, preserves untouched settings, creates .bak, and gates newly introduced custom-command widgets', async () => {
+    const mergeDir = path.join(tempDir, 'merge-e2e');
+    fs.mkdirSync(mergeDir, { recursive: true });
+    const targetCfgPath = path.join(mergeDir, 'settings.json');
+
+    const existingCfg = createDefaultConfig();
+    existingCfg.theme = 'nord';
+    existingCfg.defaultPaddingSide = 'left';
+    existingCfg.powerline.style = 'round';
+    existingCfg.lines = [[{ id: 'orig-1', type: 'custom-text', text: 'PRESERVE_EXISTING_LINE' }]];
+    existingCfg.overrides = {
+      ...existingCfg.overrides,
+      claude: {
+        lines: [[{ id: 'c-local', type: 'custom-command', command: 'echo local-claude-cmd' }]],
+      },
+    };
+    saveConfig(existingCfg, { configPath: targetCfgPath });
+
+    // 1. Partial patch overlay preserves untouched settings/lines/overrides and creates a .bak
+    const themePatchPath = path.join(mergeDir, 'theme-patch.json');
+    fs.writeFileSync(
+      themePatchPath,
+      JSON.stringify({ theme: 'one-dark', minimalistMode: true }, null, 2),
+      'utf8',
+    );
+
+    const mergeRes = await runCliWithStdin(
+      ['import', themePatchPath, '--merge', '--config', targetCfgPath, '--json'],
+      '',
+    );
+    expect(mergeRes.code).toBe(0);
+    const mergePayload = JSON.parse(mergeRes.stdout) as {
+      ok: boolean;
+      mode: string;
+      updatedKeys: string[];
+      backupPath?: string;
+    };
+    expect(mergePayload.ok).toBe(true);
+    expect(mergePayload.mode).toBe('merge');
+    expect(mergePayload.updatedKeys).toEqual(['theme', 'minimalistMode']);
+    expect(mergePayload.backupPath).toBeTruthy();
+    expect(fs.existsSync(mergePayload.backupPath!)).toBe(true);
+
+    const afterThemeMerge = JSON.parse(fs.readFileSync(targetCfgPath, 'utf8')) as {
+      theme: string;
+      minimalistMode?: boolean;
+      defaultPaddingSide?: string;
+      powerline: { style: string };
+      lines: Array<Array<{ text?: string }>>;
+      overrides?: { claude?: { lines?: Array<Array<{ command?: string }>> } };
+    };
+    expect(afterThemeMerge.theme).toBe('one-dark');
+    expect(afterThemeMerge.minimalistMode).toBe(true);
+    expect(afterThemeMerge.defaultPaddingSide).toBe('left');
+    expect(afterThemeMerge.powerline.style).toBe('round');
+    expect(afterThemeMerge.lines[0]?.[0]?.text).toBe('PRESERVE_EXISTING_LINE');
+    expect(afterThemeMerge.overrides?.claude?.lines?.[0]?.[0]?.command).toBe(
+      'echo local-claude-cmd',
+    );
+
+    // 2. Merging a payload that introduces a NEW custom-command is refused by default (leaving disk untouched)
+    const cmdPatchPath = path.join(mergeDir, 'cmd-patch.json');
+    fs.writeFileSync(
+      cmdPatchPath,
+      JSON.stringify(
+        {
+          lines: [
+            [
+              { id: 'm1', type: 'model' },
+              { id: 'evil-1', type: 'custom-command', command: 'echo newly-added-merge-cmd' },
+            ],
+          ],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const beforeRefused = fs.readFileSync(targetCfgPath, 'utf8');
+    const refusedMerge = await runCliWithStdin(
+      ['import', cmdPatchPath, '--merge', '--config', targetCfgPath],
+      '',
+    );
+    expect(refusedMerge.code).toBe(1);
+    expect(refusedMerge.stderr).toContain('echo newly-added-merge-cmd');
+    expect(refusedMerge.stderr).not.toContain('echo local-claude-cmd');
+    expect(fs.readFileSync(targetCfgPath, 'utf8')).toBe(beforeRefused);
+
+    // 3. `--merge --strip-commands` strips the newly introduced command while preserving untouched local Claude command
+    const strippedMerge = await runCliWithStdin(
+      ['import', cmdPatchPath, '--merge', '--strip-commands', '--config', targetCfgPath],
+      '',
+    );
+    expect(strippedMerge.code).toBe(0);
+    const afterStrip = JSON.parse(fs.readFileSync(targetCfgPath, 'utf8')) as {
+      theme: string;
+      lines: Array<Array<{ type: string }>>;
+      overrides?: { claude?: { lines?: Array<Array<{ command?: string }>> } };
+    };
+    expect(afterStrip.theme).toBe('one-dark');
+    expect(afterStrip.lines[0]?.map((w) => w.type)).toEqual(['model']);
+    expect(afterStrip.overrides?.claude?.lines?.[0]?.[0]?.command).toBe('echo local-claude-cmd');
+
+    // 4. `--merge --allow-commands` accepts the newly introduced command and still keeps local overrides
+    const allowedMerge = await runCliWithStdin(
+      ['import', cmdPatchPath, '--merge', '--allow-commands', '--config', targetCfgPath],
+      '',
+    );
+    expect(allowedMerge.code).toBe(0);
+    const afterAllow = JSON.parse(fs.readFileSync(targetCfgPath, 'utf8')) as {
+      lines: Array<Array<{ type: string; command?: string }>>;
+      overrides?: { claude?: { lines?: Array<Array<{ command?: string }>> } };
+    };
+    expect(afterAllow.lines[0]?.map((w) => w.type)).toEqual(['model', 'custom-command']);
+    expect(afterAllow.lines[0]?.[1]?.command).toBe('echo newly-added-merge-cmd');
+    expect(afterAllow.overrides?.claude?.lines?.[0]?.[0]?.command).toBe('echo local-claude-cmd');
+  });
+
   it('records Claude Skill events via --hook and hook with 0 stdout bytes and rejects path-traversal session_id', async () => {
     const xdgCacheHome = path.join(tempDir, 'xdg-cache-hook');
     const hookEnv = isolatedEnv({

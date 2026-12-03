@@ -4,16 +4,21 @@ import React, { useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
 import { createSystemClipboard, type ClipboardProvider } from '../../commands/clipboard.js';
 import { expandHome } from '../../config/defaults.js';
-import type { StatuslineConfig } from '../../config/schema.js';
+import type { LineConfig, StatuslineConfig } from '../../config/schema.js';
 import {
   exportConfig,
+  extractCustomCommands,
   findCustomCommands,
   importConfigFromFile,
-  importConfigFromText,
+  mergeImportedConfig,
+  parseImportPayload,
   stripCustomCommands,
+  type CustomCommandEntry,
   type DetectedImportFormat,
+  type ParsedImportResult,
   type UnifiedImportResult,
 } from '../../config/transfer.js';
+import { HARNESS_IDS } from '../../core/types.js';
 import { createBackupFile, writeFileAtomic } from '../../installers/json-editor.js';
 import { useAcquireInputLock, useSafeInput } from '../hooks/useSafeInput.js';
 import type { ToastMessage } from '../state/store.js';
@@ -29,8 +34,12 @@ import { ImportSecurityModal } from './ImportSecurityModal.js';
 import { KeyHintBar } from './KeyHintBar.js';
 import { TextInputModal } from './TextInputModal.js';
 
+export type TransferImportMode = 'replace' | 'merge';
+
 export interface TransferImportMeta {
   detectedFormat: DetectedImportFormat;
+  importMode: TransferImportMode;
+  updatedKeys?: string[];
   strippedCommandsCount: number;
   keptCommandsCount: number;
   warnings: string[];
@@ -57,7 +66,8 @@ type TransferActionId =
   | 'toggle-strip'
   | 'import-file'
   | 'import-clipboard'
-  | 'import-paste';
+  | 'import-paste'
+  | 'toggle-import-mode';
 
 interface TransferMenuItem {
   id: TransferActionId;
@@ -78,9 +88,52 @@ type TransferModalState =
   | { kind: 'share-code-viewer'; code: string; strippedCount: number; reason?: string }
   | { kind: 'import-file-input'; error: string | null }
   | { kind: 'import-paste-input'; error: string | null }
-  | { kind: 'security-review'; result: UnifiedImportResult };
+  | {
+      kind: 'security-review';
+      result: UnifiedImportResult;
+      applyMode: TransferImportMode;
+      updatedKeys?: string[];
+    };
 
 const DEFAULT_EXPORT_PATH = './xstatusline-config.json';
+
+function stripTargetedCustomCommands(
+  config: StatuslineConfig,
+  entries: CustomCommandEntry[],
+): StatuslineConfig {
+  if (entries.length === 0) {
+    return structuredClone(config);
+  }
+  const targeted = new Set<string>(
+    entries.map((entry) => `${entry.scope}:${entry.lineIndex}:${entry.widgetIndex}`),
+  );
+  const cloned = structuredClone(config);
+
+  const filterScopedLines = (scope: string, lines: LineConfig[]): LineConfig[] => {
+    const nextLines: LineConfig[] = [];
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+      const line = lines[lineIndex]!;
+      const wasEmpty = line.length === 0;
+      const filtered = line.filter(
+        (_widget, widgetIndex) => !targeted.has(`${scope}:${lineIndex}:${widgetIndex}`),
+      );
+      if (!wasEmpty && filtered.length === 0) {
+        continue;
+      }
+      nextLines.push(filtered);
+    }
+    return nextLines;
+  };
+
+  cloned.lines = filterScopedLines('global', cloned.lines);
+  for (const harnessId of HARNESS_IDS) {
+    const override = cloned.overrides?.[harnessId];
+    if (override?.lines) {
+      override.lines = filterScopedLines(harnessId, override.lines);
+    }
+  }
+  return cloned;
+}
 
 function resolveUserPath(rawPath: string, homeDir?: string): string {
   const trimmed = rawPath.trim();
@@ -196,6 +249,7 @@ export function TransferMenu({
 }: TransferMenuProps): React.ReactElement {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [stripCommands, setStripCommands] = useState(false);
+  const [importMode, setImportMode] = useState<TransferImportMode>('replace');
   const [modal, setModal] = useState<TransferModalState>({ kind: 'none' });
 
   const tokens = resolveLayoutTokens(layout, width, compact);
@@ -248,58 +302,117 @@ export function TransferMenu({
         summary: 'Paste xsl1:… code or raw JSON directly',
         group: 1,
       },
+      {
+        id: 'toggle-import-mode',
+        label: formatIconLabel('🔀', 'Import Mode'),
+        summary:
+          importMode === 'merge'
+            ? '[Merge] · Preserves untouched settings'
+            : '[Replace All] · Overwrites all settings',
+        group: 1,
+      },
     ];
-  }, [draftCustomCommands.length, stripCommands]);
+  }, [draftCustomCommands.length, importMode, stripCommands]);
 
   const safeSelected = Math.min(selectedIndex, Math.max(0, items.length - 1));
 
   const applyImportedResult = (
     result: UnifiedImportResult,
-    mode: 'direct' | 'stripped' | 'trusted',
+    action: 'direct' | 'stripped' | 'trusted',
+    applyMode: TransferImportMode,
+    updatedKeys?: string[],
   ) => {
     setModal({ kind: 'none' });
+    const keysSummary =
+      applyMode === 'merge'
+        ? updatedKeys && updatedKeys.length > 0
+          ? `updated: ${updatedKeys.join(', ')}`
+          : 'no fields changed'
+        : undefined;
 
-    if (mode === 'stripped') {
-      const stripped = stripCustomCommands(result.config);
-      onImportConfig(stripped.config, {
+    if (action === 'stripped') {
+      const strippedConfig =
+        applyMode === 'merge'
+          ? stripTargetedCustomCommands(result.config, result.customCommands)
+          : stripCustomCommands(result.config).config;
+      const strippedCount =
+        applyMode === 'merge'
+          ? result.customCommands.length
+          : stripCustomCommands(result.config).removed.length;
+      onImportConfig(strippedConfig, {
         detectedFormat: result.detectedFormat,
-        strippedCommandsCount: stripped.removed.length,
+        importMode: applyMode,
+        updatedKeys,
+        strippedCommandsCount: strippedCount,
         keptCommandsCount: 0,
         warnings: result.warnings,
       });
+      const verb = applyMode === 'merge' ? 'Merged' : 'Imported';
+      const detail =
+        applyMode === 'merge'
+          ? `${keysSummary} · stripped ${strippedCount} new custom cmd${strippedCount === 1 ? '' : 's'}`
+          : `${strippedConfig.lines.length} lines · stripped ${strippedCount} custom cmd${strippedCount === 1 ? '' : 's'}`;
       onNotify({
         kind: 'success',
-        text: `Imported ${formatDetectedSource(result.detectedFormat)} (${stripped.config.lines.length} lines · stripped ${stripped.removed.length} custom cmd${stripped.removed.length === 1 ? '' : 's'}) — Press Ctrl+S to save`,
+        text: `${verb} ${formatDetectedSource(result.detectedFormat)} (${detail}) — Press Ctrl+S to save`,
       });
       return;
     }
 
     onImportConfig(result.config, {
       detectedFormat: result.detectedFormat,
+      importMode: applyMode,
+      updatedKeys,
       strippedCommandsCount: 0,
       keptCommandsCount: result.customCommands.length,
       warnings: result.warnings,
     });
     const keptSuffix =
       result.customCommands.length > 0
-        ? ` · ${result.customCommands.length} custom cmd${result.customCommands.length === 1 ? '' : 's'} kept`
+        ? ` · ${result.customCommands.length} ${applyMode === 'merge' ? 'new ' : ''}custom cmd${result.customCommands.length === 1 ? '' : 's'} kept`
         : '';
     const warnSuffix =
       result.warnings.length > 0
         ? ` · ${result.warnings.length} warning${result.warnings.length === 1 ? '' : 's'}`
         : '';
+    const verb = applyMode === 'merge' ? 'Merged' : 'Imported';
+    const detail =
+      applyMode === 'merge'
+        ? `${keysSummary} · ${result.config.lines.length} lines`
+        : `${result.config.lines.length} lines · ${result.mappedWidgets} widgets`;
     onNotify({
       kind: 'success',
-      text: `Imported ${formatDetectedSource(result.detectedFormat)} (${result.config.lines.length} lines · ${result.mappedWidgets} widgets${keptSuffix}${warnSuffix}) — Press Ctrl+S to save`,
+      text: `${verb} ${formatDetectedSource(result.detectedFormat)} (${detail}${keptSuffix}${warnSuffix}) — Press Ctrl+S to save`,
     });
   };
 
-  const handleParsedImport = (result: UnifiedImportResult) => {
-    if (result.customCommands.length > 0) {
-      setModal({ kind: 'security-review', result });
+  const handleParsedImport = (parsed: ParsedImportResult) => {
+    if (importMode === 'merge') {
+      const merged = mergeImportedConfig(config, parsed);
+      const introducedCommands = extractCustomCommands(merged.config, config);
+      const mergedResult: UnifiedImportResult = {
+        ...parsed,
+        config: merged.config,
+        customCommands: introducedCommands,
+      };
+      if (introducedCommands.length > 0) {
+        setModal({
+          kind: 'security-review',
+          result: mergedResult,
+          applyMode: 'merge',
+          updatedKeys: merged.updatedKeys,
+        });
+        return;
+      }
+      applyImportedResult(mergedResult, 'direct', 'merge', merged.updatedKeys);
       return;
     }
-    applyImportedResult(result, 'direct');
+
+    if (parsed.customCommands.length > 0) {
+      setModal({ kind: 'security-review', result: parsed, applyMode: 'replace' });
+      return;
+    }
+    applyImportedResult(parsed, 'direct', 'replace');
   };
 
   const handleCopyShareCode = () => {
@@ -376,7 +489,7 @@ export function TransferMenu({
       return;
     }
     try {
-      const result = importConfigFromText(text, { from: 'auto' });
+      const result = parseImportPayload(text, { from: 'auto' });
       handleParsedImport(result);
     } catch (err) {
       onNotify({
@@ -384,6 +497,10 @@ export function TransferMenu({
         text: `Clipboard import failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
+  };
+
+  const toggleImportMode = () => {
+    setImportMode((prev) => (prev === 'replace' ? 'merge' : 'replace'));
   };
 
   const activateItem = (actionId: TransferActionId) => {
@@ -409,6 +526,9 @@ export function TransferMenu({
       case 'import-paste':
         setModal({ kind: 'import-paste-input', error: null });
         break;
+      case 'toggle-import-mode':
+        toggleImportMode();
+        break;
     }
   };
 
@@ -426,6 +546,10 @@ export function TransferMenu({
         setSelectedIndex((prev) => (prev + 1) % items.length);
         return;
       }
+      if (input === 'm' || input === 'M') {
+        toggleImportMode();
+        return;
+      }
       const chosen = items[safeSelected];
       if (!chosen) return;
       if (
@@ -433,6 +557,13 @@ export function TransferMenu({
         (key.leftArrow || key.rightArrow || input === ' ' || key.return)
       ) {
         setStripCommands((prev) => !prev);
+        return;
+      }
+      if (
+        chosen.id === 'toggle-import-mode' &&
+        (key.leftArrow || key.rightArrow || input === ' ' || key.return)
+      ) {
+        toggleImportMode();
         return;
       }
       if (key.return) {
@@ -565,15 +696,23 @@ export function TransferMenu({
   }
 
   if (modal.kind === 'import-file-input') {
+    const modeNote =
+      importMode === 'merge'
+        ? 'Mode: Merge (overlays present fields, preserves untouched settings).'
+        : 'Mode: Replace All · Auto-detects xstatusline JSON, xsl1: code, or ccstatusline v1-v4 JSON.';
     return (
       <TextInputModal
         key="import-file-input"
-        title="📥 Import Configuration from File"
-        description="Auto-detects xstatusline JSON, xsl1: share code, or ccstatusline JSON."
+        title={
+          importMode === 'merge'
+            ? '📥 Merge Configuration from File'
+            : '📥 Import Configuration from File'
+        }
+        description={modeNote}
         label="File Path"
         initialValue=""
         placeholder="e.g. ./xstatusline-config.json or ~/settings.json"
-        confirmLabel="Import"
+        confirmLabel={importMode === 'merge' ? 'Merge' : 'Import'}
         trimQuotes
         error={modal.error}
         width={width}
@@ -607,15 +746,23 @@ export function TransferMenu({
   }
 
   if (modal.kind === 'import-paste-input') {
+    const modeNote =
+      importMode === 'merge'
+        ? 'Mode: Merge (overlays present fields, preserves untouched settings).'
+        : 'Mode: Replace All · Paste an xsl1:... share code, xstatusline JSON, or ccstatusline v1-v4 JSON.';
     return (
       <TextInputModal
         key="import-paste-input"
-        title="🔑 Paste Share Code or JSON"
-        description="Paste an xsl1:... share code, xstatusline JSON, or ccstatusline JSON."
+        title={
+          importMode === 'merge'
+            ? '🔑 Merge Pasted Share Code / JSON'
+            : '🔑 Paste Share Code or JSON'
+        }
+        description={modeNote}
         label="Payload"
         initialValue=""
         placeholder="xsl1:... or { ... }"
-        confirmLabel="Import"
+        confirmLabel={importMode === 'merge' ? 'Merge' : 'Import'}
         allowMultilinePaste
         error={modal.error}
         width={width}
@@ -634,7 +781,7 @@ export function TransferMenu({
             return;
           }
           try {
-            const result = importConfigFromText(rawText, { from: 'auto' });
+            const result = parseImportPayload(rawText, { from: 'auto' });
             handleParsedImport(result);
           } catch (err) {
             setModal({
@@ -651,12 +798,18 @@ export function TransferMenu({
     return (
       <ImportSecurityModal
         result={modal.result}
+        importMode={modal.applyMode}
+        updatedKeys={modal.updatedKeys}
         width={width}
         compact={tokens.compact}
         layout={tokens}
         isActive={isActive}
-        onStripAndLoad={() => applyImportedResult(modal.result, 'stripped')}
-        onTrustAndLoad={() => applyImportedResult(modal.result, 'trusted')}
+        onStripAndLoad={() =>
+          applyImportedResult(modal.result, 'stripped', modal.applyMode, modal.updatedKeys)
+        }
+        onTrustAndLoad={() =>
+          applyImportedResult(modal.result, 'trusted', modal.applyMode, modal.updatedKeys)
+        }
         onCancel={() => {
           setModal({ kind: 'none' });
           onNotify({ kind: 'info', text: 'Import cancelled.' });
@@ -746,11 +899,31 @@ export function TransferMenu({
                     </>
                   ),
                 }
-              : {
-                  text: item.summary,
-                  maxWidth: summaryMaxWidth,
-                  color: isSelected ? undefined : TUI_COLORS.muted,
-                };
+              : item.id === 'toggle-import-mode'
+                ? {
+                    node: (
+                      <>
+                        <Text
+                          color={importMode === 'merge' ? TUI_COLORS.accent : TUI_COLORS.muted}
+                          bold={isSelected || importMode === 'merge'}
+                        >
+                          {importMode === 'merge' ? '[Merge]' : '[Replace All]'}
+                        </Text>
+                        <Text color={isSelected ? undefined : TUI_COLORS.muted}>
+                          {' '}
+                          ·{' '}
+                          {importMode === 'merge'
+                            ? 'Preserves untouched settings'
+                            : 'Overwrites all settings'}
+                        </Text>
+                      </>
+                    ),
+                  }
+                : {
+                    text: item.summary,
+                    maxWidth: summaryMaxWidth,
+                    color: isSelected ? undefined : TUI_COLORS.muted,
+                  };
 
           return (
             <React.Fragment key={item.id}>
@@ -762,7 +935,8 @@ export function TransferMenu({
               {showGroupHeadings && isGroupStart ? (
                 <Box marginTop={effectiveGroupGap}>
                   <Text bold color={TUI_COLORS.muted}>
-                    Import (Loads to Draft Preview)
+                    Import (Loads to Draft Preview ·{' '}
+                    {importMode === 'merge' ? 'Merge' : 'Replace All'})
                   </Text>
                 </Box>
               ) : null}
@@ -788,7 +962,7 @@ export function TransferMenu({
       </Box>
 
       <KeyHintBar
-        hints="↑↓/jk Navigate · Enter Select · ←→/Space Toggle Strip · ^S Save Draft · Esc Back"
+        hints={`↑↓/jk Navigate · Enter Select · m Mode (${importMode === 'merge' ? 'Merge' : 'Replace'}) · ←→/Space Toggle · ^S Save · Esc Back`}
         width={width}
         compact={tokens.compact}
         layout={tokens}

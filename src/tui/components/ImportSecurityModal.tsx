@@ -8,6 +8,8 @@ import { TUI_COLORS, resolveLayoutTokens, type LayoutTokens } from '../style/lay
 
 export interface ImportSecurityModalProps {
   result: UnifiedImportResult;
+  importMode?: 'replace' | 'merge';
+  updatedKeys?: string[];
   width?: number;
   compact?: boolean;
   layout?: LayoutTokens;
@@ -58,6 +60,8 @@ function formatImportSourceLabel(format: DetectedImportFormat): string {
 
 export function ImportSecurityModal({
   result,
+  importMode = 'replace',
+  updatedKeys,
   width = 76,
   compact = false,
   layout,
@@ -156,9 +160,12 @@ export function ImportSecurityModal({
 
       <Box marginTop={sectionSpace}>
         <Text color={TUI_COLORS.muted} wrap="truncate-end">
-          Source: {formatImportSourceLabel(result.detectedFormat)} · Theme: {themeName} ·{' '}
-          {lineCount} line{lineCount === 1 ? '' : 's'} · {result.mappedWidgets} widget
-          {result.mappedWidgets === 1 ? '' : 's'}
+          Source: {formatImportSourceLabel(result.detectedFormat)}
+          {importMode === 'merge'
+            ? ` · Mode: Merge${updatedKeys && updatedKeys.length > 0 ? ` (${updatedKeys.join(', ')})` : ''}`
+            : ''}{' '}
+          · Theme: {themeName} · {lineCount} line{lineCount === 1 ? '' : 's'} ·{' '}
+          {result.mappedWidgets} widget{result.mappedWidgets === 1 ? '' : 's'}
         </Text>
       </Box>
 
