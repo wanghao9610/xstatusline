@@ -15,6 +15,7 @@ import { runPreviewCommand } from '../src/commands/preview-cmd.js';
 import { runRenderCommand } from '../src/commands/render-cmd.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { saveConfig } from '../src/config/store.js';
+import { getClaudeSkillsFilePath } from '../src/enrichers/claude-hooks.js';
 import { stripAnsiCodes } from '../src/render/width.js';
 
 const execFileAsync = promisify(execFile);
@@ -586,6 +587,295 @@ describe('CLI E2E (dist/cli.js)', () => {
       lines: Array<Array<{ type: string }>>;
     };
     expect(savedAllowed.lines[0]!.map((w) => w.type)).toEqual(['model', 'custom-command']);
+  });
+
+  it('records Claude Skill events via --hook and hook with 0 stdout bytes and rejects path-traversal session_id', async () => {
+    const xdgCacheHome = path.join(tempDir, 'xdg-cache-hook');
+    const hookEnv = isolatedEnv({
+      XDG_CACHE_HOME: xdgCacheHome,
+      XSTATUSLINE_NO_NETWORK: '1',
+    });
+    const sessionId = 'e2e-claude-hook-session-1';
+
+    // 1. `xsl --hook` records PreToolUse Skill event silently
+    const preToolFlag = await runCliWithStdin(
+      ['--hook'],
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: 'Skill',
+        tool_input: { skill: 'code-review' },
+      }),
+      hookEnv,
+    );
+    expect(preToolFlag.code).toBe(0);
+    expect(preToolFlag.stdout).toBe('');
+    expect(preToolFlag.stderr).toBe('');
+
+    const skillsFile = getClaudeSkillsFilePath(sessionId, { env: hookEnv });
+    expect(skillsFile).toBeTruthy();
+    expect(fs.existsSync(skillsFile!)).toBe(true);
+    const afterFirst = JSON.parse(fs.readFileSync(skillsFile!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+      recent: string[];
+    };
+    expect(afterFirst.current).toBe('code-review');
+    expect(afterFirst.totalCalls).toBe(1);
+    expect(afterFirst.recent).toEqual(['code-review']);
+
+    // 2. `xsl hook` subcommand records a second Skill event and UserPromptSubmit clears active skill
+    const preToolSub = await runCliWithStdin(
+      ['hook'],
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: 'Skill',
+        tool_input: { skill: 'test-runner' },
+      }),
+      hookEnv,
+    );
+    expect(preToolSub.code).toBe(0);
+    expect(preToolSub.stdout).toBe('');
+    expect(preToolSub.stderr).toBe('');
+
+    const afterSecond = JSON.parse(fs.readFileSync(skillsFile!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+      recent: string[];
+    };
+    expect(afterSecond.current).toBe('test-runner');
+    expect(afterSecond.totalCalls).toBe(2);
+    expect(afterSecond.recent).toEqual(['code-review', 'test-runner']);
+
+    const promptSubmit = await runCliWithStdin(
+      ['hook'],
+      JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        session_id: sessionId,
+      }),
+      hookEnv,
+    );
+    expect(promptSubmit.code).toBe(0);
+    expect(promptSubmit.stdout).toBe('');
+    const afterPrompt = JSON.parse(fs.readFileSync(skillsFile!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+      recent: string[];
+    };
+    expect(afterPrompt.current).toBeUndefined();
+    expect(afterPrompt.totalCalls).toBe(2);
+    expect(afterPrompt.recent).toEqual(['code-review', 'test-runner']);
+
+    // 3. Malicious path-traversal session IDs are rejected cleanly with 0 stdout, exit 0, and zero extra files
+    const skillsDir = path.dirname(skillsFile!);
+    const filesBefore = fs.readdirSync(skillsDir);
+    for (const badId of ['../escape', '../../etc/passwd', 'nested/id', '..\\evil']) {
+      for (const args of [['--hook'], ['hook']]) {
+        const res = await runCliWithStdin(
+          args,
+          JSON.stringify({
+            hook_event_name: 'PreToolUse',
+            session_id: badId,
+            tool_name: 'Skill',
+            tool_input: { skill: 'pwn' },
+          }),
+          hookEnv,
+        );
+        expect(res.code).toBe(0);
+        expect(res.stdout).toBe('');
+        expect(res.stderr).toBe('');
+      }
+    }
+    expect(fs.readdirSync(skillsDir)).toEqual(filesBefore);
+    expect(fs.existsSync(path.join(xdgCacheHome, 'xstatusline', 'escape.json'))).toBe(false);
+  });
+
+  it('silently dispatches Claude hook JSON on the default piped stdin path with 0 stdout bytes and exit 0', async () => {
+    const xdgCacheHome = path.join(tempDir, 'xdg-cache-piped');
+    const pipeEnv = isolatedEnv({
+      XDG_CACHE_HOME: xdgCacheHome,
+      XSTATUSLINE_NO_NETWORK: '1',
+    });
+    const sessionId = 'e2e-piped-hook-session';
+
+    const pipedHook = await runCliWithStdin(
+      [],
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        session_id: sessionId,
+        tool_name: 'Skill',
+        tool_input: { skill: 'security-audit' },
+      }),
+      pipeEnv,
+    );
+    expect(pipedHook.code).toBe(0);
+    expect(pipedHook.stdout).toBe('');
+    expect(pipedHook.stderr).toBe('');
+
+    const skillsFile = getClaudeSkillsFilePath(sessionId, { env: pipeEnv });
+    expect(skillsFile).toBeTruthy();
+    expect(fs.existsSync(skillsFile!)).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(skillsFile!, 'utf8')) as {
+      current?: string;
+      totalCalls: number;
+      recent: string[];
+    };
+    expect(saved.current).toBe('security-audit');
+    expect(saved.totalCalls).toBe(1);
+    expect(saved.recent).toEqual(['security-audit']);
+  });
+
+  it('renders preview --all --width 110 with Phase 1-3 gradients, dim:parens, minimalistMode, numberFormat, one-dark theme, and new widgets', async () => {
+    const phaseCfgPath = path.join(tempDir, 'phase1-3-settings.json');
+    const cfg = createDefaultConfig();
+    cfg.theme = 'one-dark';
+    cfg.globalFg = 'gradient:aurora';
+    cfg.minimalistMode = true;
+    cfg.numberFormat = {
+      token: { style: 'compact', decimals: 1 },
+      cost: { style: 'precise', decimals: 2 },
+      percent: { style: 'whole' },
+    };
+    cfg.lines = [
+      [
+        { id: '1', type: 'session-id', length: 8 },
+        { id: '2', type: 'artifacts' },
+        { id: '3', type: 'spend-limit', mode: 'both', dim: 'parens' },
+        { id: '4', type: 'profile' },
+        { id: '5', type: 'git-ci-status' },
+        { id: '6', type: 'free-memory', mode: 'free' },
+        { id: '7', type: 'custom-text', text: 'phase4 (dimmed)', dim: 'parens' },
+      ],
+    ];
+    cfg.overrides = {
+      codex: {
+        powerline: { enabled: false },
+        maxLines: 1,
+        codex: { mode: 'mcp', compact: false, maxItems: 10 },
+      },
+    };
+    saveConfig(cfg, { configPath: phaseCfgPath });
+
+    const previewEnv = isolatedEnv({
+      XSTATUSLINE_NO_NETWORK: '1',
+      FORCE_COLOR: '3',
+    });
+    delete previewEnv.NO_COLOR;
+
+    const preview = await execFileAsync(
+      process.execPath,
+      [DIST_CLI, 'preview', '--all', '--width', '110', '--config', phaseCfgPath],
+      { env: previewEnv },
+    );
+
+    // Truecolor OKLab gradient SGR codes and parenthetical dim escape (`\x1b[2m`)
+    const truecolorFgs = new Set(preview.stdout.match(/\x1b\[38;2;\d+;\d+;\d+m/g) ?? []);
+    expect(truecolorFgs.size).toBeGreaterThan(4);
+    expect(preview.stdout).toContain('\x1b[2m');
+
+    const plain = stripAnsiCodes(preview.stdout);
+    expect(plain).toContain('Claude Code');
+    expect(plain).toContain('Antigravity CLI');
+    expect(plain).toContain('Grok CLI');
+    expect(plain).toContain('Codex CLI');
+
+    // New widgets across the 4 harnesses
+    expect(plain).toContain('cc-sess-');
+    expect(plain).toContain('agy-sess');
+    expect(plain).toContain('grok-ses');
+    expect(plain).toContain('thr_0196');
+    expect(plain).toContain('$18.20/$100.00 (18%)');
+    expect(plain).toContain('$12.40/$50.00 (25%)');
+    expect(plain).toContain('work');
+    expect(plain).toContain('✓5');
+    expect(plain).toContain('phase4 (dimmed)');
+    // AGY artifacts count (3) & minimalistMode omits "free" unit label on free-memory
+    expect(plain).toMatch(/\b3\b/);
+    expect(plain).toMatch(/\d+(?:\.\d+)?\s*(?:[KMGT]?B)/);
+    expect(plain).not.toContain(' free');
+  });
+
+  it('reports corrupt config without modifying disk and reports custom CLAUDE_CONFIG_DIR in doctor --json', async () => {
+    const corruptPath = path.join(tempDir, 'corrupt-settings.json');
+    const corruptRaw = '{ "theme": "one-dark", broken json !!!';
+    fs.writeFileSync(corruptPath, corruptRaw, 'utf8');
+
+    const customClaudeDir = path.join(tempDir, 'custom-claude-profile');
+    const fakeHome = path.join(tempDir, 'doctor-custom-home');
+    fs.mkdirSync(customClaudeDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+
+    const doctorEnv = isolatedEnv({
+      HOME: fakeHome,
+      CLAUDE_CONFIG_DIR: customClaudeDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    });
+
+    const doctor = await execFileAsync(
+      process.execPath,
+      [DIST_CLI, 'doctor', '--json', '--config', corruptPath],
+      { env: doctorEnv },
+    );
+
+    const report = JSON.parse(doctor.stdout) as {
+      claudeConfigDir?: string;
+      config: {
+        path: string;
+        exists: boolean;
+        hasError: boolean;
+        configError?: string;
+        warnings: string[];
+      };
+      harnesses: Array<{ harnessId: string; configPath: string }>;
+    };
+
+    expect(report.config.path).toBe(corruptPath);
+    expect(report.config.exists).toBe(true);
+    expect(report.config.hasError).toBe(true);
+    expect(report.config.configError).toBeTruthy();
+    expect(report.config.warnings.length).toBeGreaterThan(0);
+    expect(report.claudeConfigDir).toBe(customClaudeDir);
+
+    const claudeHarness = report.harnesses.find((h) => h.harnessId === 'claude');
+    expect(claudeHarness?.configPath).toBe(path.join(customClaudeDir, 'settings.json'));
+
+    // Corrupt file on disk must remain byte-for-byte untouched
+    expect(fs.readFileSync(corruptPath, 'utf8')).toBe(corruptRaw);
+  });
+
+  it('prepends [! config error] on piped stdin render for a corrupt config without touching disk', async () => {
+    const corruptPath = path.join(tempDir, 'corrupt-render-settings.json');
+    const corruptRaw = '{ not valid json }';
+    fs.writeFileSync(corruptPath, corruptRaw, 'utf8');
+
+    const claudePayload = fs.readFileSync(path.join(FIXTURES_DIR, 'claude-payload.json'), 'utf8');
+
+    // Test both explicit `--config` and `XSTATUSLINE_CONFIG` env path
+    const viaFlag = await runCliWithStdin(
+      ['--harness', 'claude', '--width', '140', '--no-enrich', '--config', corruptPath],
+      claudePayload,
+      isolatedEnv({ XSTATUSLINE_NO_NETWORK: '1' }),
+    );
+    expect(viaFlag.code).toBe(0);
+    const viaFlagPlain = stripAnsiCodes(viaFlag.stdout);
+    expect(viaFlagPlain).toContain('[! config error]');
+    expect(viaFlagPlain).toContain('CLAUDE');
+    expect(fs.readFileSync(corruptPath, 'utf8')).toBe(corruptRaw);
+
+    const viaEnv = await runCliWithStdin(
+      ['--harness', 'claude', '--width', '140', '--no-enrich'],
+      claudePayload,
+      isolatedEnv({
+        XSTATUSLINE_CONFIG: corruptPath,
+        XSTATUSLINE_NO_NETWORK: '1',
+      }),
+    );
+    expect(viaEnv.code).toBe(0);
+    const viaEnvPlain = stripAnsiCodes(viaEnv.stdout);
+    expect(viaEnvPlain).toContain('[! config error]');
+    expect(viaEnvPlain).toContain('CLAUDE');
+    expect(fs.readFileSync(corruptPath, 'utf8')).toBe(corruptRaw);
   });
 });
 
