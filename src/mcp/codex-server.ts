@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import type { TokenSpeedInfo } from '../core/types.js';
+import type { CodexSessionStateInfo, TokenSpeedInfo } from '../core/types.js';
 import { APP_VERSION } from '../core/version.js';
 import type { CodexUiTree } from '../render/codex-ui.js';
 import { parseSttySizeOutput, parseTmuxPaneWidthOutput } from '../render/width.js';
@@ -201,6 +201,124 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
         };
       }
       return undefined;
+    },
+
+    clear(): void {
+      threads.clear();
+    },
+  };
+}
+
+const ACTIVE_AGENT_STATES = new Set([
+  'thinking',
+  'working',
+  'tool_use',
+  'tool-use',
+  'starting',
+  'running',
+  'reviewing',
+]);
+
+const IDLE_AGENT_STATES = new Set(['idle', 'ready', 'waiting', 'done', 'error']);
+
+export interface CodexSessionTrackerOptions {
+  maxEntries?: number;
+}
+
+export interface CodexSessionTracker {
+  record(rawState: unknown, now?: number): CodexSessionStateInfo | undefined;
+  clear(): void;
+}
+
+interface ThreadSessionSample {
+  startedAt: number;
+  turnStartedAt?: number;
+  turnCount: number;
+  isActive: boolean;
+}
+
+function isActiveCodexAgentState(state: string): boolean {
+  if (!state || IDLE_AGENT_STATES.has(state)) {
+    return false;
+  }
+  return ACTIVE_AGENT_STATES.has(state);
+}
+
+/**
+ * Lightweight per-`thread.id` in-memory session clock, active turn timer, and turn counter
+ * for the stateful Codex MCP server. Tracks `startedAt` from first sight and increments
+ * `turnCount` whenever `thread.agent.state` transitions from non-active into an active state.
+ */
+export function createCodexSessionTracker(
+  options?: CodexSessionTrackerOptions,
+): CodexSessionTracker {
+  const rawMaxEntries = options?.maxEntries;
+  const maxEntries =
+    typeof rawMaxEntries === 'number' && Number.isFinite(rawMaxEntries)
+      ? Math.max(1, Math.floor(rawMaxEntries))
+      : MAX_TRACKED_THREADS;
+
+  const threads = new Map<string, ThreadSessionSample>();
+
+  // Maintain true O(1) LRU order by deleting before re-inserting existing keys.
+  const setThreadSession = (threadId: string, sample: ThreadSessionSample): void => {
+    if (threads.has(threadId)) {
+      threads.delete(threadId);
+    } else if (threads.size >= maxEntries) {
+      const oldestKey = threads.keys().next().value;
+      if (oldestKey !== undefined) {
+        threads.delete(oldestKey);
+      }
+    }
+    threads.set(threadId, sample);
+  };
+
+  return {
+    record(rawState: unknown, now: number = Date.now()): CodexSessionStateInfo | undefined {
+      if (!isRecord(rawState)) {
+        return undefined;
+      }
+      const thread = isRecord(rawState.thread) ? rawState.thread : undefined;
+      const threadId = typeof thread?.id === 'string' && thread.id.trim() ? thread.id.trim() : '';
+      if (!threadId) {
+        return undefined;
+      }
+
+      const ts = Number.isFinite(now) ? now : Date.now();
+      const agent = thread && isRecord(thread.agent) ? thread.agent : undefined;
+      const agentState = typeof agent?.state === 'string' ? agent.state.trim().toLowerCase() : '';
+      const active = isActiveCodexAgentState(agentState);
+
+      const prev = threads.get(threadId);
+      const startedAt = prev ? prev.startedAt : ts;
+      let turnStartedAt = prev?.turnStartedAt;
+      let turnCount = prev ? prev.turnCount : 0;
+
+      if (active) {
+        if (!prev?.isActive || turnStartedAt === undefined) {
+          turnStartedAt = ts;
+          turnCount += 1;
+        }
+      } else {
+        turnStartedAt = undefined;
+      }
+
+      setThreadSession(threadId, {
+        startedAt,
+        ...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
+        turnCount,
+        isActive: active,
+      });
+
+      const durationMs = Math.max(0, ts - startedAt);
+      const turnDurationMs =
+        active && turnStartedAt !== undefined ? Math.max(0, ts - turnStartedAt) : undefined;
+
+      return {
+        durationMs,
+        ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
+        ...(turnCount > 0 ? { turnCount } : {}),
+      };
     },
 
     clear(): void {

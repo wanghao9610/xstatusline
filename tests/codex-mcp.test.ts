@@ -6,6 +6,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { createCodexMcpRenderFn } from '../src/commands/mcp-cmd.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
+import { runPipeline } from '../src/core/pipeline.js';
 import { APP_VERSION } from '../src/core/version.js';
 import {
   CODEX_PROTOCOL_VERSION,
@@ -13,6 +14,7 @@ import {
   CODEX_STATE_META_KEY,
   CODEX_TOOL_NAME,
   createCodexMcpHandler,
+  createCodexSessionTracker,
   createCodexSpeedTracker,
   createCodexWidthTracker,
   parseCodexPsTtyOutput,
@@ -326,6 +328,333 @@ describe('createCodexSpeedTracker edge cases', () => {
     // clear() drops all tracked state
     tracker.clear();
     expect(tracker.record(makeSample('t1', 250, 500), 13_000)).toBeUndefined();
+  });
+});
+
+describe('createCodexSessionTracker & Codex session/turn pipeline integration', () => {
+  const makeState = (id: string, state?: string) => ({
+    app: { cli_version: '0.173.0', display_mode: 'standard' },
+    thread: {
+      id,
+      model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+      workspace: { cwd: '/Users/dev/xstatusline' },
+      ...(state !== undefined ? { agent: { state } } : {}),
+    },
+  });
+
+  it('returns undefined when rawState lacks a valid thread.id', () => {
+    const tracker = createCodexSessionTracker();
+    expect(tracker.record(null, 1_000)).toBeUndefined();
+    expect(tracker.record(undefined, 1_000)).toBeUndefined();
+    expect(tracker.record('not-an-object', 1_000)).toBeUndefined();
+    expect(tracker.record({}, 1_000)).toBeUndefined();
+    expect(tracker.record({ thread: {} }, 1_000)).toBeUndefined();
+    expect(tracker.record({ thread: { id: '   ' } }, 1_000)).toBeUndefined();
+  });
+
+  it('handles first-seen idle vs first-seen active threads accurately', () => {
+    const tracker = createCodexSessionTracker();
+
+    // First seen idle -> durationMs starts at 0, turnDurationMs and turnCount omitted
+    const idleFirst = tracker.record(makeState('thr_idle', 'idle'), 10_000);
+    expect(idleFirst).toEqual({ durationMs: 0 });
+    expect(idleFirst?.turnDurationMs).toBeUndefined();
+    expect(idleFirst?.turnCount).toBeUndefined();
+
+    // Subsequent idle poll -> durationMs grows, still no active turn
+    expect(tracker.record(makeState('thr_idle', 'ready'), 14_500)).toEqual({
+      durationMs: 4_500,
+    });
+
+    // First seen active (with whitespace & uppercase) -> turn 1 starts immediately
+    expect(tracker.record(makeState('thr_active', '  Thinking  '), 20_000)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('thr_active', 'WORKING'), 23_200)).toEqual({
+      durationMs: 3_200,
+      turnDurationMs: 3_200,
+      turnCount: 1,
+    });
+  });
+
+  it('tracks idle -> thinking -> working -> tool_use -> idle -> thinking transitions across all active/idle states', () => {
+    const tracker = createCodexSessionTracker();
+
+    // 1. Start idle at t = 1000
+    expect(tracker.record(makeState('t1', 'idle'), 1_000)).toEqual({ durationMs: 0 });
+
+    // 2. Transition idle -> thinking at t = 5000 (Turn 1 begins)
+    expect(tracker.record(makeState('t1', 'thinking'), 5_000)).toEqual({
+      durationMs: 4_000,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+
+    // 3. Stay active across working -> tool_use -> tool-use -> reviewing (still Turn 1)
+    expect(tracker.record(makeState('t1', 'working'), 7_500)).toEqual({
+      durationMs: 6_500,
+      turnDurationMs: 2_500,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('t1', 'tool_use'), 10_000)).toEqual({
+      durationMs: 9_000,
+      turnDurationMs: 5_000,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('t1', 'tool-use'), 11_200)).toEqual({
+      durationMs: 10_200,
+      turnDurationMs: 6_200,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('t1', 'reviewing'), 12_000)).toEqual({
+      durationMs: 11_000,
+      turnDurationMs: 7_000,
+      turnCount: 1,
+    });
+
+    // 4. Return to idle -> turnDurationMs cleared, durationMs and turnCount preserved
+    const betweenTurns = tracker.record(makeState('t1', 'idle'), 15_000);
+    expect(betweenTurns).toEqual({
+      durationMs: 14_000,
+      turnCount: 1,
+    });
+    expect('turnDurationMs' in (betweenTurns ?? {})).toBe(false);
+
+    // Stay non-active across waiting / done / missing agent state
+    expect(tracker.record(makeState('t1', 'waiting'), 17_000)).toEqual({
+      durationMs: 16_000,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('t1', 'done'), 18_000)).toEqual({
+      durationMs: 17_000,
+      turnCount: 1,
+    });
+
+    // 5. Transition idle -> thinking at t = 20000 (Turn 2 begins)
+    expect(tracker.record(makeState('t1', 'thinking'), 20_000)).toEqual({
+      durationMs: 19_000,
+      turnDurationMs: 0,
+      turnCount: 2,
+    });
+    expect(tracker.record(makeState('t1', 'running'), 22_400)).toEqual({
+      durationMs: 21_400,
+      turnDurationMs: 2_400,
+      turnCount: 2,
+    });
+
+    // 6. Error state ends active turn cleanly; starting begins Turn 3
+    expect(tracker.record(makeState('t1', 'error'), 25_000)).toEqual({
+      durationMs: 24_000,
+      turnCount: 2,
+    });
+    expect(tracker.record(makeState('t1', 'starting'), 30_000)).toEqual({
+      durationMs: 29_000,
+      turnDurationMs: 0,
+      turnCount: 3,
+    });
+  });
+
+  it('isolates multiple threads, enforces O(1) LRU eviction, clamps negative clock jumps, and supports clear()', () => {
+    const tracker = createCodexSessionTracker({ maxEntries: 4 });
+
+    // Seed 4 threads: thr_hot (oldest inserted), thr_idle1, thr_idle2, thr_idle3
+    expect(tracker.record(makeState('thr_hot', 'thinking'), 1_000)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('thr_idle1', 'thinking'), 1_100)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeState('thr_idle2', 'idle'), 1_200)).toEqual({ durationMs: 0 });
+    expect(tracker.record(makeState('thr_idle3', 'idle'), 1_300)).toEqual({ durationMs: 0 });
+
+    // Touch thr_hot so it becomes most recently used
+    expect(tracker.record(makeState('thr_hot', 'working'), 3_000)).toEqual({
+      durationMs: 2_000,
+      turnDurationMs: 2_000,
+      turnCount: 1,
+    });
+
+    // Insert 5th thread -> should evict thr_idle1 (least recently used), NOT thr_hot!
+    expect(tracker.record(makeState('thr_new', 'idle'), 3_500)).toEqual({ durationMs: 0 });
+
+    // thr_hot kept its startedAt, turnStartedAt, and turnCount
+    expect(tracker.record(makeState('thr_hot', 'working'), 5_000)).toEqual({
+      durationMs: 4_000,
+      turnDurationMs: 4_000,
+      turnCount: 1,
+    });
+
+    // Negative clock jump clamps to 0 without throwing or resetting turnCount
+    expect(tracker.record(makeState('thr_hot', 'working'), 500)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+
+    // thr_idle1 was evicted -> starts fresh at t = 6000 with durationMs = 0 and no prior turnCount
+    expect(tracker.record(makeState('thr_idle1', 'idle'), 6_000)).toEqual({ durationMs: 0 });
+
+    // clear() drops all threads
+    tracker.clear();
+    expect(tracker.record(makeState('thr_hot', 'idle'), 7_000)).toEqual({ durationMs: 0 });
+  });
+
+  it('renders session-clock, turn-timer, and turn-count for Codex through runPipeline and preserves native fields', async () => {
+    const config = createDefaultConfig();
+    config.overrides.codex = {
+      powerline: { enabled: false },
+      maxLines: 1,
+      lines: [
+        [
+          { id: '1', type: 'model' },
+          { id: '2', type: 'session-clock' },
+          { id: '3', type: 'turn-timer' },
+          { id: '4', type: 'turn-count' },
+        ],
+      ],
+    };
+
+    const codexPayload = makeState('thr_pipe', 'working');
+
+    // Active turn: all three widgets render cleanly in plain and codexTree
+    const activeRes = await runPipeline(codexPayload, {
+      harness: 'codex',
+      config,
+      skipEnrichers: true,
+      terminalWidth: 120,
+      codexSessionState: {
+        durationMs: 125_000,
+        turnDurationMs: 4_200,
+        turnCount: 2,
+      },
+      configWarnings: ['test config warning'],
+    });
+    expect(activeRes.status.session.durationMs).toBe(125_000);
+    expect(activeRes.status.session.turnDurationMs).toBe(4_200);
+    expect(activeRes.status.session.turnCount).toBe(2);
+    expect(activeRes.configWarnings).toEqual(['test config warning']);
+    expect(activeRes.plain).toContain('2m 05s');
+    expect(activeRes.plain).toContain('4.2s');
+    expect(activeRes.plain).toContain('2 turns');
+    const activeTreeJson = JSON.stringify(activeRes.codexTree);
+    expect(activeTreeJson).toContain('2m 05s');
+    expect(activeTreeJson).toContain('4.2s');
+    expect(activeTreeJson).toContain('2 turns');
+
+    // Idle between turns: session-clock and turn-count remain, turn-timer omitted
+    const idleRes = await runPipeline(makeState('thr_pipe', 'idle'), {
+      harness: 'codex',
+      config,
+      skipEnrichers: true,
+      terminalWidth: 120,
+      codexSessionState: {
+        durationMs: 135_000,
+        turnCount: 2,
+      },
+    });
+    expect(idleRes.status.session.durationMs).toBe(135_000);
+    expect(idleRes.status.session.turnDurationMs).toBeUndefined();
+    expect(idleRes.status.session.turnCount).toBe(2);
+    expect(idleRes.plain).toContain('2m 15s');
+    expect(idleRes.plain).toContain('2 turns');
+    expect(idleRes.plain).not.toContain('4.2s');
+    expect(idleRes.plain).not.toContain('0.0s');
+
+    // Native fields already on status.session (e.g. Grok payload) are NOT overwritten by codexSessionState
+    const grokNow = 1_700_000_000_000;
+    const grokRes = await runPipeline(
+      {
+        session_id: 'gk-native',
+        model: { id: 'grok-4.7', display_name: 'Grok 4.7' },
+        workspace: { current_dir: '/repo' },
+        cost: { total_duration_ms: 90_000 },
+        turn: { started_at_ms: grokNow - 3_100 },
+      },
+      {
+        harness: 'grok',
+        config,
+        skipEnrichers: true,
+        terminalWidth: 120,
+        now: grokNow,
+        codexSessionState: {
+          durationMs: 5_000,
+          turnDurationMs: 500,
+          turnCount: 4,
+        },
+      },
+    );
+    expect(grokRes.status.session.durationMs).toBe(90_000);
+    expect(grokRes.status.session.turnDurationMs).toBe(3_100);
+    expect(grokRes.status.session.turnCount).toBe(4);
+  });
+
+  it('wires createCodexSessionTracker into createCodexMcpRenderFn across live MCP polls', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-session-'));
+    const cfgPath = path.join(tmpDir, 'settings.json');
+    try {
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'session-clock' },
+            { id: '2', type: 'turn-timer' },
+            { id: '3', type: 'turn-count' },
+          ],
+        ],
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+      let clock = 1_000_000;
+      const renderFn = createCodexMcpRenderFn({
+        configPath: cfgPath,
+        skipEnrichers: true,
+        now: () => clock,
+      });
+
+      // Poll 1: idle at t+0s -> session clock 0s, no turn timer, no turn count
+      const tree1 = JSON.stringify(await renderFn(makeState('thr_mcp', 'idle')));
+      expect(tree1).toContain('0s');
+      expect(tree1).not.toContain('turn');
+
+      // Poll 2: thinking at t+10s -> session clock 10s, turn timer 0.0s, 1 turn
+      clock += 10_000;
+      const tree2 = JSON.stringify(await renderFn(makeState('thr_mcp', 'thinking')));
+      expect(tree2).toContain('10s');
+      expect(tree2).toContain('0.0s');
+      expect(tree2).toContain('1 turn');
+
+      // Poll 3: working at t+13.5s -> session clock 13s, turn timer 3.5s, still 1 turn
+      clock += 3_500;
+      const tree3 = JSON.stringify(await renderFn(makeState('thr_mcp', 'working')));
+      expect(tree3).toContain('13s');
+      expect(tree3).toContain('3.5s');
+      expect(tree3).toContain('1 turn');
+
+      // Poll 4: back to idle at t+20s -> session clock 20s, turn timer omitted, still 1 turn
+      clock += 6_500;
+      const tree4 = JSON.stringify(await renderFn(makeState('thr_mcp', 'idle')));
+      expect(tree4).toContain('20s');
+      expect(tree4).toContain('1 turn');
+      expect(tree4).not.toContain('3.5s');
+      expect(tree4).not.toContain('0.0s');
+
+      // Poll 5: second active turn at t+25s -> 2 turns
+      clock += 5_000;
+      const tree5 = JSON.stringify(await renderFn(makeState('thr_mcp', 'tool_use')));
+      expect(tree5).toContain('25s');
+      expect(tree5).toContain('0.0s');
+      expect(tree5).toContain('2 turns');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

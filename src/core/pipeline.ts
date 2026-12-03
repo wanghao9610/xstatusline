@@ -38,6 +38,7 @@ export interface PipelineResult {
   codexTree?: CodexUiTree;
   plain: string;
   durationMs: number;
+  configWarnings?: string[];
 }
 
 export interface PreviewRenderOptions {
@@ -77,6 +78,7 @@ async function renderFromContext(
   now: number,
   startMs: number,
   allowCustomCommands?: boolean,
+  configWarnings?: string[],
 ): Promise<PipelineResult> {
   const theme = getTheme(resolvedConfig.theme);
   const icons = getIconSet(resolvedConfig.iconStyle);
@@ -106,6 +108,7 @@ async function renderFromContext(
     ...(status.harness.id === 'codex' ? { codexTree } : {}),
     plain,
     durationMs,
+    ...(configWarnings && configWarnings.length > 0 ? { configWarnings } : {}),
   };
 }
 
@@ -122,7 +125,21 @@ export async function runPipeline(
 ): Promise<PipelineResult> {
   const startMs = performance.now();
   const now = options?.now ?? Date.now();
-  const rawConfig = options?.config ?? loadConfigSafe().config;
+  let rawConfig: StatuslineConfig;
+  let loadedWarnings: string[] | undefined;
+  if (options?.config) {
+    rawConfig = options.config;
+  } else {
+    const loaded = loadConfigSafe();
+    rawConfig = loaded.config;
+    if (loaded.hasError && loaded.warnings.length > 0) {
+      loadedWarnings = loaded.warnings;
+    }
+  }
+  const configWarnings =
+    options?.configWarnings && options.configWarnings.length > 0
+      ? options.configWarnings
+      : loadedWarnings;
 
   let status = parsePayload(rawPayload, {
     harness: options?.harness,
@@ -136,6 +153,37 @@ export async function runPipeline(
       ...status,
       speed: options.speed,
     };
+  }
+
+  if (options?.codexSessionState) {
+    const { durationMs, turnDurationMs, turnCount } = options.codexSessionState;
+    const mergeDurationMs =
+      status.session.durationMs === undefined &&
+      durationMs !== undefined &&
+      Number.isFinite(durationMs) &&
+      durationMs >= 0;
+    const mergeTurnDurationMs =
+      status.session.turnDurationMs === undefined &&
+      turnDurationMs !== undefined &&
+      Number.isFinite(turnDurationMs) &&
+      turnDurationMs >= 0;
+    const mergeTurnCount =
+      status.session.turnCount === undefined &&
+      turnCount !== undefined &&
+      Number.isFinite(turnCount) &&
+      turnCount >= 0;
+
+    if (mergeDurationMs || mergeTurnDurationMs || mergeTurnCount) {
+      status = {
+        ...status,
+        session: {
+          ...status.session,
+          ...(mergeDurationMs ? { durationMs } : {}),
+          ...(mergeTurnDurationMs ? { turnDurationMs } : {}),
+          ...(mergeTurnCount ? { turnCount } : {}),
+        },
+      };
+    }
   }
 
   const resolvedConfig = resolveConfigForHarness(rawConfig, status.harness.id);
@@ -194,7 +242,14 @@ export async function runPipeline(
     }
   }
 
-  return renderFromContext(status, resolvedConfig, now, startMs, options?.allowCustomCommands);
+  return renderFromContext(
+    status,
+    resolvedConfig,
+    now,
+    startMs,
+    options?.allowCustomCommands,
+    configWarnings,
+  );
 }
 
 /**

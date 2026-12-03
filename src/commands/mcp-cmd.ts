@@ -7,6 +7,7 @@ import { loadConfigSafe } from '../config/store.js';
 import { runPipeline } from '../core/pipeline.js';
 import type { CodexUiTree } from '../render/codex-ui.js';
 import {
+  createCodexSessionTracker,
   createCodexSpeedTracker,
   createCodexWidthTracker,
   startCodexMcpServer,
@@ -27,7 +28,7 @@ export interface McpCommandOptions {
   skipWidthProbe?: boolean;
   /** Optional width tracker override for deterministic unit tests. */
   widthTracker?: CodexWidthTracker;
-  /** Optional clock override for deterministic MCP speed-tracker tests. */
+  /** Optional clock override for deterministic MCP speed/session tracker tests. */
   now?: () => number;
 }
 
@@ -35,8 +36,9 @@ export interface McpCommandOptions {
  * Create a live-reloading Codex MCP render callback backed by `runPipeline`.
  * Watches the settings file's `mtimeMs` cheaply on each poll so TUI config edits
  * take effect immediately inside Codex without restarting the MCP server, tracks
- * per-thread token throughput deltas across polls, and resolves live Codex TUI
- * terminal width asynchronously so footer pills never wrap onto a second line.
+ * per-thread token throughput deltas and session/turn timing across polls, and
+ * resolves live Codex TUI terminal width asynchronously so footer pills never wrap
+ * onto a second line.
  */
 export function createCodexMcpRenderFn(
   options: Pick<
@@ -54,6 +56,7 @@ export function createCodexMcpRenderFn(
     ? path.resolve(expandHome(options.configPath))
     : getConfigPath();
   const speedTracker = createCodexSpeedTracker();
+  const sessionTracker = createCodexSessionTracker();
   const getNow = options.now ?? (() => Date.now());
   const widthTracker =
     options.widthTracker ??
@@ -61,11 +64,12 @@ export function createCodexMcpRenderFn(
       ? undefined
       : createCodexWidthTracker({ now: getNow }));
   let cachedConfig: StatuslineConfig | undefined;
+  let cachedConfigWarnings: string[] | undefined;
   let cachedMtimeKey: string | undefined;
   let inFlightRender: Promise<CodexUiTree> | null = null;
   let lastRenderedTree: CodexUiTree = null;
 
-  const getCurrentConfig = (): StatuslineConfig => {
+  const getCurrentConfig = (): { config: StatuslineConfig; configWarnings?: string[] } => {
     let mtimeKey: string;
     try {
       const stat = fs.statSync(targetConfigPath);
@@ -76,12 +80,21 @@ export function createCodexMcpRenderFn(
     }
 
     if (cachedConfig && cachedMtimeKey === mtimeKey) {
-      return cachedConfig;
+      return {
+        config: cachedConfig,
+        ...(cachedConfigWarnings ? { configWarnings: cachedConfigWarnings } : {}),
+      };
     }
 
-    cachedConfig = loadConfigSafe({ configPath: targetConfigPath }).config;
+    const loaded = loadConfigSafe({ configPath: targetConfigPath });
+    cachedConfig = loaded.config;
+    cachedConfigWarnings =
+      loaded.hasError && loaded.warnings.length > 0 ? loaded.warnings : undefined;
     cachedMtimeKey = mtimeKey;
-    return cachedConfig;
+    return {
+      config: cachedConfig,
+      ...(cachedConfigWarnings ? { configWarnings: cachedConfigWarnings } : {}),
+    };
   };
 
   return async (rawState: unknown) => {
@@ -106,16 +119,19 @@ export function createCodexMcpRenderFn(
     const run = (async (): Promise<CodexUiTree> => {
       const now = getNow();
       const speed = speedTracker.record(rawState, now);
-      const config = getCurrentConfig();
+      const codexSessionState = sessionTracker.record(rawState, now);
+      const { config, configWarnings } = getCurrentConfig();
       const rawWidth = widthTracker ? await widthTracker.resolveWidth(rawState) : undefined;
       const terminalWidth = rawWidth !== undefined ? applyCodexChromeMargin(rawWidth) : undefined;
       const result = await runPipeline(rawState ?? {}, {
         harness: 'codex',
         config,
+        ...(configWarnings ? { configWarnings } : {}),
         ...(terminalWidth !== undefined ? { terminalWidth } : {}),
         skipEnrichers: options.skipEnrichers,
         now,
         speed,
+        codexSessionState,
       });
 
       const tree = result.codexTree ?? null;
