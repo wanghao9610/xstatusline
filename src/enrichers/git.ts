@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { NormalizedStatusContext } from '../core/types.js';
@@ -6,17 +7,36 @@ import { readCache, writeCache } from './cache.js';
 
 const execFileAsync = promisify(execFile);
 
+export type GitCommandRunner = (args: string[], cwd: string, timeoutMs: number) => Promise<string>;
+
+export interface GitMtimeFingerprint {
+  gitDir: string;
+  headMtimeMs: number | null;
+  indexMtimeMs: number | null;
+  refMtimeMs?: number | null;
+}
+
 export interface GitEnrichOptions {
   timeoutMs?: number;
   cacheTtlMs?: number;
+  /**
+   * Cache TTL in seconds (maps directly to `config.cache.gitTtlSeconds`).
+   * - `0`: persist without age expiry and invalidate automatically whenever
+   *   `.git/HEAD`, `.git/index`, or the active symbolic ref `mtimeMs` changes.
+   * - `> 0`: expire after `cacheTtlSeconds` OR earlier on mtime change.
+   */
+  cacheTtlSeconds?: number;
   cacheDir?: string;
   now?: number;
+  /** Injectable git command runner for deterministic unit tests. */
+  execGit?: GitCommandRunner;
 }
 
 export interface GitProbeResult {
   branch?: string;
   sha?: string;
   worktree?: string;
+  repoRoot?: string;
   dirty: boolean;
   staged: number;
   unstaged: number;
@@ -29,6 +49,10 @@ export interface GitProbeResult {
   remoteHost?: string;
   remoteOwner?: string;
   remoteRepo?: string;
+  upstreamHost?: string;
+  upstreamOwner?: string;
+  upstreamRepo?: string;
+  isFork?: boolean;
 }
 
 export interface ParsedGitRemote {
@@ -101,14 +125,191 @@ export function parseGitRemoteUrl(remoteUrl: string | null | undefined): ParsedG
 
 interface CachedGitProbe {
   isRepo: boolean;
+  fingerprint?: GitMtimeFingerprint | null;
   data?: GitProbeResult;
 }
 
 const DEFAULT_TIMEOUT_MS = 200;
 const DEFAULT_CACHE_TTL_MS = 2000;
+/**
+ * Large finite TTL (~1000 years) used for `cacheTtlSeconds === 0` so entries persist
+ * cleanly in JSON (`Infinity` serializes to `null`) and invalidate strictly via mtime.
+ */
+const MTIME_ONLY_CACHE_TTL_MS = 1000 * 365 * 24 * 60 * 60 * 1000;
 const MAX_BUFFER_BYTES = 256 * 1024;
+const MAX_GITDIR_FILE_BYTES = 8192;
+const MAX_WALK_UP_DEPTH = 64;
 
-async function runGit(args: string[], cwd: string, timeoutMs: number): Promise<string> {
+function statMtimeMs(filePath: string): number | null {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Walk upward from `cwd` to locate the active `.git` directory without spawning git.
+ * Resolves linked worktree and submodule `.git` files containing a `gitdir:` pointer.
+ */
+export function resolveGitDir(cwd: string): string | null {
+  if (!cwd || typeof cwd !== 'string') {
+    return null;
+  }
+  const trimmed = cwd.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let current = path.resolve(trimmed);
+  for (let depth = 0; depth < MAX_WALK_UP_DEPTH; depth += 1) {
+    const dotGitPath = path.join(current, '.git');
+    try {
+      const stat = fs.statSync(dotGitPath);
+      if (stat.isDirectory()) {
+        return dotGitPath;
+      }
+      if (stat.isFile() && stat.size > 0 && stat.size <= MAX_GITDIR_FILE_BYTES) {
+        const content = fs.readFileSync(dotGitPath, 'utf8');
+        const match = /^gitdir:\s*(.+)$/im.exec(content);
+        const rawTarget = match?.[1]?.trim();
+        if (rawTarget) {
+          const resolved = path.isAbsolute(rawTarget)
+            ? path.normalize(rawTarget)
+            : path.resolve(current, rawTarget);
+          try {
+            if (fs.statSync(resolved).isDirectory()) {
+              return resolved;
+            }
+          } catch {
+            // invalid gitdir pointer; continue walking up
+          }
+        }
+      }
+    } catch {
+      // keep walking upward
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return null;
+}
+
+function readSymbolicRefMtimeMs(gitDir: string): number | null {
+  try {
+    const headPath = path.join(gitDir, 'HEAD');
+    const headStat = fs.statSync(headPath);
+    if (!headStat.isFile() || headStat.size > MAX_GITDIR_FILE_BYTES) {
+      return null;
+    }
+    const headContent = fs.readFileSync(headPath, 'utf8').trim();
+    if (!headContent.startsWith('ref:')) {
+      return null;
+    }
+    const refName = headContent.slice('ref:'.length).trim();
+    if (!refName || refName.includes('..') || path.isAbsolute(refName)) {
+      return null;
+    }
+
+    const directMtime = statMtimeMs(path.join(gitDir, refName));
+    if (directMtime !== null) {
+      return directMtime;
+    }
+
+    const commonDirFile = path.join(gitDir, 'commondir');
+    try {
+      const relCommon = fs.readFileSync(commonDirFile, 'utf8').trim();
+      if (relCommon) {
+        const commonDir = path.isAbsolute(relCommon)
+          ? path.normalize(relCommon)
+          : path.resolve(gitDir, relCommon);
+        return statMtimeMs(path.join(commonDir, refName));
+      }
+    } catch {
+      // not a linked worktree
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot the filesystem mtimes of `.git/HEAD`, `.git/index`, and (when symbolic) the
+ * active branch ref file for zero-subprocess git cache invalidation.
+ */
+export function readGitMtimeFingerprint(cwd: string): GitMtimeFingerprint | null {
+  const gitDir = resolveGitDir(cwd);
+  if (!gitDir) {
+    return null;
+  }
+  return {
+    gitDir,
+    headMtimeMs: statMtimeMs(path.join(gitDir, 'HEAD')),
+    indexMtimeMs: statMtimeMs(path.join(gitDir, 'index')),
+    refMtimeMs: readSymbolicRefMtimeMs(gitDir),
+  };
+}
+
+function fingerprintsMatch(
+  cached: GitMtimeFingerprint | null | undefined,
+  current: GitMtimeFingerprint | null,
+): boolean {
+  if (cached === undefined) {
+    return false;
+  }
+  if (cached === null && current === null) {
+    return true;
+  }
+  if (cached === null || current === null) {
+    return false;
+  }
+  return (
+    cached.gitDir === current.gitDir &&
+    cached.headMtimeMs === current.headMtimeMs &&
+    cached.indexMtimeMs === current.indexMtimeMs &&
+    (cached.refMtimeMs ?? null) === (current.refMtimeMs ?? null)
+  );
+}
+
+function resolveGitCacheStrategy(options?: GitEnrichOptions): {
+  effectiveTtlMs: number;
+  bypassCache: boolean;
+} {
+  if (
+    options?.cacheTtlSeconds !== undefined &&
+    Number.isFinite(options.cacheTtlSeconds) &&
+    options.cacheTtlSeconds >= 0
+  ) {
+    if (options.cacheTtlSeconds === 0) {
+      return { effectiveTtlMs: MTIME_ONLY_CACHE_TTL_MS, bypassCache: false };
+    }
+    return {
+      effectiveTtlMs: Math.max(1, Math.round(options.cacheTtlSeconds * 1000)),
+      bypassCache: false,
+    };
+  }
+  if (options?.cacheTtlMs !== undefined && Number.isFinite(options.cacheTtlMs)) {
+    if (options.cacheTtlMs <= 0) {
+      return { effectiveTtlMs: 0, bypassCache: true };
+    }
+    return { effectiveTtlMs: options.cacheTtlMs, bypassCache: false };
+  }
+  return { effectiveTtlMs: DEFAULT_CACHE_TTL_MS, bypassCache: false };
+}
+
+function remotesDiffer(a: ParsedGitRemote, b: ParsedGitRemote): boolean {
+  return (
+    a.host.toLowerCase() !== b.host.toLowerCase() ||
+    (a.owner ?? '').toLowerCase() !== (b.owner ?? '').toLowerCase() ||
+    a.repo.toLowerCase() !== b.repo.toLowerCase()
+  );
+}
+
+async function defaultRunGit(args: string[], cwd: string, timeoutMs: number): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
     timeout: timeoutMs,
@@ -121,6 +322,16 @@ async function runGit(args: string[], cwd: string, timeoutMs: number): Promise<s
     },
   });
   return stdout;
+}
+
+function runGit(
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  runner: GitCommandRunner = defaultRunGit,
+): Promise<string> {
+  const safeArgs = args[0] === '--no-optional-locks' ? args : ['--no-optional-locks', ...args];
+  return runner(safeArgs, cwd, timeoutMs);
 }
 
 function parsePorcelainV2Status(stdout: string): {
@@ -239,24 +450,28 @@ function parseNumstat(stdout: string): { insertions: number; deletions: number }
   return { insertions, deletions };
 }
 
-function parseWorktreeName(revParseStdout: string, cwd: string): string | undefined {
+function parseRevParseOutput(
+  revParseStdout: string,
+  cwd: string,
+): { worktree?: string; repoRoot?: string } {
   const lines = revParseStdout
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length < 2) {
-    return undefined;
+    return {};
   }
   const gitDir = path.resolve(cwd, lines[0]);
   const commonDir = path.resolve(cwd, lines[1]);
-  if (gitDir === commonDir) {
-    return undefined;
+  const repoRoot = lines[2] ? path.resolve(cwd, lines[2]) : undefined;
+  let worktree: string | undefined;
+  if (gitDir !== commonDir) {
+    worktree = repoRoot ? path.basename(repoRoot) : path.basename(gitDir);
   }
-  const toplevel = lines[2] ? path.resolve(cwd, lines[2]) : undefined;
-  if (toplevel) {
-    return path.basename(toplevel);
-  }
-  return path.basename(gitDir);
+  return {
+    ...(worktree ? { worktree } : {}),
+    ...(repoRoot ? { repoRoot } : {}),
+  };
 }
 
 export async function probeGitStatus(
@@ -268,29 +483,47 @@ export async function probeGitStatus(
   }
 
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const { effectiveTtlMs, bypassCache } = resolveGitCacheStrategy(options);
+  const runner = options?.execGit ?? defaultRunGit;
   const cacheKey = path.resolve(cwd);
+  const currentFingerprint = readGitMtimeFingerprint(cwd);
 
-  const cached = readCache<CachedGitProbe>('git', cacheKey, cacheTtlMs, {
-    cacheDir: options?.cacheDir,
-    now: options?.now,
-  });
-  if (cached) {
-    return cached.isRepo ? (cached.data ?? null) : null;
-  }
-
-  const [statusRes, diffRes, worktreeRes, remoteRes] = await Promise.allSettled([
-    runGit(['status', '--porcelain=v2', '--branch'], cwd, timeoutMs),
-    runGit(['diff', '--numstat', 'HEAD'], cwd, timeoutMs),
-    runGit(['rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'], cwd, timeoutMs),
-    runGit(['remote', 'get-url', 'origin'], cwd, timeoutMs),
-  ]);
-
-  if (statusRes.status !== 'fulfilled') {
-    writeCache<CachedGitProbe>('git', cacheKey, { isRepo: false }, cacheTtlMs, {
+  if (!bypassCache) {
+    const cached = readCache<CachedGitProbe>('git', cacheKey, effectiveTtlMs, {
       cacheDir: options?.cacheDir,
       now: options?.now,
     });
+    if (cached && fingerprintsMatch(cached.fingerprint, currentFingerprint)) {
+      return cached.isRepo ? (cached.data ?? null) : null;
+    }
+  }
+
+  const [statusRes, diffRes, worktreeRes, remoteRes, upstreamRemoteRes] = await Promise.allSettled([
+    runGit(['status', '--porcelain=v2', '--branch'], cwd, timeoutMs, runner),
+    runGit(['diff', '--numstat', 'HEAD'], cwd, timeoutMs, runner),
+    runGit(
+      ['rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'],
+      cwd,
+      timeoutMs,
+      runner,
+    ),
+    runGit(['remote', 'get-url', 'origin'], cwd, timeoutMs, runner),
+    runGit(['remote', 'get-url', 'upstream'], cwd, timeoutMs, runner),
+  ]);
+
+  if (statusRes.status !== 'fulfilled') {
+    if (!bypassCache) {
+      writeCache<CachedGitProbe>(
+        'git',
+        cacheKey,
+        { isRepo: false, fingerprint: currentFingerprint },
+        effectiveTtlMs,
+        {
+          cacheDir: options?.cacheDir,
+          now: options?.now,
+        },
+      );
+    }
     return null;
   }
 
@@ -305,8 +538,8 @@ export async function probeGitStatus(
   } else if (parsedStatus.staged > 0 || parsedStatus.unstaged > 0) {
     // Fallback for repositories with unborn HEAD (no commits yet)
     const [cachedDiff, workingDiff] = await Promise.allSettled([
-      runGit(['diff', '--cached', '--numstat'], cwd, timeoutMs),
-      runGit(['diff', '--numstat'], cwd, timeoutMs),
+      runGit(['diff', '--cached', '--numstat'], cwd, timeoutMs, runner),
+      runGit(['diff', '--numstat'], cwd, timeoutMs, runner),
     ]);
     let add = 0;
     let del = 0;
@@ -329,27 +562,44 @@ export async function probeGitStatus(
     }
   }
 
-  const worktree =
-    worktreeRes.status === 'fulfilled' ? parseWorktreeName(worktreeRes.value, cwd) : undefined;
-  let parsedRemote = remoteRes.status === 'fulfilled' ? parseGitRemoteUrl(remoteRes.value) : null;
+  const { worktree, repoRoot } =
+    worktreeRes.status === 'fulfilled' ? parseRevParseOutput(worktreeRes.value, cwd) : {};
+  const parsedOrigin = remoteRes.status === 'fulfilled' ? parseGitRemoteUrl(remoteRes.value) : null;
+  const parsedUpstream =
+    upstreamRemoteRes.status === 'fulfilled' ? parseGitRemoteUrl(upstreamRemoteRes.value) : null;
+
+  let parsedRemote = parsedOrigin;
   // Fall back to the active branch's tracked upstream remote when `origin` does not exist.
   if (!parsedRemote && parsedStatus.upstreamRemote && parsedStatus.upstreamRemote !== 'origin') {
-    try {
-      const upstreamUrl = await runGit(
-        ['remote', 'get-url', '--', parsedStatus.upstreamRemote],
-        cwd,
-        timeoutMs,
-      );
-      parsedRemote = parseGitRemoteUrl(upstreamUrl);
-    } catch {
-      // ignore missing upstream remote
+    if (parsedStatus.upstreamRemote === 'upstream') {
+      parsedRemote = parsedUpstream;
+    } else {
+      try {
+        const trackedUrl = await runGit(
+          ['remote', 'get-url', '--', parsedStatus.upstreamRemote],
+          cwd,
+          timeoutMs,
+          runner,
+        );
+        parsedRemote = parseGitRemoteUrl(trackedUrl);
+      } catch {
+        // ignore missing upstream remote
+      }
     }
   }
+
+  const primaryRemote = parsedOrigin ?? parsedRemote;
+  const isFork = parsedUpstream
+    ? primaryRemote
+      ? remotesDiffer(primaryRemote, parsedUpstream)
+      : false
+    : undefined;
 
   const result: GitProbeResult = {
     branch: parsedStatus.branch,
     ...(parsedStatus.sha ? { sha: parsedStatus.sha } : {}),
     worktree,
+    ...(repoRoot ? { repoRoot } : {}),
     dirty: parsedStatus.dirty,
     staged: parsedStatus.staged,
     unstaged: parsedStatus.unstaged,
@@ -362,12 +612,24 @@ export async function probeGitStatus(
     ...(parsedRemote?.host ? { remoteHost: parsedRemote.host } : {}),
     ...(parsedRemote?.owner ? { remoteOwner: parsedRemote.owner } : {}),
     ...(parsedRemote?.repo ? { remoteRepo: parsedRemote.repo } : {}),
+    ...(parsedUpstream?.host ? { upstreamHost: parsedUpstream.host } : {}),
+    ...(parsedUpstream?.owner ? { upstreamOwner: parsedUpstream.owner } : {}),
+    ...(parsedUpstream?.repo ? { upstreamRepo: parsedUpstream.repo } : {}),
+    ...(isFork !== undefined ? { isFork } : {}),
   };
 
-  writeCache<CachedGitProbe>('git', cacheKey, { isRepo: true, data: result }, cacheTtlMs, {
-    cacheDir: options?.cacheDir,
-    now: options?.now,
-  });
+  if (!bypassCache) {
+    writeCache<CachedGitProbe>(
+      'git',
+      cacheKey,
+      { isRepo: true, fingerprint: currentFingerprint, data: result },
+      effectiveTtlMs,
+      {
+        cacheDir: options?.cacheDir,
+        now: options?.now,
+      },
+    );
+  }
 
   return result;
 }
@@ -389,6 +651,10 @@ export async function enrichGit(
     const existing = status.vcs;
     return {
       ...status,
+      workspace:
+        !status.workspace.repoRoot && probed.repoRoot
+          ? { ...status.workspace, repoRoot: probed.repoRoot }
+          : status.workspace,
       vcs: {
         ...existing,
         type: existing?.type ?? 'git',
@@ -407,6 +673,10 @@ export async function enrichGit(
         remoteHost: existing?.remoteHost ?? probed.remoteHost,
         remoteOwner: existing?.remoteOwner ?? probed.remoteOwner,
         remoteRepo: existing?.remoteRepo ?? probed.remoteRepo,
+        upstreamHost: existing?.upstreamHost ?? probed.upstreamHost,
+        upstreamOwner: existing?.upstreamOwner ?? probed.upstreamOwner,
+        upstreamRepo: existing?.upstreamRepo ?? probed.upstreamRepo,
+        isFork: existing?.isFork ?? probed.isFork,
       },
     };
   } catch {

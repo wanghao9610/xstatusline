@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { NormalizedStatusContext, PullRequestInfo } from '../core/types.js';
+import type {
+  NormalizedStatusContext,
+  PullRequestCiChecks,
+  PullRequestInfo,
+} from '../core/types.js';
 import { readCache, writeCache } from './cache.js';
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +39,13 @@ export interface ReviewEnrichOptions {
   allowedHosts?: readonly string[];
   /** Environment override for deterministic tests. */
   env?: NodeJS.ProcessEnv;
+  /** Override network access (defaults to checking `XSTATUSLINE_NO_NETWORK`). */
+  allowNetwork?: boolean;
+  /**
+   * When `true`, also query `gh`/`glab` if a native `status.vcs.pr` is already present
+   * but lacks `ciChecks`, merging only missing CI check data onto the existing PR info.
+   */
+  needCiChecks?: boolean;
   /** Injectable command executor for unit tests. */
   execCommand?: ReviewCommandExecutor;
 }
@@ -209,6 +220,195 @@ export function detectReviewProvider(
   return allowMap.get(lower) ?? 'unknown';
 }
 
+const GITHUB_PENDING_STATES = new Set([
+  'QUEUED',
+  'IN_PROGRESS',
+  'WAITING',
+  'PENDING',
+  'REQUESTED',
+  'EXPECTED',
+]);
+
+const GITHUB_SUCCESS_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+
+const GITHUB_FAILING_CONCLUSIONS = new Set([
+  'FAILURE',
+  'ERROR',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+  'CANCELLED',
+  'STALE',
+]);
+
+const GITLAB_FAILING_STATUSES = new Set(['failed', 'canceled', 'cancelled']);
+
+const GITLAB_PENDING_STATUSES = new Set([
+  'running',
+  'pending',
+  'created',
+  'waiting_for_resource',
+  'preparing',
+  'scheduled',
+  'manual',
+]);
+
+function summarizeCiCounts(
+  failing: number,
+  pending: number,
+  success: number,
+): PullRequestCiChecks | undefined {
+  if (failing + pending + success <= 0) {
+    return undefined;
+  }
+  const state: PullRequestCiChecks['state'] =
+    failing > 0 ? 'failing' : pending > 0 ? 'pending' : 'passing';
+  return { state, failing, pending, success };
+}
+
+/**
+ * Parse GitHub `statusCheckRollup` (from `gh pr view --json statusCheckRollup`) into
+ * aggregate CI check counts and overall state. Handles both `CheckRun` (`status`/`conclusion`)
+ * and `StatusContext` (`state`) items as well as nested GraphQL `nodes` shapes.
+ */
+export function parseGitHubCiChecks(rollup: unknown): PullRequestCiChecks | undefined {
+  if (rollup === null || rollup === undefined) {
+    return undefined;
+  }
+
+  let items: unknown[] | undefined;
+  if (Array.isArray(rollup)) {
+    items = rollup;
+  } else if (isRecord(rollup)) {
+    if (Array.isArray(rollup.nodes)) {
+      items = rollup.nodes;
+    } else if (isRecord(rollup.contexts) && Array.isArray(rollup.contexts.nodes)) {
+      items = rollup.contexts.nodes;
+    } else {
+      const topState = asString(rollup.state)?.toUpperCase();
+      if (topState === 'SUCCESS') {
+        return { state: 'passing', failing: 0, pending: 0, success: 1 };
+      }
+      if (topState === 'FAILURE' || topState === 'ERROR') {
+        return { state: 'failing', failing: 1, pending: 0, success: 0 };
+      }
+      if (topState === 'PENDING' || topState === 'EXPECTED') {
+        return { state: 'pending', failing: 0, pending: 1, success: 0 };
+      }
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+
+  let failing = 0;
+  let pending = 0;
+  let success = 0;
+
+  for (const item of items) {
+    if (!isRecord(item)) {
+      continue;
+    }
+
+    const typename = asString(item.__typename)?.toUpperCase();
+    const status = asString(item.status)?.toUpperCase();
+    const conclusion = asString(item.conclusion)?.toUpperCase();
+    const state = asString(item.state)?.toUpperCase();
+
+    if (
+      typename === 'STATUSCONTEXT' ||
+      (status === undefined && conclusion === undefined && state !== undefined)
+    ) {
+      if (state === 'SUCCESS') {
+        success += 1;
+      } else if (state === 'FAILURE' || state === 'ERROR') {
+        failing += 1;
+      } else if (state === 'PENDING' || state === 'EXPECTED') {
+        pending += 1;
+      }
+      continue;
+    }
+
+    // CheckRun semantics: incomplete `status` is pending; `COMPLETED` (or bare conclusion)
+    // inspects `conclusion`.
+    if (status !== undefined && status !== 'COMPLETED') {
+      if (GITHUB_PENDING_STATES.has(status)) {
+        pending += 1;
+      } else if (GITHUB_FAILING_CONCLUSIONS.has(status)) {
+        failing += 1;
+      } else if (GITHUB_SUCCESS_CONCLUSIONS.has(status)) {
+        success += 1;
+      }
+      continue;
+    }
+
+    if (conclusion !== undefined) {
+      if (GITHUB_SUCCESS_CONCLUSIONS.has(conclusion)) {
+        success += 1;
+      } else if (GITHUB_FAILING_CONCLUSIONS.has(conclusion)) {
+        failing += 1;
+      } else if (GITHUB_PENDING_STATES.has(conclusion)) {
+        pending += 1;
+      }
+      continue;
+    }
+
+    if (status === 'COMPLETED') {
+      pending += 1;
+    }
+  }
+
+  return summarizeCiCounts(failing, pending, success);
+}
+
+/**
+ * Parse GitLab `glab mr view --output json` pipeline fields (`head_pipeline.status`,
+ * fallback `pipeline.status`, or direct pipeline status) into aggregate `PullRequestCiChecks`.
+ */
+export function parseGitLabCiChecks(input: unknown): PullRequestCiChecks | undefined {
+  let rawStatus: string | undefined;
+
+  if (typeof input === 'string') {
+    rawStatus = asString(input);
+  } else if (isRecord(input)) {
+    const headStatus = isRecord(input.head_pipeline)
+      ? asString(input.head_pipeline.status)
+      : undefined;
+    const pipelineStatus = isRecord(input.pipeline) ? asString(input.pipeline.status) : undefined;
+    const directStatus =
+      !('head_pipeline' in input) && !('pipeline' in input) ? asString(input.status) : undefined;
+    rawStatus = headStatus ?? pipelineStatus ?? directStatus;
+  }
+
+  if (rawStatus) {
+    const normalized = rawStatus.toLowerCase();
+    if (normalized === 'success') {
+      return { state: 'passing', failing: 0, pending: 0, success: 1 };
+    }
+    if (GITLAB_FAILING_STATUSES.has(normalized)) {
+      return { state: 'failing', failing: 1, pending: 0, success: 0 };
+    }
+    if (GITLAB_PENDING_STATUSES.has(normalized)) {
+      return { state: 'pending', failing: 0, pending: 1, success: 0 };
+    }
+    if (normalized === 'skipped') {
+      return undefined;
+    }
+  }
+
+  if (isRecord(input)) {
+    const detailed = asString(input.detailed_merge_status)?.toLowerCase();
+    if (detailed === 'ci_still_running') {
+      return { state: 'pending', failing: 0, pending: 1, success: 0 };
+    }
+    if (detailed === 'ci_must_pass') {
+      return { state: 'failing', failing: 1, pending: 0, success: 0 };
+    }
+  }
+
+  return undefined;
+}
+
 export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
   if (!rawJson.trim()) {
     return null;
@@ -238,6 +438,7 @@ export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
   const reviewState = asString(parsed.reviewDecision) ?? asString(parsed.review_state);
   const title = asString(parsed.title);
   const isDraft = typeof parsed.isDraft === 'boolean' ? parsed.isDraft : undefined;
+  const ciChecks = parseGitHubCiChecks(parsed.statusCheckRollup);
 
   return {
     number: Math.floor(num),
@@ -245,6 +446,7 @@ export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
     ...(reviewState ? { reviewState } : {}),
     ...(isDraft !== undefined ? { isDraft } : {}),
     ...(title ? { title } : {}),
+    ...(ciChecks ? { ciChecks } : {}),
   };
 }
 
@@ -278,6 +480,7 @@ export function parseGitLabMrJson(rawJson: string): PullRequestInfo | null {
   const isDraft = Boolean(candidate.draft ?? candidate.work_in_progress);
   const title = asString(candidate.title);
   const reviewState = candidate.approved === true ? 'APPROVED' : stateUpper;
+  const ciChecks = parseGitLabCiChecks(candidate);
 
   return {
     number: Math.floor(num),
@@ -285,6 +488,7 @@ export function parseGitLabMrJson(rawJson: string): PullRequestInfo | null {
     ...(reviewState ? { reviewState } : {}),
     isDraft,
     ...(title ? { title } : {}),
+    ...(ciChecks ? { ciChecks } : {}),
   };
 }
 
@@ -307,17 +511,47 @@ async function defaultExecCommand(
   }
 }
 
+function isReviewNetworkAllowed(env: NodeJS.ProcessEnv, allowNetwork?: boolean): boolean {
+  if (allowNetwork !== undefined) {
+    return allowNetwork;
+  }
+  const flag = env.XSTATUSLINE_NO_NETWORK?.trim().toLowerCase();
+  if (flag === '1' || flag === 'true' || flag === 'yes') {
+    return false;
+  }
+  return true;
+}
+
+function mergePrInfo(
+  existingPr: PullRequestInfo | undefined,
+  probedPr: PullRequestInfo,
+): PullRequestInfo {
+  if (!existingPr) {
+    return probedPr;
+  }
+  return {
+    ...probedPr,
+    ...existingPr,
+    ...(existingPr.ciChecks
+      ? { ciChecks: existingPr.ciChecks }
+      : probedPr.ciChecks
+        ? { ciChecks: probedPr.ciChecks }
+        : {}),
+  };
+}
+
 /**
- * Lazily enrich `status.vcs.pr` via cached `gh` / `glab` lookup (60s pos / 15s neg TTL,
- * 1.5s timeout, never throws). Pipeline invokes this ONLY when `pr-status` is active in
- * the resolved config AND `status.vcs?.pr` was not already provided natively.
+ * Lazily enrich `status.vcs.pr` (including CI check rollups) via cached `gh` / `glab` lookup
+ * (60s pos / 15s neg TTL, 1.5s timeout, never throws). Pipeline invokes this ONLY when
+ * `pr-status` or `git-ci-status` is active in the resolved config.
  */
 export async function enrichReview(
   status: NormalizedStatusContext,
   options?: ReviewEnrichOptions,
 ): Promise<NormalizedStatusContext> {
   try {
-    if (status.vcs?.pr) {
+    const existingPr = status.vcs?.pr;
+    if (existingPr && (!options?.needCiChecks || existingPr.ciChecks)) {
       return status;
     }
 
@@ -369,9 +603,13 @@ export async function enrichReview(
         vcs: {
           ...status.vcs,
           type: status.vcs?.type ?? 'git',
-          pr: cached.pr,
+          pr: mergePrInfo(existingPr, cached.pr),
         },
       };
+    }
+
+    if (!isReviewNetworkAllowed(effectiveEnv, options?.allowNetwork)) {
+      return status;
     }
 
     const exec = options?.execCommand ?? defaultExecCommand;
@@ -391,7 +629,7 @@ export async function enrichReview(
           : baseEnv;
       const res = await exec(
         'gh',
-        ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision'],
+        ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup'],
         { cwd, timeoutMs, env },
       );
       if (res.ok && res.stdout) {
@@ -404,7 +642,8 @@ export async function enrichReview(
           : baseEnv;
       const res = await exec('glab', ['mr', 'view', '--output', 'json'], { cwd, timeoutMs, env });
       if (res.ok && res.stdout) {
-        pr = parseGitLabMrJson(res.stdout);
+        const parsedMr = parseGitLabMrJson(res.stdout);
+        pr = parsedMr ? { ...parsedMr, kind: parsedMr.kind ?? 'mr' } : null;
       }
     }
 
@@ -422,7 +661,7 @@ export async function enrichReview(
       vcs: {
         ...status.vcs,
         type: status.vcs?.type ?? 'git',
-        pr,
+        pr: mergePrInfo(existingPr, pr),
       },
     };
   } catch {
