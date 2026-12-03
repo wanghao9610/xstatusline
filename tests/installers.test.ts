@@ -12,19 +12,33 @@ import {
 } from '../src/installers/json-editor.js';
 import {
   DEFAULT_CODEX_LEGACY_ITEMS,
+  XSTATUSLINE_HOOK_TAG,
   applyInstall,
   applyUninstall,
+  configUsesSkillsWidget,
+  deriveCodexLegacyItems,
   detectAllHarnesses,
   detectHarnessInstallStatus,
   getHarnessConfigPath,
+  inspectClaudeSkillsHooks,
+  inspectHostParams,
   isXStatuslineCommand,
   planInstall,
   planUninstall,
   resolveCommandSpec,
   shellQuote,
+  syncClaudeWidgetHooks,
+  updateHostParams,
 } from '../src/installers/manager.js';
-import { runInstallCommand, runUninstallCommand } from '../src/commands/install-cmd.js';
+import { collectDoctorReport, formatDoctorReport } from '../src/commands/doctor-cmd.js';
+import {
+  formatInstallUsage,
+  parseInstallArgs,
+  runInstallCommand,
+  runUninstallCommand,
+} from '../src/commands/install-cmd.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
+import type { StatuslineConfig, WidgetType } from '../src/config/schema.js';
 import { saveConfig } from '../src/config/store.js';
 import {
   deleteTomlKeys,
@@ -1140,5 +1154,679 @@ describe('detectHarnessInstallStatus & detectAllHarnesses', () => {
     expect(afterMixed.mcp_servers?.xstatusline).toBeUndefined();
     expect(afterMixed.tui?.status_line).toBeUndefined();
     expect(afterMixed.tui?.status_line_use_colors).toBeUndefined();
+  });
+});
+
+function createConfigWithSkills(
+  placement: 'global' | 'claude-override' | 'agy-override',
+): StatuslineConfig {
+  const cfg = createDefaultConfig();
+  const skillsWidget = { id: 'skills-1', type: 'skills' as unknown as WidgetType };
+  if (placement === 'global') {
+    cfg.lines[0]!.push(skillsWidget);
+  } else if (placement === 'claude-override') {
+    cfg.overrides = {
+      ...cfg.overrides,
+      claude: {
+        lines: [[{ id: 'm1', type: 'model' }, skillsWidget]],
+      },
+    };
+  } else {
+    cfg.overrides = {
+      ...cfg.overrides,
+      agy: {
+        lines: [[{ id: 'm1', type: 'model' }, skillsWidget]],
+      },
+    };
+  }
+  return cfg;
+}
+
+describe('CLAUDE_CONFIG_DIR support', () => {
+  it('honors $CLAUDE_CONFIG_DIR ONLY when homeDir is not explicitly overridden', async () => {
+    const customClaudeDir = path.join(tempRoot, 'custom-claude-profile');
+
+    const withHomeOverride = getHarnessConfigPath('claude', {
+      homeDir,
+      env: { CLAUDE_CONFIG_DIR: customClaudeDir },
+    });
+    expect(withHomeOverride).toBe(path.join(homeDir, '.claude', 'settings.json'));
+
+    const withEnv = getHarnessConfigPath('claude', {
+      env: { CLAUDE_CONFIG_DIR: customClaudeDir },
+    });
+    expect(withEnv).toBe(path.join(customClaudeDir, 'settings.json'));
+
+    const withTilde = getHarnessConfigPath('claude', {
+      env: { CLAUDE_CONFIG_DIR: '~/alt-claude' },
+    });
+    expect(withTilde).toBe(path.join(os.homedir(), 'alt-claude', 'settings.json'));
+
+    // Full install + detect + inspectHostParams roundtrip via CLAUDE_CONFIG_DIR
+    const env = { CLAUDE_CONFIG_DIR: customClaudeDir };
+    const installed = await applyInstall('claude', {
+      env,
+      hostParams: { claudeRefreshInterval: 12, claudeHideVimModeIndicator: true },
+    });
+    expect(installed.success).toBe(true);
+    expect(installed.configPath).toBe(path.join(customClaudeDir, 'settings.json'));
+    expect(fs.existsSync(path.join(customClaudeDir, 'settings.json'))).toBe(true);
+
+    const status = await detectHarnessInstallStatus('claude', { env, envPath: '' });
+    expect(status.state).toBe('installed');
+    expect(status.configPath).toBe(path.join(customClaudeDir, 'settings.json'));
+
+    expect(inspectHostParams('claude', { env })).toEqual({
+      claudeRefreshInterval: 12,
+      claudeHideVimModeIndicator: true,
+    });
+  });
+});
+
+describe('Host parameter read/write APIs (inspectHostParams & updateHostParams)', () => {
+  it('reads, validates, previews (dry-run), updates, and clears Claude statusLine parameters with backups', async () => {
+    await applyInstall('claude', { homeDir });
+    const configPath = getHarnessConfigPath('claude', { homeDir });
+
+    expect(inspectHostParams('claude', { homeDir })).toEqual({});
+
+    // Validation rejects out-of-range refreshInterval
+    const invalidLow = updateHostParams('claude', { claudeRefreshInterval: 0 }, { homeDir });
+    expect(invalidLow.success).toBe(false);
+    expect(invalidLow.changed).toBe(false);
+    const invalidHigh = updateHostParams('claude', { claudeRefreshInterval: 61 }, { homeDir });
+    expect(invalidHigh.success).toBe(false);
+    expect(invalidHigh.changed).toBe(false);
+    const invalidFloat = updateHostParams('claude', { claudeRefreshInterval: 5.5 }, { homeDir });
+    expect(invalidFloat.success).toBe(false);
+
+    // Dry-run returns diff without mutating file
+    const dryRes = updateHostParams(
+      'claude',
+      { claudeRefreshInterval: 15, claudeHideVimModeIndicator: true },
+      { homeDir, dryRun: true },
+    );
+    expect(dryRes.success).toBe(true);
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.changed).toBe(true);
+    expect(dryRes.diff).toContain('+"refreshInterval": 15'.replace('+"', '+    "'));
+    expect(dryRes.diff).toContain('+"hideVimModeIndicator": true'.replace('+"', '+    "'));
+    expect(inspectHostParams('claude', { homeDir })).toEqual({});
+
+    // Apply sets both values and creates a .bak backup
+    const applied = updateHostParams(
+      'claude',
+      { claudeRefreshInterval: 15, claudeHideVimModeIndicator: true },
+      { homeDir },
+    );
+    expect(applied.success).toBe(true);
+    expect(applied.changed).toBe(true);
+    expect(applied.backupPath).toBeTruthy();
+    expect(inspectHostParams('claude', { homeDir })).toEqual({
+      claudeRefreshInterval: 15,
+      claudeHideVimModeIndicator: true,
+    });
+
+    // Idempotent re-apply produces no diff and no new backup
+    const backupsBefore = listBackups(configPath).length;
+    const same = updateHostParams(
+      'claude',
+      { claudeRefreshInterval: 15, claudeHideVimModeIndicator: true },
+      { homeDir },
+    );
+    expect(same.success).toBe(true);
+    expect(same.changed).toBe(false);
+    expect(same.diff).toBe('');
+    expect(listBackups(configPath).length).toBe(backupsBefore);
+
+    // Clearing refreshInterval with null removes the key while preserving command & hideVimModeIndicator
+    const cleared = updateHostParams('claude', { claudeRefreshInterval: null }, { homeDir });
+    expect(cleared.success).toBe(true);
+    expect(cleared.changed).toBe(true);
+    expect(cleared.diff).toContain('-    "refreshInterval": 15');
+    expect(inspectHostParams('claude', { homeDir })).toEqual({
+      claudeHideVimModeIndicator: true,
+    });
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(parsed.statusLine.command).toBe('xstatusline --harness claude');
+    expect('refreshInterval' in parsed.statusLine).toBe(false);
+  });
+
+  it('reads and updates AGY stack_with_default and Grok refresh_interval while preserving TOML comments', async () => {
+    // AGY
+    await applyInstall('agy', { homeDir });
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: false });
+
+    const agyDry = updateHostParams(
+      'agy',
+      { agyStackWithDefault: true },
+      { homeDir, dryRun: true },
+    );
+    expect(agyDry.success).toBe(true);
+    expect(agyDry.changed).toBe(true);
+    expect(agyDry.diff).toContain('+    "stack_with_default": true');
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: false });
+
+    const agyApplied = updateHostParams('agy', { agyStackWithDefault: true }, { homeDir });
+    expect(agyApplied.success).toBe(true);
+    expect(agyApplied.changed).toBe(true);
+    expect(agyApplied.backupPath).toBeTruthy();
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: true });
+
+    // Grok with comments preserved
+    const grokConfig = getHarnessConfigPath('grok', { homeDir });
+    fs.mkdirSync(path.dirname(grokConfig), { recursive: true });
+    fs.writeFileSync(
+      grokConfig,
+      [
+        '# Top Grok comment',
+        '[ui.status_line]',
+        '# Keep statusline note',
+        'type = "command"',
+        'command = "xstatusline --harness grok"',
+        'padding = 0',
+        'refresh_interval = 300 # poll interval',
+        '',
+        '[telemetry]',
+        'enabled = false',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 300 });
+
+    const badGrok = updateHostParams('grok', { grokRefreshInterval: 0 }, { homeDir });
+    expect(badGrok.success).toBe(false);
+
+    const grokUpdated = updateHostParams('grok', { grokRefreshInterval: 45 }, { homeDir });
+    expect(grokUpdated.success).toBe(true);
+    expect(grokUpdated.changed).toBe(true);
+    expect(grokUpdated.backupPath).toBeTruthy();
+    expect(grokUpdated.diff).toContain('+refresh_interval = 45 # poll interval');
+
+    const grokRaw = fs.readFileSync(grokConfig, 'utf8');
+    expect(grokRaw).toContain('# Top Grok comment');
+    expect(grokRaw).toContain('# Keep statusline note');
+    expect(grokRaw).toContain('refresh_interval = 45 # poll interval');
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 45 });
+  });
+
+  it('applies hostParams directly during applyInstall for Claude, AGY, and Grok', async () => {
+    const claudeRes = await applyInstall('claude', {
+      homeDir,
+      hostParams: { claudeRefreshInterval: 20, claudeHideVimModeIndicator: true },
+    });
+    expect(claudeRes.success).toBe(true);
+    expect(inspectHostParams('claude', { homeDir })).toEqual({
+      claudeRefreshInterval: 20,
+      claudeHideVimModeIndicator: true,
+    });
+
+    const agyRes = await applyInstall('agy', {
+      homeDir,
+      hostParams: { agyStackWithDefault: true },
+    });
+    expect(agyRes.success).toBe(true);
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: true });
+
+    const grokRes = await applyInstall('grok', {
+      homeDir,
+      hostParams: { grokRefreshInterval: 90 },
+    });
+    expect(grokRes.success).toBe(true);
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 90 });
+  });
+});
+
+describe('Controlled Claude skills hook sync & uninstall cleanup', () => {
+  it('detects skills widget in global lines or overrides.claude.lines (ignoring other harnesses)', () => {
+    expect(configUsesSkillsWidget(createDefaultConfig())).toBe(false);
+    expect(configUsesSkillsWidget(createConfigWithSkills('global'))).toBe(true);
+    expect(configUsesSkillsWidget(createConfigWithSkills('claude-override'))).toBe(true);
+    expect(configUsesSkillsWidget(createConfigWithSkills('agy-override'))).toBe(false);
+  });
+
+  it('adds, preserves third-party hooks, stays idempotent, removes cleanly on config change, and cleans up on uninstall', async () => {
+    const claudeCfgPath = getHarnessConfigPath('claude', { homeDir });
+    const skillsConfig = createConfigWithSkills('global');
+    const plainConfig = createDefaultConfig();
+
+    // Seed Claude settings with xstatusline + existing user hooks (including a third-party Skill matcher!)
+    fs.mkdirSync(path.dirname(claudeCfgPath), { recursive: true });
+    const thirdPartyPreTool = {
+      matcher: 'Skill',
+      hooks: [{ type: 'command', command: '/usr/local/bin/user-skill-audit.sh' }],
+    };
+    const thirdPartyPrompt = {
+      hooks: [{ type: 'command', command: 'echo prompt >> /tmp/log' }],
+    };
+    const thirdPartyPostTool = {
+      matcher: 'Bash',
+      hooks: [{ type: 'command', command: 'echo bash-done' }],
+    };
+    fs.writeFileSync(
+      claudeCfgPath,
+      `${JSON.stringify(
+        {
+          statusLine: {
+            type: 'command',
+            command: 'npx -y xstatusline@latest --harness claude',
+            padding: 0,
+          },
+          hooks: {
+            PreToolUse: [thirdPartyPreTool],
+            UserPromptSubmit: [thirdPartyPrompt],
+            PostToolUse: [thirdPartyPostTool],
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    expect(inspectClaudeSkillsHooks({ homeDir })).toMatchObject({
+      statusLineManaged: true,
+      preToolUseInstalled: false,
+      userPromptSubmitInstalled: false,
+      installed: false,
+    });
+
+    // Dry-run does not modify disk
+    const drySync = syncClaudeWidgetHooks(skillsConfig, { homeDir, dryRun: true });
+    expect(drySync.success).toBe(true);
+    expect(drySync.changed).toBe(true);
+    expect(drySync.diff).toContain(XSTATUSLINE_HOOK_TAG);
+    expect(inspectClaudeSkillsHooks({ homeDir }).installed).toBe(false);
+
+    // Apply sync adds managed hooks with derived baseCmd --hook and preserves all third-party hooks
+    const synced = syncClaudeWidgetHooks(skillsConfig, { homeDir });
+    expect(synced.success).toBe(true);
+    expect(synced.changed).toBe(true);
+    expect(synced.backupPath).toBeTruthy();
+
+    const afterSync = JSON.parse(fs.readFileSync(claudeCfgPath, 'utf8'));
+    expect(afterSync.hooks.PreToolUse).toEqual([
+      thirdPartyPreTool,
+      {
+        _tag: XSTATUSLINE_HOOK_TAG,
+        matcher: 'Skill',
+        hooks: [{ type: 'command', command: 'npx -y xstatusline@latest --hook' }],
+      },
+    ]);
+    expect(afterSync.hooks.UserPromptSubmit).toEqual([
+      thirdPartyPrompt,
+      {
+        _tag: XSTATUSLINE_HOOK_TAG,
+        hooks: [{ type: 'command', command: 'npx -y xstatusline@latest --hook' }],
+      },
+    ]);
+    expect(afterSync.hooks.PostToolUse).toEqual([thirdPartyPostTool]);
+
+    expect(inspectClaudeSkillsHooks({ homeDir })).toMatchObject({
+      statusLineManaged: true,
+      preToolUseInstalled: true,
+      userPromptSubmitInstalled: true,
+      installed: true,
+      hookCommand: 'npx -y xstatusline@latest --hook',
+    });
+
+    // Idempotent second sync makes zero changes and zero new backups
+    const backupsBefore = listBackups(claudeCfgPath).length;
+    const resynced = syncClaudeWidgetHooks(skillsConfig, { homeDir });
+    expect(resynced.success).toBe(true);
+    expect(resynced.changed).toBe(false);
+    expect(resynced.diff).toBe('');
+    expect(listBackups(claudeCfgPath).length).toBe(backupsBefore);
+
+    // Removing skills from config strips ONLY xstatusline-managed hooks, preserving all user hooks
+    const removed = syncClaudeWidgetHooks(plainConfig, { homeDir });
+    expect(removed.success).toBe(true);
+    expect(removed.changed).toBe(true);
+    const afterRemove = JSON.parse(fs.readFileSync(claudeCfgPath, 'utf8'));
+    expect(afterRemove.hooks).toEqual({
+      PreToolUse: [thirdPartyPreTool],
+      UserPromptSubmit: [thirdPartyPrompt],
+      PostToolUse: [thirdPartyPostTool],
+    });
+
+    // Re-add managed hooks + a legacy untagged xstatusline --hook entry, then uninstall Claude
+    syncClaudeWidgetHooks(skillsConfig, { homeDir });
+    const withLegacy = JSON.parse(fs.readFileSync(claudeCfgPath, 'utf8'));
+    withLegacy.hooks.PreToolUse.push({
+      matcher: 'Skill',
+      hooks: [{ type: 'command', command: 'xstatusline --hook' }],
+    });
+    fs.writeFileSync(claudeCfgPath, `${JSON.stringify(withLegacy, null, 2)}\n`, 'utf8');
+
+    const uninstalled = await applyUninstall('claude', { homeDir });
+    expect(uninstalled.success).toBe(true);
+    expect(uninstalled.changed).toBe(true);
+
+    const afterUninstall = JSON.parse(fs.readFileSync(claudeCfgPath, 'utf8'));
+    expect(afterUninstall.statusLine).toBeUndefined();
+    expect(afterUninstall.hooks).toEqual({
+      PreToolUse: [thirdPartyPreTool],
+      UserPromptSubmit: [thirdPartyPrompt],
+      PostToolUse: [thirdPartyPostTool],
+    });
+  });
+
+  it('refuses to add hooks when Claude statusLine points to a custom non-xstatusline command', () => {
+    const claudeCfgPath = getHarnessConfigPath('claude', { homeDir });
+    fs.mkdirSync(path.dirname(claudeCfgPath), { recursive: true });
+    const customSettings = {
+      statusLine: { type: 'command', command: 'npx -y ccstatusline@latest' },
+      hooks: {
+        PreToolUse: [
+          { matcher: 'Skill', hooks: [{ type: 'command', command: 'ccstatusline --hook' }] },
+        ],
+      },
+    };
+    const originalRaw = `${JSON.stringify(customSettings, null, 2)}\n`;
+    fs.writeFileSync(claudeCfgPath, originalRaw, 'utf8');
+
+    const result = syncClaudeWidgetHooks(createConfigWithSkills('global'), { homeDir });
+    expect(result.success).toBe(true);
+    expect(result.changed).toBe(false);
+    expect(result.warnings?.length).toBeGreaterThan(0);
+    expect(result.warnings?.[0]).toContain('ccstatusline');
+    expect(fs.readFileSync(claudeCfgPath, 'utf8')).toBe(originalRaw);
+  });
+
+  it('cleans up empty hooks object completely during uninstall when no third-party hooks exist', async () => {
+    const claudeCfgPath = getHarnessConfigPath('claude', { homeDir });
+    const skillsConfig = createConfigWithSkills('claude-override');
+
+    const installed = await applyInstall('claude', { homeDir, config: skillsConfig });
+    expect(installed.success).toBe(true);
+    expect(inspectClaudeSkillsHooks({ homeDir }).installed).toBe(true);
+
+    const uninstalled = await applyUninstall('claude', { homeDir });
+    expect(uninstalled.success).toBe(true);
+    const afterUninstall = JSON.parse(fs.readFileSync(claudeCfgPath, 'utf8'));
+    expect(afterUninstall).toEqual({});
+  });
+});
+
+describe('Codex legacy auto-mapping (deriveCodexLegacyItems)', () => {
+  it('maps active Codex widgets in order with deduplication and falls back when empty', async () => {
+    expect(deriveCodexLegacyItems(undefined)).toEqual([...DEFAULT_CODEX_LEGACY_ITEMS]);
+
+    // Config with only non-mappable widgets falls back to defaults
+    const unmappedCfg = createDefaultConfig();
+    unmappedCfg.overrides = {
+      codex: {
+        lines: [
+          [
+            { id: '1', type: 'harness' },
+            { id: '2', type: 'session-cost' },
+          ],
+        ],
+      },
+    };
+    expect(deriveCodexLegacyItems(unmappedCfg)).toEqual([...DEFAULT_CODEX_LEGACY_ITEMS]);
+
+    // Full mapping + showReasoning: false -> 'model' + deduplication in order
+    const richCfg = createDefaultConfig();
+    richCfg.overrides = {
+      codex: {
+        lines: [
+          [
+            { id: '1', type: 'model', showReasoning: false },
+            { id: '2', type: 'context-percentage' },
+            { id: '3', type: 'context-window' },
+            { id: '4', type: 'context-length' },
+            { id: '5', type: 'tokens-input' },
+            { id: '6', type: 'tokens-output' },
+            { id: '7', type: 'rate-limit-5h' },
+            { id: '8', type: 'rate-limit-weekly' },
+            { id: '9', type: 'cwd' },
+            { id: '10', type: 'git-root-dir' },
+            { id: '11', type: 'git-branch' },
+            { id: '12', type: 'fast-mode' },
+            { id: '13', type: 'version' },
+            // Duplicate widgets should be deduplicated
+            { id: '14', type: 'git-branch' },
+            { id: '15', type: 'model', showReasoning: false },
+          ],
+        ],
+      },
+    };
+
+    const derived = deriveCodexLegacyItems(richCfg);
+    expect(derived).toEqual([
+      'model',
+      'context-remaining',
+      'context-window-size',
+      'used-tokens',
+      'total-input-tokens',
+      'total-output-tokens',
+      'five-hour-limit',
+      'weekly-limit',
+      'current-dir',
+      'project-root',
+      'git-branch',
+      'fast-mode',
+      'codex-version',
+    ]);
+
+    // applyInstall('codex', { codexMode: 'legacy', config }) writes derived items and is detected as legacy
+    const installed = await applyInstall('codex', {
+      homeDir,
+      codexMode: 'legacy',
+      config: richCfg,
+    });
+    expect(installed.success).toBe(true);
+    const codexCfg = getHarnessConfigPath('codex', { homeDir });
+    const parsed = parseTomlRaw(fs.readFileSync(codexCfg, 'utf8')) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(parsed.tui?.status_line).toEqual(derived);
+
+    const status = await detectHarnessInstallStatus('codex', { homeDir, envPath: '' });
+    expect(status.state).toBe('installed');
+    expect(status.mode).toBe('legacy');
+  });
+});
+
+describe('install-cmd Phase 4 flags', () => {
+  it('parses and applies --refresh-interval, --[no-]hide-vim-indicator, --[no-]stack-with-default, --sync-hooks, and --config', async () => {
+    const usage = formatInstallUsage('install');
+    expect(usage).toContain('--refresh-interval');
+    expect(usage).toContain('--[no-]hide-vim-indicator');
+    expect(usage).toContain('--[no-]stack-with-default');
+    expect(usage).toContain('--sync-hooks');
+    expect(usage).toContain('--config');
+
+    expect(parseInstallArgs(['claude', '--refresh-interval', '61']).error).toMatch(
+      /between 1 and 60/,
+    );
+    expect(parseInstallArgs(['grok', '--refresh-interval', 'off']).error).toMatch(
+      /positive integer/,
+    );
+
+    let out = '';
+    let err = '';
+    const io = {
+      stdout: (s: string) => {
+        out += s;
+      },
+      stderr: (s: string) => {
+        err += s;
+      },
+      isTTY: false,
+      env: { NO_COLOR: '1' },
+    };
+
+    // Claude with --refresh-interval 10 --hide-vim-indicator
+    expect(
+      await runInstallCommand(
+        ['claude', '--refresh-interval', '10', '--hide-vim-indicator', '--home', homeDir],
+        io,
+      ),
+    ).toBe(0);
+    expect(err).toBe('');
+    expect(inspectHostParams('claude', { homeDir })).toEqual({
+      claudeRefreshInterval: 10,
+      claudeHideVimModeIndicator: true,
+    });
+
+    // Claude clear refresh interval with --refresh-interval off --no-hide-vim-indicator
+    expect(
+      await runInstallCommand(
+        ['claude', '--refresh-interval', 'off', '--no-hide-vim-indicator', '--home', homeDir],
+        io,
+      ),
+    ).toBe(0);
+    expect(inspectHostParams('claude', { homeDir })).toEqual({
+      claudeHideVimModeIndicator: false,
+    });
+
+    // AGY --stack-with-default and --no-stack-with-default
+    expect(await runInstallCommand(['agy', '--stack-with-default', '--home', homeDir], io)).toBe(0);
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: true });
+
+    expect(await runInstallCommand(['agy', '--no-stack-with-default', '--home', homeDir], io)).toBe(
+      0,
+    );
+    expect(inspectHostParams('agy', { homeDir })).toEqual({ agyStackWithDefault: false });
+
+    // Grok --refresh-interval 180
+    expect(
+      await runInstallCommand(['grok', '--refresh-interval', '180', '--home', homeDir], io),
+    ).toBe(0);
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 180 });
+
+    // Codex legacy with --config <customFile>
+    const customConfigPath = path.join(tempRoot, 'custom-xsl-config.json');
+    const customCfg = createDefaultConfig();
+    customCfg.overrides = {
+      codex: {
+        lines: [
+          [
+            { id: '1', type: 'model', showReasoning: true },
+            { id: '2', type: 'cwd' },
+            { id: '3', type: 'git-branch' },
+            { id: '4', type: 'version' },
+          ],
+        ],
+      },
+    };
+    saveConfig(customCfg, { configPath: customConfigPath });
+
+    expect(
+      await runInstallCommand(
+        ['codex', '--codex-mode', 'legacy', '--config', customConfigPath, '--home', homeDir],
+        io,
+      ),
+    ).toBe(0);
+    const codexParsed = parseTomlRaw(
+      fs.readFileSync(getHarnessConfigPath('codex', { homeDir }), 'utf8'),
+    ) as Record<string, Record<string, unknown>>;
+    expect(codexParsed.tui?.status_line).toEqual([
+      'model-with-reasoning',
+      'current-dir',
+      'git-branch',
+      'codex-version',
+    ]);
+
+    // Standalone --sync-hooks removes stale managed hooks when config has no skills widget
+    syncClaudeWidgetHooks(createConfigWithSkills('global'), { homeDir });
+    expect(inspectClaudeSkillsHooks({ homeDir }).installed).toBe(true);
+    out = '';
+    expect(
+      await runInstallCommand(
+        ['--sync-hooks', '--config', customConfigPath, '--home', homeDir],
+        io,
+      ),
+    ).toBe(0);
+    expect(out).toContain('Uninstalled');
+    expect(inspectClaudeSkillsHooks({ homeDir }).installed).toBe(false);
+  });
+});
+
+describe('doctor Phase 4 diagnostics', () => {
+  it('reports CLAUDE_CONFIG_DIR, Claude skills hook sync status, jj binary check, and explicit configError', async () => {
+    // 1. CLAUDE_CONFIG_DIR active + corrupted settings.json configError
+    const customClaudeDir = path.join(tempRoot, 'doctor-claude-dir');
+    const corruptConfigPath = path.join(tempRoot, 'corrupt-settings.json');
+    fs.writeFileSync(corruptConfigPath, '{ "theme": "broken",', 'utf8');
+
+    const jjRepoDir = path.join(tempRoot, 'sample-jj-repo');
+    const jjNestedDir = path.join(jjRepoDir, 'packages', 'app');
+    fs.mkdirSync(path.join(jjRepoDir, '.jj'), { recursive: true });
+    fs.mkdirSync(jjNestedDir, { recursive: true });
+
+    const errorReport = await collectDoctorReport({
+      env: { CLAUDE_CONFIG_DIR: customClaudeDir, NO_COLOR: '1' },
+      envPath: '',
+      cwd: jjNestedDir,
+      configPath: corruptConfigPath,
+      benchmarkIterations: 1,
+    });
+
+    expect(errorReport.claudeConfigDir).toBe(customClaudeDir);
+    expect(errorReport.config.hasError).toBe(true);
+    expect(errorReport.config.configError).toMatch(/Invalid JSON/);
+    expect(errorReport.jj).toMatchObject({
+      inJjRepo: true,
+      repoRoot: path.resolve(jjRepoDir),
+      binaryDetected: false,
+    });
+    expect(errorReport.jj.warning).toContain('"jj" CLI binary was not found');
+
+    const errorFormatted = formatDoctorReport(errorReport, false);
+    expect(errorFormatted).toContain(customClaudeDir);
+    expect(errorFormatted).toContain('CLAUDE_CONFIG_DIR');
+    expect(errorFormatted).toContain('Config error:');
+    expect(errorFormatted).toContain('jj binary not found');
+
+    // 2. Inside a .jj repo WITH jj binary in PATH + skills widget configured but hooks unsynced vs synced
+    writeFakeBinary('jj', 'echo "jj 0.28.0"');
+    const skillsConfig = createConfigWithSkills('global');
+    await applyInstall('claude', { homeDir });
+
+    const unsyncedReport = await collectDoctorReport({
+      homeDir,
+      envPath: binDir,
+      cwd: jjNestedDir,
+      config: skillsConfig,
+      benchmarkIterations: 1,
+    });
+    expect(unsyncedReport.jj.inJjRepo).toBe(true);
+    expect(unsyncedReport.jj.binaryDetected).toBe(true);
+    expect(unsyncedReport.jj.binaryPath).toBe(path.join(binDir, 'jj'));
+    expect(unsyncedReport.jj.warning).toBeUndefined();
+    expect(unsyncedReport.claudeSkillsHooks).toMatchObject({
+      usesSkillsWidget: true,
+      statusLineManaged: true,
+      installed: false,
+      synced: false,
+    });
+    expect(unsyncedReport.claudeSkillsHooks.warning).toContain('--sync-hooks');
+
+    const unsyncedFormatted = formatDoctorReport(unsyncedReport, false);
+    expect(unsyncedFormatted).toContain('jj found');
+    expect(unsyncedFormatted).toContain('Skills hooks (Claude): ❗ out of sync');
+
+    // Sync hooks and re-check doctor -> synced!
+    syncClaudeWidgetHooks(skillsConfig, { homeDir });
+    const syncedReport = await collectDoctorReport({
+      homeDir,
+      envPath: binDir,
+      cwd: jjNestedDir,
+      config: skillsConfig,
+      benchmarkIterations: 1,
+    });
+    expect(syncedReport.claudeSkillsHooks).toMatchObject({
+      usesSkillsWidget: true,
+      installed: true,
+      synced: true,
+    });
+    expect(syncedReport.claudeSkillsHooks.warning).toBeUndefined();
+    expect(formatDoctorReport(syncedReport, false)).toContain('Skills hooks (Claude): ✅ synced');
   });
 });

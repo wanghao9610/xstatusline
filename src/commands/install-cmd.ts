@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { loadConfigSafe, type LoadConfigResult } from '../config/store.js';
 import {
   PRIMARY_HARNESS_IDS,
   type HarnessCommandMode,
@@ -6,15 +8,21 @@ import {
   type PrimaryHarnessId,
 } from '../core/types.js';
 import {
+  CLAUDE_REFRESH_INTERVAL_MAX,
+  CLAUDE_REFRESH_INTERVAL_MIN,
   applyInstall,
   applyUninstall,
   detectAllHarnesses,
   planInstall,
   planUninstall,
+  syncClaudeWidgetHooks,
+  type HostStatuslineParams,
+  type InstallActionOptions,
 } from '../installers/manager.js';
 import {
   ANSI,
   paint,
+  parsePositiveInt,
   parsePrimaryHarnessId,
   readFlagValue,
   shouldUseColor,
@@ -30,6 +38,11 @@ export interface ParsedInstallArgs {
   commandMode: HarnessCommandMode;
   localBinPath?: string;
   codexMode?: 'mcp' | 'legacy';
+  refreshInterval?: number | null;
+  hideVimIndicator?: boolean;
+  stackWithDefault?: boolean;
+  syncHooks: boolean;
+  configPath?: string;
   force: boolean;
   json: boolean;
   homeDir?: string;
@@ -44,6 +57,7 @@ export function parseInstallArgs(argv: string[]): ParsedInstallArgs {
   const result: ParsedInstallArgs = {
     dryRun: false,
     commandMode: 'global',
+    syncHooks: false,
     force: false,
     json: argv.includes('--json'),
     help: false,
@@ -66,6 +80,56 @@ export function parseInstallArgs(argv: string[]): ParsedInstallArgs {
     }
     if (token === '--json') {
       result.json = true;
+      continue;
+    }
+    if (token === '--hide-vim-indicator') {
+      result.hideVimIndicator = true;
+      continue;
+    }
+    if (token === '--no-hide-vim-indicator') {
+      result.hideVimIndicator = false;
+      continue;
+    }
+    if (token === '--stack-with-default') {
+      result.stackWithDefault = true;
+      continue;
+    }
+    if (token === '--no-stack-with-default') {
+      result.stackWithDefault = false;
+      continue;
+    }
+    if (token === '--sync-hooks') {
+      result.syncHooks = true;
+      continue;
+    }
+    if (token === '--refresh-interval' || token.startsWith('--refresh-interval=')) {
+      const parsed = readFlagValue(argv, i, '--refresh-interval');
+      if (parsed.error) {
+        result.error = parsed.error;
+        return result;
+      }
+      i = parsed.nextIndex;
+      const rawValue = parsed.value!.trim();
+      if (rawValue.toLowerCase() === 'off') {
+        result.refreshInterval = null;
+        continue;
+      }
+      const num = parsePositiveInt(rawValue, '--refresh-interval');
+      if (num.error) {
+        result.error = `Invalid --refresh-interval "${parsed.value}". Expected a positive integer (${CLAUDE_REFRESH_INTERVAL_MIN}-${CLAUDE_REFRESH_INTERVAL_MAX} for Claude, seconds for Grok) or "off".`;
+        return result;
+      }
+      result.refreshInterval = num.value;
+      continue;
+    }
+    if (token === '--config' || token.startsWith('--config=')) {
+      const parsed = readFlagValue(argv, i, '--config');
+      if (parsed.error) {
+        result.error = parsed.error;
+        return result;
+      }
+      i = parsed.nextIndex;
+      result.configPath = parsed.value;
       continue;
     }
     if (token === '--mode' || token.startsWith('--mode=')) {
@@ -136,6 +200,22 @@ export function parseInstallArgs(argv: string[]): ParsedInstallArgs {
     result.target = mapped;
   }
 
+  if (
+    result.target === 'claude' &&
+    typeof result.refreshInterval === 'number' &&
+    (result.refreshInterval < CLAUDE_REFRESH_INTERVAL_MIN ||
+      result.refreshInterval > CLAUDE_REFRESH_INTERVAL_MAX)
+  ) {
+    result.error = `Invalid --refresh-interval "${result.refreshInterval}" for claude. Expected an integer between ${CLAUDE_REFRESH_INTERVAL_MIN} and ${CLAUDE_REFRESH_INTERVAL_MAX}, or "off".`;
+    return result;
+  }
+
+  if (result.target === 'grok' && result.refreshInterval === null) {
+    result.error =
+      'Invalid --refresh-interval "off" for grok. Expected a positive integer in seconds.';
+    return result;
+  }
+
   return result;
 }
 
@@ -144,30 +224,43 @@ export function formatInstallUsage(action: 'install' | 'uninstall'): string {
     `Usage: xstatusline ${action} [claude|agy|grok|codex|all] [options]`,
     '',
     'Options:',
-    '  --dry-run, -n             Preview unified diff without writing any files',
+    '  --dry-run, -n               Preview unified diff without writing any files',
   ];
 
   if (action === 'install') {
-    lines.push('  --mode <global|npx|local> Command invocation mode (default: global)');
-    lines.push('  --local-bin <path>        Custom binary/script path for --mode local');
+    lines.push('  --mode <global|npx|local>   Command invocation mode (default: global)');
+    lines.push('  --local-bin <path>          Custom binary/script path for --mode local');
   }
 
-  lines.push('  --codex-mode <mcp|legacy> Codex CLI integration mode (default: mcp)');
+  lines.push('  --codex-mode <mcp|legacy>   Codex CLI integration mode (default: mcp)');
   if (action === 'install') {
     lines.push(
-      '  --force, -f               Include undetected CLIs with "all" (custom hooks are warned & backed up to .bak)',
+      '  --refresh-interval <n|off>  Host refresh interval (Claude: 1-60 or "off", Grok: seconds)',
+    );
+    lines.push('  --[no-]hide-vim-indicator   Toggle Claude Code statusLine.hideVimModeIndicator');
+    lines.push(
+      '  --[no-]stack-with-default   Toggle Antigravity CLI statusLine.stack_with_default',
+    );
+    lines.push(
+      '  --sync-hooks                Sync xstatusline-managed Claude Code hooks for the skills widget',
+    );
+    lines.push('  --config <file>             Override xstatusline settings.json path');
+    lines.push(
+      '  --force, -f                 Include undetected CLIs with "all" (custom hooks are warned & backed up to .bak)',
     );
   } else {
-    lines.push('  --force, -f               Remove non-xstatusline custom hooks too');
+    lines.push('  --force, -f                 Remove non-xstatusline custom hooks too');
   }
-  lines.push('  --home <dir>              Override home directory for harness config detection');
-  lines.push('  --json                    Output structured JSON result');
-  lines.push('  -h, --help                Show this help message');
+  lines.push('  --home <dir>                Override home directory for harness config detection');
+  lines.push('  --json                      Output structured JSON result');
+  lines.push('  -h, --help                  Show this help message');
   lines.push('');
   lines.push('Examples:');
   if (action === 'install') {
     lines.push('  xstatusline install all --dry-run');
-    lines.push('  xstatusline install claude');
+    lines.push('  xstatusline install claude --refresh-interval 10 --hide-vim-indicator');
+    lines.push('  xstatusline install claude --sync-hooks');
+    lines.push('  xstatusline install agy --stack-with-default');
     lines.push('  xstatusline install codex --mode npx');
     lines.push('  xstatusline install codex --codex-mode legacy');
   } else {
@@ -322,6 +415,42 @@ export function formatInstallResults(results: InstallActionResult[], useColor = 
   return `${out.join('\n')}\n`;
 }
 
+function loadConfigForInstall(parsed: ParsedInstallArgs, io: CommandIO): LoadConfigResult {
+  const configEnv: NodeJS.ProcessEnv | undefined = parsed.configPath
+    ? io.env
+    : parsed.homeDir
+      ? {
+          ...(io.env ?? {}),
+          HOME: path.resolve(parsed.homeDir),
+        }
+      : io.env;
+  return loadConfigSafe({ configPath: parsed.configPath, env: configEnv });
+}
+
+function buildHostParamsForHarness(
+  harnessId: PrimaryHarnessId,
+  parsed: ParsedInstallArgs,
+): HostStatuslineParams | undefined {
+  const params: HostStatuslineParams = {};
+  if (harnessId === 'claude') {
+    if (parsed.refreshInterval !== undefined) {
+      params.claudeRefreshInterval = parsed.refreshInterval;
+    }
+    if (parsed.hideVimIndicator !== undefined) {
+      params.claudeHideVimModeIndicator = parsed.hideVimIndicator;
+    }
+  } else if (harnessId === 'agy') {
+    if (parsed.stackWithDefault !== undefined) {
+      params.agyStackWithDefault = parsed.stackWithDefault;
+    }
+  } else if (harnessId === 'grok') {
+    if (typeof parsed.refreshInterval === 'number') {
+      params.grokRefreshInterval = parsed.refreshInterval;
+    }
+  }
+  return Object.keys(params).length > 0 ? params : undefined;
+}
+
 async function executeHarnessAction(
   action: 'install' | 'uninstall',
   argv: string[],
@@ -347,9 +476,49 @@ async function executeHarnessAction(
     return 1;
   }
 
+  // Allow standalone `xstatusline install --sync-hooks` to sync Claude skills hooks directly.
+  if (!parsed.target && action === 'install' && parsed.syncHooks) {
+    const loaded = loadConfigForInstall(parsed, io);
+    const notes: string[] = loaded.hasError ? [...loaded.warnings] : [];
+    const syncRes = syncClaudeWidgetHooks(loaded.config, {
+      dryRun: parsed.dryRun,
+      homeDir: parsed.homeDir,
+      env: io.env,
+    });
+    const results = [syncRes];
+
+    if (parsed.json) {
+      stdout(
+        `${JSON.stringify(
+          {
+            action,
+            dryRun: parsed.dryRun,
+            ok: syncRes.success,
+            notes: notes.length > 0 ? notes : undefined,
+            results,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      stdout(formatInstallResults(results, useColor));
+      for (const note of notes) {
+        stdout(`${paint('Note:', ANSI.dim, useColor)} ${note}\n`);
+      }
+      if (parsed.dryRun && syncRes.changed) {
+        stdout(
+          `\n${paint('Dry run complete:', ANSI.cyan, useColor)} no files were modified. Re-run without \`--dry-run\` to apply changes (existing files are backed up as \`.bak\`).\n`,
+        );
+      }
+    }
+
+    return syncRes.success ? 0 : 1;
+  }
+
   // If no target was given, show current detection table and usage guidance.
   if (!parsed.target) {
-    const statuses = await detectAllHarnesses({ homeDir: parsed.homeDir });
+    const statuses = await detectAllHarnesses({ homeDir: parsed.homeDir, env: io.env });
     if (parsed.json) {
       stdout(`${JSON.stringify({ action, statuses }, null, 2)}\n`);
     } else {
@@ -365,7 +534,7 @@ async function executeHarnessAction(
   const skippedNotes: string[] = [];
 
   if (parsed.target === 'all') {
-    const statuses = await detectAllHarnesses({ homeDir: parsed.homeDir });
+    const statuses = await detectAllHarnesses({ homeDir: parsed.homeDir, env: io.env });
     if (action === 'install') {
       if (parsed.force) {
         targets = [...PRIMARY_HARNESS_IDS];
@@ -422,25 +591,54 @@ async function executeHarnessAction(
     targets = [parsed.target];
   }
 
-  const actionOptions = {
+  const needsConfig =
+    action === 'install' &&
+    (targets.includes('claude') ||
+      parsed.syncHooks ||
+      (targets.includes('codex') && parsed.codexMode === 'legacy'));
+  const loadedConfig = needsConfig ? loadConfigForInstall(parsed, io) : undefined;
+  if (loadedConfig?.hasError) {
+    skippedNotes.push(...loadedConfig.warnings);
+  }
+
+  const baseActionOptions: InstallActionOptions = {
     dryRun: parsed.dryRun,
     commandMode: parsed.commandMode,
     localBinPath: parsed.localBinPath,
     codexMode: parsed.codexMode,
     force: parsed.force,
     homeDir: parsed.homeDir,
+    env: io.env,
   };
 
   const results: InstallActionResult[] = [];
   for (const harnessId of targets) {
+    const perHarnessOptions: InstallActionOptions =
+      action === 'install'
+        ? {
+            ...baseActionOptions,
+            hostParams: buildHostParamsForHarness(harnessId, parsed),
+            config:
+              harnessId === 'claude'
+                ? loadedConfig?.config
+                : harnessId === 'codex' &&
+                    parsed.codexMode === 'legacy' &&
+                    loadedConfig &&
+                    (loadedConfig.exists || Boolean(parsed.configPath))
+                  ? loadedConfig.config
+                  : undefined,
+            syncHooks: harnessId === 'claude' ? parsed.syncHooks : undefined,
+          }
+        : baseActionOptions;
+
     const res =
       action === 'install'
         ? parsed.dryRun
-          ? await planInstall(harnessId, actionOptions)
-          : await applyInstall(harnessId, actionOptions)
+          ? await planInstall(harnessId, perHarnessOptions)
+          : await applyInstall(harnessId, perHarnessOptions)
         : parsed.dryRun
-          ? await planUninstall(harnessId, actionOptions)
-          : await applyUninstall(harnessId, actionOptions);
+          ? await planUninstall(harnessId, perHarnessOptions)
+          : await applyUninstall(harnessId, perHarnessOptions);
     results.push(res);
   }
 

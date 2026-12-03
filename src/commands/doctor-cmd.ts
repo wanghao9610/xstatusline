@@ -1,8 +1,18 @@
+import os from 'node:os';
+import path from 'node:path';
 import { MOCK_RAW_PAYLOADS } from '../adapters/fixtures.js';
+import { expandHome, getConfigPath } from '../config/defaults.js';
+import type { StatuslineConfig } from '../config/schema.js';
 import { loadConfigSafe } from '../config/store.js';
 import { runPipeline } from '../core/pipeline.js';
 import type { HarnessInstallStatus } from '../core/types.js';
-import { detectAllHarnesses } from '../installers/manager.js';
+import { detectJjRoot } from '../enrichers/jj.js';
+import {
+  configUsesSkillsWidget,
+  detectAllHarnesses,
+  findExecutableInPath,
+  inspectClaudeSkillsHooks,
+} from '../installers/manager.js';
 import { colorizeAnsi } from '../render/ansi.js';
 import { getIconSet, getTheme } from '../render/themes.js';
 import { getTerminalWidth, padRight } from '../render/width.js';
@@ -15,13 +25,36 @@ export interface DoctorBenchmarkResult {
   maxMs: number;
 }
 
+export interface DoctorClaudeSkillsHooksReport {
+  usesSkillsWidget: boolean;
+  statusLineManaged: boolean;
+  preToolUseInstalled: boolean;
+  userPromptSubmitInstalled: boolean;
+  installed: boolean;
+  synced: boolean;
+  hookCommand?: string;
+  warning?: string;
+}
+
+export interface DoctorJjReport {
+  inJjRepo: boolean;
+  repoRoot?: string;
+  binaryDetected: boolean;
+  binaryPath?: string;
+  warning?: string;
+}
+
 export interface DoctorReport {
   nodeVersion: string;
   nodeSupported: boolean;
   platform: string;
+  /** Resolved Claude Code config directory when `CLAUDE_CONFIG_DIR` env var is active. */
+  claudeConfigDir?: string;
   config: {
     path: string;
     exists: boolean;
+    hasError: boolean;
+    configError?: string;
     theme: string;
     iconStyle: string;
     colorLevel: string;
@@ -36,6 +69,8 @@ export interface DoctorReport {
     isTTY: boolean;
   };
   harnesses: HarnessInstallStatus[];
+  claudeSkillsHooks: DoctorClaudeSkillsHooksReport;
+  jj: DoctorJjReport;
   glyphSample: {
     powerline: string;
     nerdIcons: string;
@@ -47,7 +82,10 @@ export interface DoctorReport {
 export interface CollectDoctorOptions {
   homeDir?: string;
   envPath?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
   configPath?: string;
+  config?: StatuslineConfig;
   benchmarkIterations?: number;
 }
 
@@ -55,6 +93,8 @@ export interface DoctorCommandOptions {
   json?: boolean;
   homeDir?: string;
   envPath?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
   configPath?: string;
   stdout?: NodeJS.WritableStream;
 }
@@ -76,12 +116,103 @@ export async function collectDoctorReport(
 ): Promise<DoctorReport> {
   const nodeVersion = process.versions.node;
   const nodeSupported = parseNodeMajor(nodeVersion) >= 20;
+  const effectiveEnv = options.env ?? process.env;
+  const effectiveEnvPath = options.envPath !== undefined ? options.envPath : effectiveEnv.PATH;
 
-  const loaded = loadConfigSafe({ configPath: options.configPath });
+  const rawClaudeConfigDir = !options.homeDir ? effectiveEnv.CLAUDE_CONFIG_DIR?.trim() : undefined;
+  const claudeConfigDir = rawClaudeConfigDir
+    ? expandHome(rawClaudeConfigDir, os.homedir())
+    : undefined;
+
+  const loaded = options.config
+    ? {
+        config: options.config,
+        path: options.configPath
+          ? path.resolve(expandHome(options.configPath))
+          : getConfigPath(effectiveEnv),
+        exists: true,
+        hasError: false,
+        warnings: [] as string[],
+      }
+    : loadConfigSafe({ configPath: options.configPath, env: effectiveEnv });
+
+  const configError = loaded.hasError
+    ? (loaded.warnings[0] ?? `Failed to load or validate configuration at ${loaded.path}.`)
+    : undefined;
+
   const harnesses = await detectAllHarnesses({
     homeDir: options.homeDir,
     envPath: options.envPath,
+    env: effectiveEnv,
   });
+
+  // Claude skills hook sync status
+  const usesSkillsWidget = configUsesSkillsWidget(loaded.config);
+  const hooksStatus = inspectClaudeSkillsHooks({
+    homeDir: options.homeDir,
+    env: effectiveEnv,
+  });
+  let hooksWarning: string | undefined;
+  let hooksSynced: boolean;
+  if (usesSkillsWidget) {
+    hooksSynced = hooksStatus.installed;
+    if (hooksStatus.error) {
+      hooksWarning = `Failed to inspect Claude Code skills hooks: ${hooksStatus.error}`;
+    } else if (!hooksStatus.installed) {
+      if (!hooksStatus.statusLineManaged) {
+        hooksWarning =
+          'The "skills" widget is enabled, but Claude Code statusLine is not managed by xstatusline and skills hooks are not installed. Run `xstatusline install claude --sync-hooks`.';
+      } else {
+        const missing: string[] = [];
+        if (!hooksStatus.preToolUseInstalled) missing.push('PreToolUse (Skill)');
+        if (!hooksStatus.userPromptSubmitInstalled) missing.push('UserPromptSubmit');
+        hooksWarning = `The "skills" widget is enabled, but Claude Code skills hooks are not synced (missing ${missing.join(', ')}). Run \`xstatusline install claude --sync-hooks\`.`;
+      }
+    }
+  } else {
+    const hasAnyManagedHooks =
+      hooksStatus.preToolUseInstalled || hooksStatus.userPromptSubmitInstalled;
+    hooksSynced = !hasAnyManagedHooks;
+    if (hasAnyManagedHooks) {
+      hooksWarning =
+        'xstatusline-managed Claude skills hooks are installed, but the "skills" widget is not enabled in settings.json. Run `xstatusline install claude --sync-hooks` to remove them.';
+    }
+  }
+
+  const claudeSkillsHooks: DoctorClaudeSkillsHooksReport = {
+    usesSkillsWidget,
+    statusLineManaged: hooksStatus.statusLineManaged,
+    preToolUseInstalled: hooksStatus.preToolUseInstalled,
+    userPromptSubmitInstalled: hooksStatus.userPromptSubmitInstalled,
+    installed: hooksStatus.installed,
+    synced: hooksSynced,
+    ...(hooksStatus.hookCommand ? { hookCommand: hooksStatus.hookCommand } : {}),
+    ...(hooksWarning ? { warning: hooksWarning } : {}),
+  };
+
+  // Jujutsu (.jj) repository + CLI binary check
+  const jjRoot = detectJjRoot(options.cwd ?? process.cwd());
+  let jj: DoctorJjReport;
+  if (jjRoot) {
+    const jjBinaryPath = findExecutableInPath('jj', effectiveEnvPath);
+    const binaryDetected = Boolean(jjBinaryPath);
+    jj = {
+      inJjRepo: true,
+      repoRoot: jjRoot,
+      binaryDetected,
+      ...(jjBinaryPath ? { binaryPath: jjBinaryPath } : {}),
+      ...(!binaryDetected
+        ? {
+            warning: `Inside Jujutsu (.jj) repository at ${jjRoot}, but the "jj" CLI binary was not found in PATH.`,
+          }
+        : {}),
+    };
+  } else {
+    jj = {
+      inJjRepo: false,
+      binaryDetected: false,
+    };
+  }
 
   const iterations = Math.max(1, options.benchmarkIterations ?? 5);
   const timings: number[] = [];
@@ -109,9 +240,12 @@ export async function collectDoctorReport(
     nodeVersion,
     nodeSupported,
     platform: `${process.platform}-${process.arch}`,
+    ...(claudeConfigDir ? { claudeConfigDir } : {}),
     config: {
       path: loaded.path,
       exists: loaded.exists,
+      hasError: loaded.hasError,
+      ...(configError ? { configError } : {}),
       theme: loaded.config.theme,
       iconStyle: loaded.config.iconStyle,
       colorLevel: loaded.config.colorLevel,
@@ -120,12 +254,14 @@ export async function collectDoctorReport(
     },
     terminal: {
       width: getTerminalWidth(120),
-      colorLevel: detectEnvColorLevel(),
-      colorTerm: process.env.COLORTERM,
-      term: process.env.TERM,
+      colorLevel: detectEnvColorLevel(effectiveEnv),
+      colorTerm: effectiveEnv.COLORTERM,
+      term: effectiveEnv.TERM,
       isTTY: Boolean(process.stdout.isTTY),
     },
     harnesses,
+    claudeSkillsHooks,
+    jj,
     glyphSample: {
       powerline: '\uE0B0  \uE0B4  \uE0B8  \uE0B1',
       nerdIcons: '\u{F06C4}  \u{F0674}  \u{F0B05}  \u{F09F0}  \uE0A0  \uF07C  \uE62B',
@@ -175,18 +311,42 @@ export function formatDoctorReport(report: DoctorReport, useColor = true): strin
   lines.push(
     `  Terminal:  ${report.terminal.width} cols · colorLevel=${report.terminal.colorLevel} · TERM=${report.terminal.term ?? 'unset'} · COLORTERM=${report.terminal.colorTerm ?? 'unset'}`,
   );
+  if (report.claudeConfigDir) {
+    lines.push(`  ClaudeDir: ${report.claudeConfigDir} ${dim('(via CLAUDE_CONFIG_DIR)')}`);
+  }
+  if (report.jj.inJjRepo) {
+    const jjStatus = report.jj.binaryDetected
+      ? `✅ jj found (${report.jj.binaryPath})`
+      : '❗ jj binary not found in PATH';
+    lines.push(`  Jujutsu:   ${jjStatus} ${dim(`(repo: ${report.jj.repoRoot})`)}`);
+    if (report.jj.warning) {
+      lines.push(`  ❗ ${report.jj.warning}`);
+    }
+  }
   lines.push('');
 
   // Config
   lines.push(heading('Configuration'));
-  lines.push(
-    `  Path:      ${report.config.path} ${report.config.exists ? '✅' : dim('(using defaults)')}`,
-  );
+  const pathBadge = report.config.hasError
+    ? '❌ (config error — using defaults)'
+    : report.config.exists
+      ? '✅'
+      : dim('(using defaults)');
+  lines.push(`  Path:      ${report.config.path} ${pathBadge}`);
   lines.push(
     `  Active:    theme=${report.config.theme} · icons=${report.config.iconStyle} · color=${report.config.colorLevel} · lines=${report.config.lineCount}`,
   );
+  if (report.config.hasError && report.config.configError) {
+    lines.push(`  ❌ Config error: ${report.config.configError}`);
+    lines.push(
+      `  ${dim('Your existing settings.json was left untouched on disk. Fix the JSON/schema error or back it up before saving.')}`,
+    );
+  }
   if (report.config.warnings.length > 0) {
     for (const warning of report.config.warnings) {
+      if (report.config.hasError && warning === report.config.configError) {
+        continue;
+      }
       lines.push(`  ❗ ${warning}`);
     }
   }
@@ -219,6 +379,19 @@ export function formatDoctorReport(report: DoctorReport, useColor = true): strin
       lines.push(`    ${dim(h.details)}`);
     }
   }
+  if (
+    report.claudeSkillsHooks.usesSkillsWidget ||
+    report.claudeSkillsHooks.preToolUseInstalled ||
+    report.claudeSkillsHooks.userPromptSubmitInstalled
+  ) {
+    const hooksBadge = report.claudeSkillsHooks.synced
+      ? '✅ synced (PreToolUse + UserPromptSubmit)'
+      : '❗ out of sync';
+    lines.push(`  Skills hooks (Claude): ${hooksBadge}`);
+    if (report.claudeSkillsHooks.warning) {
+      lines.push(`    ❗ ${report.claudeSkillsHooks.warning}`);
+    }
+  }
   lines.push('');
 
   // Glyph self-check
@@ -249,6 +422,8 @@ export async function runDoctorCommand(options: DoctorCommandOptions = {}): Prom
   const report = await collectDoctorReport({
     homeDir: options.homeDir,
     envPath: options.envPath,
+    env: options.env,
+    cwd: options.cwd,
     configPath: options.configPath,
   });
 

@@ -5,13 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expandHome } from '../config/defaults.js';
+import type { StatuslineConfig } from '../config/schema.js';
+import { resolveConfigForHarness } from '../config/store.js';
 import {
   PRIMARY_HARNESS_IDS,
   type HarnessCommandMode,
   type HarnessInstallState,
   type HarnessInstallStatus,
   type HarnessProtocol,
-  type InstallActionOptions,
+  type InstallActionOptions as BaseInstallActionOptions,
   type InstallActionResult,
   type PrimaryHarnessId,
 } from '../core/types.js';
@@ -32,6 +34,10 @@ const VERSION_TIMEOUT_MS = 3000;
 const CODEX_MCP_SERVER_NAME = 'xstatusline';
 const CODEX_MCP_TOOL_NAME = 'statusline';
 
+export const XSTATUSLINE_HOOK_TAG = 'xstatusline-managed';
+export const CLAUDE_REFRESH_INTERVAL_MIN = 1;
+export const CLAUDE_REFRESH_INTERVAL_MAX = 60;
+
 export const DEFAULT_CODEX_LEGACY_ITEMS = [
   'model-with-reasoning',
   'context-remaining',
@@ -39,6 +45,76 @@ export const DEFAULT_CODEX_LEGACY_ITEMS = [
   'weekly-limit',
   'git-branch',
 ] as const;
+
+const CODEX_LEGACY_WIDGET_MAP: Readonly<Record<string, string>> = {
+  'context-percentage': 'context-remaining',
+  'context-window': 'context-window-size',
+  'context-length': 'used-tokens',
+  'tokens-input': 'total-input-tokens',
+  'tokens-output': 'total-output-tokens',
+  'rate-limit-5h': 'five-hour-limit',
+  'rate-limit-weekly': 'weekly-limit',
+  cwd: 'current-dir',
+  'git-root-dir': 'project-root',
+  'git-branch': 'git-branch',
+  'fast-mode': 'fast-mode',
+  version: 'codex-version',
+};
+
+const KNOWN_CODEX_LEGACY_ITEMS = new Set<string>([
+  ...DEFAULT_CODEX_LEGACY_ITEMS,
+  'model',
+  'model-with-reasoning',
+  ...Object.values(CODEX_LEGACY_WIDGET_MAP),
+]);
+
+export interface HostStatuslineParams {
+  /** Claude Code `statusLine.refreshInterval` (integer 1..60, or `null` to clear). */
+  claudeRefreshInterval?: number | null;
+  /** Claude Code `statusLine.hideVimModeIndicator` boolean flag. */
+  claudeHideVimModeIndicator?: boolean;
+  /** Antigravity CLI `statusLine.stack_with_default` boolean flag. */
+  agyStackWithDefault?: boolean;
+  /** Grok CLI `[ui.status_line] refresh_interval` (positive integer seconds). */
+  grokRefreshInterval?: number;
+}
+
+export interface HostParamsInspectOptions {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface HostParamsUpdateOptions extends HostParamsInspectOptions {
+  dryRun?: boolean;
+}
+
+export interface ClaudeSkillsHooksStatus {
+  configPath: string;
+  configExists: boolean;
+  statusLineManaged: boolean;
+  statusLineCommand?: string;
+  preToolUseInstalled: boolean;
+  userPromptSubmitInstalled: boolean;
+  installed: boolean;
+  hookCommand?: string;
+  error?: string;
+}
+
+export interface SyncClaudeHooksOptions extends HostParamsInspectOptions {
+  dryRun?: boolean;
+  forceRemove?: boolean;
+}
+
+export interface InstallActionOptions extends BaseInstallActionOptions {
+  /** Optional environment variable override (honors CLAUDE_CONFIG_DIR / GROK_HOME when homeDir is unset). */
+  env?: NodeJS.ProcessEnv;
+  /** Optional host-specific statusline parameters to apply during installation. */
+  hostParams?: HostStatuslineParams;
+  /** Optional xstatusline configuration (used for Codex legacy auto-mapping and Claude skills hook sync). */
+  config?: StatuslineConfig;
+  /** Explicitly synchronize xstatusline-managed Claude skills hooks during Claude installation. */
+  syncHooks?: boolean;
+}
 
 export interface CommandSpec {
   command: string;
@@ -83,6 +159,7 @@ export const HARNESS_INSTALL_METADATA: Record<PrimaryHarnessId, HarnessInstallMe
 export interface DetectHarnessOptions {
   homeDir?: string;
   envPath?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -167,6 +244,7 @@ export function resolveCommandSpec(
 
 /**
  * Resolve the host CLI config file path for a harness.
+ * For Claude Code, `$CLAUDE_CONFIG_DIR` is honored ONLY when `options.homeDir` is not overridden.
  * For Grok CLI, `$GROK_HOME` is honored ONLY when `options.homeDir` is not overridden.
  */
 export function getHarnessConfigPath(
@@ -177,8 +255,15 @@ export function getHarnessConfigPath(
   const env = options?.env ?? process.env;
 
   switch (harnessId) {
-    case 'claude':
+    case 'claude': {
+      if (!options?.homeDir) {
+        const claudeConfigDir = env.CLAUDE_CONFIG_DIR?.trim();
+        if (claudeConfigDir) {
+          return path.join(expandHome(claudeConfigDir, home), 'settings.json');
+        }
+      }
       return path.join(home, '.claude', 'settings.json');
+    }
     case 'agy':
       return path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
     case 'grok': {
@@ -208,7 +293,772 @@ export function isXStatuslineCommand(command: string | undefined): boolean {
   return false;
 }
 
-function findExecutableInPath(binaryName: string, envPath?: string): string | undefined {
+/**
+ * Derive the Codex CLI built-in `[tui] status_line` item list from the user's active Codex
+ * widget layout (`resolveConfigForHarness(config, 'codex').lines`), deduplicated in order.
+ * Falls back to `DEFAULT_CODEX_LEGACY_ITEMS` when `config` is omitted or no widgets map.
+ */
+export function deriveCodexLegacyItems(config?: StatuslineConfig): string[] {
+  if (!config) {
+    return [...DEFAULT_CODEX_LEGACY_ITEMS];
+  }
+
+  const resolved = resolveConfigForHarness(config, 'codex');
+  const items: string[] = [];
+  const seen = new Set<string>();
+
+  for (const line of resolved.lines) {
+    for (const widget of line) {
+      const widgetType = String(widget.type);
+      const mapped =
+        widgetType === 'model'
+          ? widget.showReasoning === false
+            ? 'model'
+            : 'model-with-reasoning'
+          : CODEX_LEGACY_WIDGET_MAP[widgetType];
+
+      if (mapped && !seen.has(mapped)) {
+        seen.add(mapped);
+        items.push(mapped);
+      }
+    }
+  }
+
+  return items.length > 0 ? items : [...DEFAULT_CODEX_LEGACY_ITEMS];
+}
+
+/**
+ * Check whether a `StatuslineConfig` includes the `skills` widget in either global `lines`
+ * or `overrides.claude.lines`.
+ */
+export function configUsesSkillsWidget(config: StatuslineConfig): boolean {
+  const lineGroups = [config.lines, config.overrides?.claude?.lines];
+  for (const lines of lineGroups) {
+    if (!lines) continue;
+    for (const line of lines) {
+      for (const widget of line) {
+        if (String(widget.type) === 'skills') {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isLegacyXStatuslineHookCommand(command: unknown): boolean {
+  if (typeof command !== 'string') {
+    return false;
+  }
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return isXStatuslineCommand(trimmed) && /(?:^|\s)--hook(?:\s|$)/.test(trimmed);
+}
+
+function isManagedClaudeHookEntry(entry: unknown): boolean {
+  if (!isPlainObject(entry)) {
+    return false;
+  }
+  if (entry._tag === XSTATUSLINE_HOOK_TAG) {
+    return true;
+  }
+  if (!Array.isArray(entry.hooks) || entry.hooks.length === 0) {
+    return false;
+  }
+  return entry.hooks.every(
+    (hook) => isPlainObject(hook) && isLegacyXStatuslineHookCommand(hook.command),
+  );
+}
+
+function extractFirstHookCommand(entry: Record<string, unknown>): string | undefined {
+  if (!Array.isArray(entry.hooks)) {
+    return undefined;
+  }
+  for (const hook of entry.hooks) {
+    if (isPlainObject(hook) && typeof hook.command === 'string' && hook.command.trim().length > 0) {
+      return hook.command.trim();
+    }
+  }
+  return undefined;
+}
+
+function deriveClaudeHookBaseCommand(statusLineCommand: string): string {
+  const stripped = statusLineCommand
+    .replace(/(?:^|\s+)--harness(?:=|\s+)(?:claude|agy|grok|codex|generic)(?=\s|$)/gi, '')
+    .replace(/(?:^|\s+)--hook(?=\s|$)/gi, '')
+    .trim();
+  return stripped.length > 0 ? stripped : 'xstatusline';
+}
+
+function upsertManagedHookEntries(
+  existingList: unknown,
+  desiredEntry: Record<string, unknown>,
+): unknown[] {
+  const items = Array.isArray(existingList) ? [...existingList] : [];
+  let replaced = false;
+  const next: unknown[] = [];
+
+  for (const item of items) {
+    if (isManagedClaudeHookEntry(item)) {
+      if (!replaced) {
+        next.push(desiredEntry);
+        replaced = true;
+      }
+      continue;
+    }
+    next.push(item);
+  }
+
+  if (!replaced) {
+    next.push(desiredEntry);
+  }
+
+  return next;
+}
+
+function applyManagedClaudeHooksToDraft(
+  draft: Record<string, unknown>,
+  statusLineCommand: string,
+): void {
+  const baseCmd = deriveClaudeHookBaseCommand(statusLineCommand);
+  const hookCommand = `${baseCmd} --hook`;
+
+  const desiredPreToolUse: Record<string, unknown> = {
+    _tag: XSTATUSLINE_HOOK_TAG,
+    matcher: 'Skill',
+    hooks: [{ type: 'command', command: hookCommand }],
+  };
+  const desiredUserPromptSubmit: Record<string, unknown> = {
+    _tag: XSTATUSLINE_HOOK_TAG,
+    hooks: [{ type: 'command', command: hookCommand }],
+  };
+
+  const hooksObj = isPlainObject(draft.hooks) ? { ...draft.hooks } : {};
+  hooksObj.PreToolUse = upsertManagedHookEntries(hooksObj.PreToolUse, desiredPreToolUse);
+  hooksObj.UserPromptSubmit = upsertManagedHookEntries(
+    hooksObj.UserPromptSubmit,
+    desiredUserPromptSubmit,
+  );
+  draft.hooks = hooksObj;
+}
+
+function hasManagedClaudeHooksInData(data: Record<string, unknown>): boolean {
+  if (!isPlainObject(data.hooks)) {
+    return false;
+  }
+  for (const [eventName, entries] of Object.entries(data.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (eventName === 'PreToolUse' || eventName === 'UserPromptSubmit') {
+        if (isManagedClaudeHookEntry(entry)) {
+          return true;
+        }
+      } else if (isPlainObject(entry) && entry._tag === XSTATUSLINE_HOOK_TAG) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripManagedClaudeHooksFromDraft(draft: Record<string, unknown>): boolean {
+  if (!isPlainObject(draft.hooks)) {
+    return false;
+  }
+
+  let removedAny = false;
+  const hooksObj = draft.hooks;
+
+  for (const eventName of Object.keys(hooksObj)) {
+    const entries = hooksObj[eventName];
+    if (!Array.isArray(entries)) {
+      continue;
+    }
+
+    const filtered = entries.filter((entry) => {
+      const shouldStrip =
+        eventName === 'PreToolUse' || eventName === 'UserPromptSubmit'
+          ? isManagedClaudeHookEntry(entry)
+          : isPlainObject(entry) && entry._tag === XSTATUSLINE_HOOK_TAG;
+      if (shouldStrip) {
+        removedAny = true;
+        return false;
+      }
+      return true;
+    });
+
+    if (filtered.length !== entries.length) {
+      if (filtered.length === 0) {
+        delete hooksObj[eventName];
+      } else {
+        hooksObj[eventName] = filtered;
+      }
+    }
+  }
+
+  if (removedAny && Object.keys(hooksObj).length === 0) {
+    delete draft.hooks;
+  }
+
+  return removedAny;
+}
+
+/**
+ * Inspect whether xstatusline-managed Claude Code skills hooks (`PreToolUse` with matcher
+ * `'Skill'` and `UserPromptSubmit`) are currently installed in Claude's `settings.json`.
+ */
+export function inspectClaudeSkillsHooks(
+  options?: HostParamsInspectOptions,
+): ClaudeSkillsHooksStatus {
+  const configPath = getHarnessConfigPath('claude', options);
+
+  try {
+    const { exists, data } = readJsonFile(configPath);
+    if (!exists) {
+      return {
+        configPath,
+        configExists: false,
+        statusLineManaged: false,
+        preToolUseInstalled: false,
+        userPromptSubmitInstalled: false,
+        installed: false,
+      };
+    }
+
+    const statusLine = isPlainObject(data.statusLine) ? data.statusLine : undefined;
+    const statusLineCommand =
+      typeof statusLine?.command === 'string' && statusLine.command.trim().length > 0
+        ? statusLine.command.trim()
+        : undefined;
+    const statusLineType = typeof statusLine?.type === 'string' ? statusLine.type : undefined;
+    const statusLineManaged =
+      Boolean(statusLineCommand) &&
+      isXStatuslineCommand(statusLineCommand) &&
+      (statusLineType === undefined || statusLineType === 'command');
+
+    const hooksObj = isPlainObject(data.hooks) ? data.hooks : undefined;
+    const preToolUseList = Array.isArray(hooksObj?.PreToolUse) ? hooksObj.PreToolUse : [];
+    const userPromptList = Array.isArray(hooksObj?.UserPromptSubmit)
+      ? hooksObj.UserPromptSubmit
+      : [];
+
+    const preToolUseMatch = preToolUseList.find(
+      (entry): entry is Record<string, unknown> =>
+        isManagedClaudeHookEntry(entry) && isPlainObject(entry) && entry.matcher === 'Skill',
+    );
+    const userPromptMatch = userPromptList.find((entry): entry is Record<string, unknown> =>
+      isManagedClaudeHookEntry(entry),
+    );
+
+    const preToolUseInstalled = Boolean(preToolUseMatch);
+    const userPromptSubmitInstalled = Boolean(userPromptMatch);
+    const hookCommand =
+      (preToolUseMatch ? extractFirstHookCommand(preToolUseMatch) : undefined) ??
+      (userPromptMatch ? extractFirstHookCommand(userPromptMatch) : undefined);
+
+    return {
+      configPath,
+      configExists: true,
+      statusLineManaged,
+      statusLineCommand,
+      preToolUseInstalled,
+      userPromptSubmitInstalled,
+      installed: preToolUseInstalled && userPromptSubmitInstalled,
+      hookCommand,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return {
+      configPath,
+      configExists: true,
+      statusLineManaged: false,
+      preToolUseInstalled: false,
+      userPromptSubmitInstalled: false,
+      installed: false,
+      error: msg,
+    };
+  }
+}
+
+/**
+ * Synchronize xstatusline-managed Claude Code hooks (`PreToolUse` Skill + `UserPromptSubmit`)
+ * based on whether `config` enables the `skills` widget.
+ *
+ * - Adds/updates hooks ONLY when `configUsesSkillsWidget(config)` is true (and `!forceRemove`)
+ *   AND Claude's `statusLine.command` is managed by xstatusline; otherwise emits a clear warning
+ *   without modifying third-party hooks.
+ * - Removes ONLY `_tag === 'xstatusline-managed'` (or legacy `xstatusline.* --hook`) entries
+ *   when `skills` is not in config or `forceRemove` is true, preserving all user hooks.
+ */
+export function syncClaudeWidgetHooks(
+  config: StatuslineConfig,
+  options: SyncClaudeHooksOptions = {},
+): InstallActionResult {
+  const dryRun = options.dryRun ?? false;
+  const forceRemove = options.forceRemove ?? false;
+  const configPath = getHarnessConfigPath('claude', {
+    homeDir: options.homeDir,
+    env: options.env,
+  });
+  const wantsHooks = !forceRemove && configUsesSkillsWidget(config);
+
+  try {
+    const readResult = readJsonFile(configPath);
+    const statusLine = isPlainObject(readResult.data.statusLine)
+      ? readResult.data.statusLine
+      : undefined;
+    const statusLineCmd = typeof statusLine?.command === 'string' ? statusLine.command.trim() : '';
+    const statusLineType = typeof statusLine?.type === 'string' ? statusLine.type : undefined;
+    const isManagedStatusLine =
+      Boolean(statusLineCmd) &&
+      isXStatuslineCommand(statusLineCmd) &&
+      (statusLineType === undefined || statusLineType === 'command');
+
+    if (wantsHooks) {
+      if (!isManagedStatusLine) {
+        const warning = statusLineCmd
+          ? `Claude Code statusLine points to a custom command ("${statusLineCmd}"), not xstatusline. Skipping skills hook sync to avoid clobbering third-party hooks.`
+          : `Claude Code statusLine is not configured for xstatusline in ${configPath}. Install xstatusline for Claude Code before syncing skills hooks.`;
+        return {
+          harnessId: 'claude',
+          action: 'install',
+          success: true,
+          changed: false,
+          dryRun,
+          configPath,
+          diff: '',
+          beforeContent: readResult.raw,
+          afterContent: readResult.raw,
+          message: `Skipped Claude Code skills hook sync for ${configPath}.`,
+          warnings: [warning],
+        };
+      }
+
+      const updateResult = updateJsonFile(
+        configPath,
+        (draft) => {
+          applyManagedClaudeHooksToDraft(draft, statusLineCmd);
+        },
+        { dryRun, backup: true },
+      );
+
+      return {
+        harnessId: 'claude',
+        action: 'install',
+        success: true,
+        changed: updateResult.changed,
+        dryRun,
+        configPath,
+        backupPath: updateResult.backupPath,
+        diff: updateResult.diff,
+        beforeContent: updateResult.beforeContent,
+        afterContent: updateResult.afterContent,
+        message: updateResult.changed
+          ? dryRun
+            ? `Planned Claude Code skills hook sync in ${configPath}.`
+            : `Synced Claude Code skills hooks in ${configPath}.`
+          : `Claude Code skills hooks are already synced in ${configPath}.`,
+      };
+    }
+
+    // Remove managed hooks when `skills` is no longer in config or `forceRemove` is requested.
+    if (!readResult.exists || !hasManagedClaudeHooksInData(readResult.data)) {
+      return {
+        harnessId: 'claude',
+        action: 'uninstall',
+        success: true,
+        changed: false,
+        dryRun,
+        configPath,
+        diff: '',
+        beforeContent: readResult.raw,
+        afterContent: readResult.raw,
+        message: `No xstatusline-managed Claude Code hooks found in ${configPath}.`,
+      };
+    }
+
+    const updateResult = updateJsonFile(
+      configPath,
+      (draft) => {
+        stripManagedClaudeHooksFromDraft(draft);
+      },
+      { dryRun, backup: true },
+    );
+
+    return {
+      harnessId: 'claude',
+      action: 'uninstall',
+      success: true,
+      changed: updateResult.changed,
+      dryRun,
+      configPath,
+      backupPath: updateResult.backupPath,
+      diff: updateResult.diff,
+      beforeContent: updateResult.beforeContent,
+      afterContent: updateResult.afterContent,
+      message: updateResult.changed
+        ? dryRun
+          ? `Planned removal of xstatusline-managed Claude Code hooks from ${configPath}.`
+          : `Removed xstatusline-managed Claude Code hooks from ${configPath}.`
+        : `No xstatusline-managed Claude Code hooks found in ${configPath}.`,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return {
+      harnessId: 'claude',
+      action: wantsHooks ? 'install' : 'uninstall',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: `Failed to sync Claude Code skills hooks: ${msg}`,
+    };
+  }
+}
+
+function validateHostParamsForHarness(
+  harnessId: PrimaryHarnessId,
+  params: HostStatuslineParams | undefined,
+): string | undefined {
+  if (!params) {
+    return undefined;
+  }
+  if (harnessId === 'claude') {
+    if (
+      params.claudeRefreshInterval !== undefined &&
+      params.claudeRefreshInterval !== null &&
+      (!Number.isInteger(params.claudeRefreshInterval) ||
+        params.claudeRefreshInterval < CLAUDE_REFRESH_INTERVAL_MIN ||
+        params.claudeRefreshInterval > CLAUDE_REFRESH_INTERVAL_MAX)
+    ) {
+      return `Invalid Claude refreshInterval (${String(params.claudeRefreshInterval)}). Expected an integer between ${CLAUDE_REFRESH_INTERVAL_MIN} and ${CLAUDE_REFRESH_INTERVAL_MAX}, or null to clear.`;
+    }
+  }
+  if (harnessId === 'grok') {
+    if (
+      params.grokRefreshInterval !== undefined &&
+      (!Number.isInteger(params.grokRefreshInterval) || params.grokRefreshInterval <= 0)
+    ) {
+      return `Invalid Grok refresh_interval (${String(params.grokRefreshInterval)}). Expected a positive integer.`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Inspect current host CLI statusLine parameters from Claude Code, Antigravity CLI, or Grok CLI.
+ * Never throws on missing or malformed config files (returns `{}`).
+ */
+export function inspectHostParams(
+  harnessId: PrimaryHarnessId,
+  options?: HostParamsInspectOptions,
+): HostStatuslineParams {
+  const configPath = getHarnessConfigPath(harnessId, options);
+
+  try {
+    switch (harnessId) {
+      case 'claude': {
+        const { exists, data } = readJsonFile(configPath);
+        if (!exists || !isPlainObject(data.statusLine)) {
+          return {};
+        }
+        const result: HostStatuslineParams = {};
+        if (
+          typeof data.statusLine.refreshInterval === 'number' &&
+          Number.isFinite(data.statusLine.refreshInterval)
+        ) {
+          result.claudeRefreshInterval = data.statusLine.refreshInterval;
+        }
+        if (typeof data.statusLine.hideVimModeIndicator === 'boolean') {
+          result.claudeHideVimModeIndicator = data.statusLine.hideVimModeIndicator;
+        }
+        return result;
+      }
+      case 'agy': {
+        const { exists, data } = readJsonFile(configPath);
+        if (!exists || !isPlainObject(data.statusLine)) {
+          return {};
+        }
+        const result: HostStatuslineParams = {};
+        if (typeof data.statusLine.stack_with_default === 'boolean') {
+          result.agyStackWithDefault = data.statusLine.stack_with_default;
+        }
+        return result;
+      }
+      case 'grok': {
+        const { exists, parsed } = readTomlFile(configPath);
+        if (!exists) {
+          return {};
+        }
+        const section = getTomlSection(parsed, ['ui', 'status_line']);
+        if (!section) {
+          return {};
+        }
+        const result: HostStatuslineParams = {};
+        if (
+          typeof section.refresh_interval === 'number' &&
+          Number.isFinite(section.refresh_interval)
+        ) {
+          result.grokRefreshInterval = section.refresh_interval;
+        }
+        return result;
+      }
+      case 'codex':
+        return {};
+    }
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Atomically update host CLI statusLine parameters (with `.bak` backups and unified diff preview)
+ * without disturbing unrelated config settings or TOML comments.
+ */
+export function updateHostParams(
+  harnessId: PrimaryHarnessId,
+  patch: HostStatuslineParams,
+  options: HostParamsUpdateOptions = {},
+): InstallActionResult {
+  const dryRun = options.dryRun ?? false;
+  const configPath = getHarnessConfigPath(harnessId, {
+    homeDir: options.homeDir,
+    env: options.env,
+  });
+
+  const validationError = validateHostParamsForHarness(harnessId, patch);
+  if (validationError) {
+    return {
+      harnessId,
+      action: 'install',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: validationError,
+    };
+  }
+
+  try {
+    switch (harnessId) {
+      case 'claude': {
+        const hasRefresh = patch.claudeRefreshInterval !== undefined;
+        const hasHideVim = patch.claudeHideVimModeIndicator !== undefined;
+        if (!hasRefresh && !hasHideVim) {
+          return {
+            harnessId: 'claude',
+            action: 'install',
+            success: true,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            message: `No Claude Code host parameter updates requested for ${configPath}.`,
+          };
+        }
+
+        const warnings: string[] = [];
+        const readBefore = readJsonFile(configPath);
+        const existingBefore = isPlainObject(readBefore.data.statusLine)
+          ? readBefore.data.statusLine
+          : undefined;
+
+        // Deleting an already-absent refreshInterval with no other patch fields is a clean no-op.
+        if (
+          !existingBefore &&
+          patch.claudeRefreshInterval === null &&
+          patch.claudeHideVimModeIndicator === undefined
+        ) {
+          return {
+            harnessId: 'claude',
+            action: 'install',
+            success: true,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            beforeContent: readBefore.raw,
+            afterContent: readBefore.raw,
+            message: `Claude Code statusLine parameters are already up to date in ${configPath}.`,
+          };
+        }
+
+        const updateResult = updateJsonFile(
+          configPath,
+          (draft) => {
+            const existing = isPlainObject(draft.statusLine) ? draft.statusLine : undefined;
+            if (!existing || typeof existing.command !== 'string' || !existing.command.trim()) {
+              warnings.push(
+                'Claude Code statusLine.command is not configured yet; run install to activate it.',
+              );
+            }
+            const nextStatusLine: Record<string, unknown> = { ...(existing ?? {}) };
+            if (patch.claudeRefreshInterval === null) {
+              delete nextStatusLine.refreshInterval;
+            } else if (typeof patch.claudeRefreshInterval === 'number') {
+              nextStatusLine.refreshInterval = patch.claudeRefreshInterval;
+            }
+            if (typeof patch.claudeHideVimModeIndicator === 'boolean') {
+              nextStatusLine.hideVimModeIndicator = patch.claudeHideVimModeIndicator;
+            }
+            draft.statusLine = nextStatusLine;
+          },
+          { dryRun, backup: true },
+        );
+
+        return {
+          harnessId: 'claude',
+          action: 'install',
+          success: true,
+          changed: updateResult.changed,
+          dryRun,
+          configPath,
+          backupPath: updateResult.backupPath,
+          diff: updateResult.diff,
+          beforeContent: updateResult.beforeContent,
+          afterContent: updateResult.afterContent,
+          message: updateResult.changed
+            ? dryRun
+              ? `Planned Claude Code host parameter update in ${configPath}.`
+              : `Updated Claude Code host parameters in ${configPath}.`
+            : `Claude Code host parameters are already up to date in ${configPath}.`,
+          warnings: warnings.length > 0 ? warnings : undefined,
+        };
+      }
+
+      case 'agy': {
+        if (typeof patch.agyStackWithDefault !== 'boolean') {
+          return {
+            harnessId: 'agy',
+            action: 'install',
+            success: true,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            message: `No Antigravity CLI host parameter updates requested for ${configPath}.`,
+          };
+        }
+
+        const warnings: string[] = [];
+        const updateResult = updateJsonFile(
+          configPath,
+          (draft) => {
+            const rawExisting = draft.statusLine;
+            if (typeof rawExisting === 'boolean') {
+              warnings.push(
+                'Replacing boolean statusLine setting with required Antigravity object config.',
+              );
+            }
+            const existing = isPlainObject(rawExisting) ? rawExisting : undefined;
+            if (!existing || typeof existing.command !== 'string' || !existing.command.trim()) {
+              warnings.push(
+                'Antigravity CLI statusLine.command is not configured yet; run install to activate it.',
+              );
+            }
+            draft.statusLine = {
+              ...(existing ?? {}),
+              stack_with_default: patch.agyStackWithDefault,
+            };
+          },
+          { dryRun, backup: true },
+        );
+
+        return {
+          harnessId: 'agy',
+          action: 'install',
+          success: true,
+          changed: updateResult.changed,
+          dryRun,
+          configPath,
+          backupPath: updateResult.backupPath,
+          diff: updateResult.diff,
+          beforeContent: updateResult.beforeContent,
+          afterContent: updateResult.afterContent,
+          message: updateResult.changed
+            ? dryRun
+              ? `Planned Antigravity CLI host parameter update in ${configPath}.`
+              : `Updated Antigravity CLI host parameters in ${configPath}.`
+            : `Antigravity CLI host parameters are already up to date in ${configPath}.`,
+          warnings: warnings.length > 0 ? warnings : undefined,
+        };
+      }
+
+      case 'grok': {
+        if (typeof patch.grokRefreshInterval !== 'number') {
+          return {
+            harnessId: 'grok',
+            action: 'install',
+            success: true,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            message: `No Grok CLI host parameter updates requested for ${configPath}.`,
+          };
+        }
+
+        const refreshInterval = patch.grokRefreshInterval;
+        const updateResult = updateTomlFile(
+          configPath,
+          ({ raw }) =>
+            upsertTomlTableKeys(raw, ['ui', 'status_line'], {
+              refresh_interval: refreshInterval,
+            }),
+          { dryRun, backup: true },
+        );
+
+        return {
+          harnessId: 'grok',
+          action: 'install',
+          success: true,
+          changed: updateResult.changed,
+          dryRun,
+          configPath,
+          backupPath: updateResult.backupPath,
+          diff: updateResult.diff,
+          beforeContent: updateResult.beforeContent,
+          afterContent: updateResult.afterContent,
+          message: updateResult.changed
+            ? dryRun
+              ? `Planned Grok CLI [ui.status_line] parameter update in ${configPath}.`
+              : `Updated Grok CLI [ui.status_line] parameters in ${configPath}.`
+            : `Grok CLI [ui.status_line] parameters are already up to date in ${configPath}.`,
+        };
+      }
+
+      case 'codex':
+        return {
+          harnessId: 'codex',
+          action: 'install',
+          success: true,
+          changed: false,
+          dryRun,
+          configPath,
+          diff: '',
+          message: `Codex CLI has no host statusLine parameters to update in ${configPath}.`,
+        };
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return {
+      harnessId,
+      action: 'install',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: `Failed to update ${HARNESS_INSTALL_METADATA[harnessId].displayName} host parameters: ${msg}`,
+    };
+  }
+}
+
+export function findExecutableInPath(binaryName: string, envPath?: string): string | undefined {
   const pathValue = envPath !== undefined ? envPath : (process.env.PATH ?? '');
   if (!pathValue) {
     return undefined;
@@ -473,11 +1323,17 @@ function inspectCodexConfig(configPath: string): ConfigInspectionResult {
 
     const legacyItems = tui?.status_line;
     if (Array.isArray(legacyItems) && legacyItems.length > 0) {
-      const matchesLegacyPreset =
+      const matchesDefaultPreset =
         deepEqual(legacyItems, [...DEFAULT_CODEX_LEGACY_ITEMS]) &&
         tui?.status_line_use_colors === true &&
         (provider === undefined || provider === 'default');
-      if (matchesLegacyPreset) {
+      const matchesDerivedPreset =
+        tui?.status_line_use_colors === true &&
+        provider === 'default' &&
+        legacyItems.every(
+          (item): item is string => typeof item === 'string' && KNOWN_CODEX_LEGACY_ITEMS.has(item),
+        );
+      if (matchesDefaultPreset || matchesDerivedPreset) {
         return {
           configExists: true,
           configState: 'installed',
@@ -524,10 +1380,14 @@ export async function detectHarnessInstallStatus(
   options: DetectHarnessOptions = {},
 ): Promise<HarnessInstallStatus> {
   const meta = HARNESS_INSTALL_METADATA[harnessId];
-  const configPath = getHarnessConfigPath(harnessId, { homeDir: options.homeDir });
-  const binaryPath = findExecutableInPath(meta.binaryName, options.envPath);
+  const configPath = getHarnessConfigPath(harnessId, {
+    homeDir: options.homeDir,
+    env: options.env,
+  });
+  const effectiveEnvPath = options.envPath !== undefined ? options.envPath : options.env?.PATH;
+  const binaryPath = findExecutableInPath(meta.binaryName, effectiveEnvPath);
   const detected = Boolean(binaryPath);
-  const version = binaryPath ? await probeBinaryVersion(binaryPath, options.envPath) : undefined;
+  const version = binaryPath ? await probeBinaryVersion(binaryPath, effectiveEnvPath) : undefined;
   const inspection = inspectHarnessConfig(harnessId, configPath);
 
   let state: HarnessInstallState;
@@ -572,7 +1432,24 @@ function installClaude(
   configPath: string,
   spec: CommandSpec,
   dryRun: boolean,
+  hostParams?: HostStatuslineParams,
+  config?: StatuslineConfig,
+  syncHooks?: boolean,
 ): InstallActionResult {
+  const validationError = validateHostParamsForHarness('claude', hostParams);
+  if (validationError) {
+    return {
+      harnessId: 'claude',
+      action: 'install',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: validationError,
+    };
+  }
+
   const warnings: string[] = [];
   const updateResult = updateJsonFile(
     configPath,
@@ -593,7 +1470,23 @@ function installClaude(
         command: spec.shellCommand,
         padding: 0,
       };
+      if (hostParams?.claudeRefreshInterval === null) {
+        delete nextStatusLine.refreshInterval;
+      } else if (typeof hostParams?.claudeRefreshInterval === 'number') {
+        nextStatusLine.refreshInterval = hostParams.claudeRefreshInterval;
+      }
+      if (typeof hostParams?.claudeHideVimModeIndicator === 'boolean') {
+        nextStatusLine.hideVimModeIndicator = hostParams.claudeHideVimModeIndicator;
+      }
       draft.statusLine = nextStatusLine;
+
+      if (config) {
+        if (configUsesSkillsWidget(config)) {
+          applyManagedClaudeHooksToDraft(draft, spec.shellCommand);
+        } else if (syncHooks) {
+          stripManagedClaudeHooksFromDraft(draft);
+        }
+      }
     },
     { dryRun, backup: true },
   );
@@ -618,7 +1511,12 @@ function installClaude(
   };
 }
 
-function installAgy(configPath: string, spec: CommandSpec, dryRun: boolean): InstallActionResult {
+function installAgy(
+  configPath: string,
+  spec: CommandSpec,
+  dryRun: boolean,
+  hostParams?: HostStatuslineParams,
+): InstallActionResult {
   const warnings: string[] = [];
   const updateResult = updateJsonFile(
     configPath,
@@ -640,9 +1538,11 @@ function installAgy(configPath: string, spec: CommandSpec, dryRun: boolean): Ins
       }
 
       const stackWithDefault =
-        existing && typeof existing.stack_with_default === 'boolean'
-          ? existing.stack_with_default
-          : false;
+        typeof hostParams?.agyStackWithDefault === 'boolean'
+          ? hostParams.agyStackWithDefault
+          : existing && typeof existing.stack_with_default === 'boolean'
+            ? existing.stack_with_default
+            : false;
 
       draft.statusLine = {
         ...(existing ?? {}),
@@ -676,7 +1576,26 @@ function installAgy(configPath: string, spec: CommandSpec, dryRun: boolean): Ins
   };
 }
 
-function installGrok(configPath: string, spec: CommandSpec, dryRun: boolean): InstallActionResult {
+function installGrok(
+  configPath: string,
+  spec: CommandSpec,
+  dryRun: boolean,
+  hostParams?: HostStatuslineParams,
+): InstallActionResult {
+  const validationError = validateHostParamsForHarness('grok', hostParams);
+  if (validationError) {
+    return {
+      harnessId: 'grok',
+      action: 'install',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: validationError,
+    };
+  }
+
   const warnings: string[] = [];
   const updateResult = updateTomlFile(
     configPath,
@@ -695,11 +1614,13 @@ function installGrok(configPath: string, spec: CommandSpec, dryRun: boolean): In
       }
 
       const refreshInterval =
-        typeof existing?.refresh_interval === 'number' &&
-        Number.isFinite(existing.refresh_interval) &&
-        existing.refresh_interval > 0
-          ? existing.refresh_interval
-          : 300;
+        typeof hostParams?.grokRefreshInterval === 'number'
+          ? hostParams.grokRefreshInterval
+          : typeof existing?.refresh_interval === 'number' &&
+              Number.isFinite(existing.refresh_interval) &&
+              existing.refresh_interval > 0
+            ? existing.refresh_interval
+            : 300;
 
       return upsertTomlTableKeys(raw, ['ui', 'status_line'], {
         type: 'command',
@@ -736,6 +1657,7 @@ function installCodex(
   spec: CommandSpec,
   codexMode: 'mcp' | 'legacy',
   dryRun: boolean,
+  config?: StatuslineConfig,
 ): InstallActionResult {
   const warnings: string[] = [];
   const updateResult = updateTomlFile(
@@ -753,8 +1675,9 @@ function installCodex(
       }
 
       if (codexMode === 'legacy') {
+        const legacyItems = deriveCodexLegacyItems(config);
         return upsertTomlTableKeys(raw, ['tui'], {
-          status_line: [...DEFAULT_CODEX_LEGACY_ITEMS],
+          status_line: legacyItems,
           status_line_use_colors: true,
           status_line_provider: 'default',
         });
@@ -808,7 +1731,9 @@ function uninstallJsonHarness(
 ): InstallActionResult {
   const displayName = HARNESS_INSTALL_METADATA[harnessId].displayName;
   const readResult = readJsonFile(configPath);
-  if (!readResult.exists || readResult.data.statusLine === undefined) {
+  const hasManagedHooks = harnessId === 'claude' && hasManagedClaudeHooksInData(readResult.data);
+
+  if (!readResult.exists || (readResult.data.statusLine === undefined && !hasManagedHooks)) {
     return {
       harnessId,
       action: 'uninstall',
@@ -869,7 +1794,12 @@ function uninstallJsonHarness(
   const updateResult = updateJsonFile(
     configPath,
     (draft) => {
-      delete draft.statusLine;
+      if (draft.statusLine !== undefined) {
+        delete draft.statusLine;
+      }
+      if (harnessId === 'claude') {
+        stripManagedClaudeHooksFromDraft(draft);
+      }
     },
     { dryRun, backup: true },
   );
@@ -1034,9 +1964,15 @@ function uninstallCodex(
 
   const hasLegacyPreset =
     Array.isArray(tui?.status_line) &&
+    tui.status_line.length > 0 &&
     (codexMode === 'legacy' ||
       (deepEqual(tui.status_line, [...DEFAULT_CODEX_LEGACY_ITEMS]) &&
-        tui.status_line_use_colors === true));
+        tui.status_line_use_colors === true) ||
+      (tui.status_line_use_colors === true &&
+        provider === 'default' &&
+        tui.status_line.every(
+          (item): item is string => typeof item === 'string' && KNOWN_CODEX_LEGACY_ITEMS.has(item),
+        )));
 
   if (!hasOurServer && !providerPointsToUs && !hasLegacyPreset) {
     if (providerIsCustom && !force) {
@@ -1153,19 +2089,29 @@ export async function applyInstall(
   const dryRun = options.dryRun ?? false;
   const commandMode = options.commandMode ?? 'global';
   const codexMode = options.codexMode ?? 'mcp';
-  const configPath = getHarnessConfigPath(harnessId, { homeDir: options.homeDir });
+  const configPath = getHarnessConfigPath(harnessId, {
+    homeDir: options.homeDir,
+    env: options.env,
+  });
   const spec = resolveCommandSpec(commandMode, harnessId, options.localBinPath);
 
   try {
     switch (harnessId) {
       case 'claude':
-        return installClaude(configPath, spec, dryRun);
+        return installClaude(
+          configPath,
+          spec,
+          dryRun,
+          options.hostParams,
+          options.config,
+          options.syncHooks,
+        );
       case 'agy':
-        return installAgy(configPath, spec, dryRun);
+        return installAgy(configPath, spec, dryRun, options.hostParams);
       case 'grok':
-        return installGrok(configPath, spec, dryRun);
+        return installGrok(configPath, spec, dryRun, options.hostParams);
       case 'codex':
-        return installCodex(configPath, spec, codexMode, dryRun);
+        return installCodex(configPath, spec, codexMode, dryRun, options.config);
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1203,7 +2149,10 @@ export async function applyUninstall(
 ): Promise<InstallActionResult> {
   const dryRun = options.dryRun ?? false;
   const force = options.force ?? false;
-  const configPath = getHarnessConfigPath(harnessId, { homeDir: options.homeDir });
+  const configPath = getHarnessConfigPath(harnessId, {
+    homeDir: options.homeDir,
+    env: options.env,
+  });
 
   try {
     switch (harnessId) {
