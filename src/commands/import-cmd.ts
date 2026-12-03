@@ -1,13 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { expandHome, getCcstatuslineConfigPath, getConfigPath } from '../config/defaults.js';
-import { saveConfig } from '../config/store.js';
+import {
+  createDefaultConfig,
+  expandHome,
+  getCcstatuslineConfigPath,
+  getConfigPath,
+} from '../config/defaults.js';
+import type { StatuslineConfig } from '../config/schema.js';
+import { loadConfigSafe, saveConfig } from '../config/store.js';
 import {
   MAX_IMPORT_BYTES,
   SHARE_CODE_PREFIX,
+  extractCustomCommands,
   importConfigFromFile,
   importConfigFromText,
   isShareCode,
+  mergeImportedConfig,
   stripCustomCommands,
   type CustomCommandEntry,
   type DetectedImportFormat,
@@ -21,6 +29,7 @@ import { createSystemClipboard } from './clipboard.js';
 import { formatDiffForTerminal } from './install-cmd.js';
 
 export type ImportSource = ImportSourceFormat;
+export type ImportApplyMode = 'merge' | 'replace';
 
 const MAX_STDIN_BYTES = MAX_IMPORT_BYTES;
 
@@ -33,6 +42,7 @@ export interface ParsedImportArgs {
   clipboard: boolean;
   useStdin: boolean;
   targetPath?: string;
+  merge: boolean;
   allowCommands: boolean;
   stripCommands: boolean;
   dryRun: boolean;
@@ -48,6 +58,7 @@ export function parseImportArgs(argv: string[]): ParsedImportArgs {
     fromExplicit: false,
     clipboard: false,
     useStdin: false,
+    merge: false,
     allowCommands: false,
     stripCommands: false,
     dryRun: false,
@@ -73,6 +84,10 @@ export function parseImportArgs(argv: string[]): ParsedImportArgs {
     }
     if (token === '--force' || token === '-f') {
       result.force = true;
+      continue;
+    }
+    if (token === '--merge') {
+      result.merge = true;
       continue;
     }
     if (token === '--json') {
@@ -195,7 +210,7 @@ export function formatImportUsage(): string {
     'Usage: xstatusline import [source] [options]',
     '',
     'Import configuration from an xstatusline JSON file, xsl1: share code,',
-    'ccstatusline v1-v3 settings.json, stdin pipe (-), or the system clipboard.',
+    'ccstatusline v1-v4 settings.json, stdin pipe (-), or the system clipboard.',
     '',
     'Arguments:',
     '  [source]               File path, xsl1:... share code, or "-" to read from stdin',
@@ -206,6 +221,7 @@ export function formatImportUsage(): string {
     '  --code <xsl1:...>      Import directly from an xsl1: share code',
     '  -c, --clipboard        Read config JSON or share code from the system clipboard',
     '  --output, --config <f> Target xstatusline settings.json path',
+    '  --merge                Overlay only explicitly present fields into existing settings.json (preserves local settings & harness overrides; creates .bak backup)',
     '  --allow-commands       Trust and keep custom-command widgets during import',
     '  --strip-commands       Remove all custom-command widgets during import',
     '  --dry-run, -n          Preview imported config and diff without writing',
@@ -215,6 +231,7 @@ export function formatImportUsage(): string {
     '',
     'Examples:',
     '  xstatusline import ./my-statusline.json --dry-run',
+    '  xstatusline import ./theme-patch.json --merge --dry-run',
     '  xstatusline import "xsl1:..." --force',
     '  xstatusline import --clipboard --strip-commands',
     '  xstatusline export | xstatusline import - --dry-run',
@@ -281,6 +298,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
     return 1;
   }
 
+  const mode: ImportApplyMode = parsed.merge ? 'merge' : 'replace';
   const targetPath = parsed.targetPath
     ? path.resolve(expandHome(parsed.targetPath))
     : getConfigPath(env);
@@ -357,6 +375,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
         `${JSON.stringify(
           {
             ok: false,
+            mode,
             source: sourceLabel || undefined,
             sourcePath: resolvedSourcePath,
             error: msg,
@@ -371,11 +390,60 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
     return 1;
   }
 
-  let finalConfig = importResult.config;
+  const targetExists = fs.existsSync(targetPath);
+
+  let finalConfig: StatuslineConfig = importResult.config;
   let strippedCommands: CustomCommandEntry[] = [];
   let activeCommands: CustomCommandEntry[] = importResult.customCommands;
+  let updatedKeys: string[] | undefined;
 
-  if (parsed.stripCommands && importResult.customCommands.length > 0) {
+  if (parsed.merge) {
+    const loaded = loadConfigSafe({ configPath: targetPath, env });
+    if (loaded.exists && loaded.hasError) {
+      const detail = loaded.warnings.join('; ') || `Existing config at ${targetPath} is invalid.`;
+      const msg = `Cannot merge into invalid existing config at ${targetPath}: ${detail} Fix the file first or re-run without --merge (with --force) to replace it.`;
+      if (parsed.json) {
+        stderr(
+          `${JSON.stringify(
+            {
+              ok: false,
+              mode,
+              from: parsed.from,
+              detectedFormat: importResult.detectedFormat,
+              source: sourceLabel,
+              sourcePath: resolvedSourcePath,
+              targetPath,
+              error: msg,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        stderr(`${paint('Error:', ANSI.red, useColor)} ${escapeTerminalControls(msg)}\n`);
+      }
+      return 1;
+    }
+
+    const currentConfig = loaded.exists ? loaded.config : createDefaultConfig();
+    const baselineConfig = loaded.exists ? loaded.config : undefined;
+
+    let mergeInput: UnifiedImportResult = importResult;
+    if (parsed.stripCommands && importResult.customCommands.length > 0) {
+      const stripped = stripCustomCommands(importResult.config);
+      strippedCommands = stripped.removed;
+      mergeInput = {
+        ...importResult,
+        config: stripped.config,
+        customCommands: [],
+      };
+    }
+
+    const merged = mergeImportedConfig(currentConfig, mergeInput);
+    finalConfig = merged.config;
+    updatedKeys = merged.updatedKeys;
+    activeCommands = parsed.stripCommands ? [] : extractCustomCommands(finalConfig, baselineConfig);
+  } else if (parsed.stripCommands && importResult.customCommands.length > 0) {
     const stripped = stripCustomCommands(finalConfig);
     finalConfig = stripped.config;
     strippedCommands = stripped.removed;
@@ -392,11 +460,13 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
         `${JSON.stringify(
           {
             ok: false,
+            mode,
             from: parsed.from,
             detectedFormat: importResult.detectedFormat,
             source: sourceLabel,
             sourcePath: resolvedSourcePath,
             targetPath,
+            ...(updatedKeys !== undefined ? { updatedKeys } : {}),
             requiresCommandApproval: true,
             customCommands: activeCommands,
             warnings: importResult.warnings,
@@ -426,7 +496,6 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
     return 1;
   }
 
-  const targetExists = fs.existsSync(targetPath);
   let beforeContent = '';
   if (targetExists) {
     try {
@@ -438,6 +507,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
           `${JSON.stringify(
             {
               ok: false,
+              mode,
               source: sourceLabel,
               sourcePath: resolvedSourcePath,
               targetPath,
@@ -456,13 +526,14 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
   const afterContent = `${JSON.stringify(finalConfig, null, 2)}\n`;
   const diff = formatUnifiedDiff(beforeContent, afterContent, targetPath);
 
-  if (targetExists && !parsed.dryRun && !parsed.force) {
-    const msg = `Target config already exists at ${targetPath}. Pass --force to overwrite (a .bak backup will be created) or --dry-run to preview.`;
+  if (targetExists && !parsed.dryRun && !parsed.force && !parsed.merge) {
+    const msg = `Target config already exists at ${targetPath}. Pass --force to overwrite (a .bak backup will be created), --merge to overlay into it, or --dry-run to preview.`;
     if (parsed.json) {
       stderr(
         `${JSON.stringify(
           {
             ok: false,
+            mode,
             from: parsed.from,
             detectedFormat: importResult.detectedFormat,
             source: sourceLabel,
@@ -497,6 +568,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
           `${JSON.stringify(
             {
               ok: false,
+              mode,
               source: sourceLabel,
               sourcePath: resolvedSourcePath,
               targetPath,
@@ -518,6 +590,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
       `${JSON.stringify(
         {
           ok: true,
+          mode,
           from: parsed.from,
           detectedFormat: importResult.detectedFormat,
           dryRun: parsed.dryRun,
@@ -528,6 +601,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
           sourceVersion: importResult.sourceVersion,
           mappedWidgets: importResult.mappedWidgets,
           skippedWidgets: importResult.skippedWidgets,
+          ...(updatedKeys !== undefined ? { updatedKeys } : {}),
           customCommands: activeCommands,
           strippedCommands,
           requiresCommandApproval,
@@ -543,11 +617,21 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
 
   const formatLabel = formatDetectedLabel(importResult.detectedFormat);
   const statusHeading = parsed.dryRun
-    ? paint(`Dry-run preview: ${formatLabel} import`, ANSI.cyan, useColor)
-    : paint(`Imported ${formatLabel} configuration`, ANSI.green, useColor);
+    ? paint(`Dry-run preview: ${formatLabel} import (${mode})`, ANSI.cyan, useColor)
+    : parsed.merge
+      ? paint(`Merged ${formatLabel} configuration`, ANSI.green, useColor)
+      : paint(`Imported ${formatLabel} configuration`, ANSI.green, useColor);
+
+  const modeSummary =
+    parsed.merge && updatedKeys
+      ? updatedKeys.length > 0
+        ? `merge (updated: ${updatedKeys.join(', ')})`
+        : 'merge (no overlaid keys)'
+      : 'replace';
 
   const lines: string[] = [
     `${paint('●', parsed.dryRun ? ANSI.cyan : ANSI.green, useColor)} ${statusHeading}`,
+    `  ${paint('Mode   :', ANSI.dim, useColor)} ${modeSummary}`,
     `  ${paint('Source :', ANSI.dim, useColor)} ${sourceLabel} (${formatLabel}, v${importResult.sourceVersion})`,
     `  ${paint('Target :', ANSI.dim, useColor)} ${targetPath}`,
     `  ${paint('Widgets:', ANSI.dim, useColor)} ${importResult.mappedWidgets} mapped, ${importResult.skippedWidgets} skipped (${finalConfig.lines.length} line${finalConfig.lines.length === 1 ? '' : 's'})`,
@@ -600,7 +684,7 @@ export async function runImportCommand(argv: string[], io: CommandIO = {}): Prom
       if (requiresCommandApproval) {
         extraFlags.push('`--allow-commands` or `--strip-commands`');
       }
-      if (targetExists) {
+      if (targetExists && !parsed.merge) {
         extraFlags.push('`--force`');
       }
       const flagsHint = extraFlags.length > 0 ? ` (with ${extraFlags.join(' and ')})` : '';

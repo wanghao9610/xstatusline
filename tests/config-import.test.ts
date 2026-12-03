@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import {
+  CCSTATUSLINE_WIDGET_TYPES,
   importCcstatuslineFromFile,
   importCcstatuslineObject,
 } from '../src/config/import-ccstatusline.js';
@@ -148,9 +149,7 @@ describe('importCcstatuslineObject', () => {
     expect(result.sourceVersion).toBe(3);
     expect(result.mappedWidgets).toBe(9);
     expect(result.skippedWidgets).toBe(0);
-    expect(result.warnings).toEqual([
-      'Mapped ccstatusline widget "block-timer" to "rate-limit-5h" with showReset enabled.',
-    ]);
+    expect(result.warnings).toEqual([]);
 
     expect(result.config.colorLevel).toBe('truecolor');
     expect(result.config.flexMode).toBe('full-until-compact');
@@ -168,8 +167,9 @@ describe('importCcstatuslineObject', () => {
     expect(result.config.lines[0]![1]!.type).toBe('context-usable');
     expect(result.config.lines[0]![3]).toMatchObject({
       id: 'd',
-      type: 'rate-limit-5h',
-      showReset: true,
+      type: 'quota-timer',
+      window: '5h',
+      metric: 'elapsed',
     });
     expect(result.config.lines[1]![0]).toMatchObject({
       id: 'f',
@@ -303,11 +303,15 @@ describe('importCcstatuslineObject', () => {
     expect(widgets[4]!.type).toBe('cache-timer');
     expect(widgets[5]!.type).toBe('rate-limit-5h');
     expect(widgets[6]!.type).toBe('rate-limit-weekly');
-    expect(widgets[7]).toMatchObject({ type: 'rate-limit-5h', showReset: true, showPace: true });
+    expect(widgets[7]).toMatchObject({
+      type: 'quota-timer',
+      window: '5h',
+      metric: 'reset',
+    });
     expect(widgets[8]).toMatchObject({
-      type: 'rate-limit-weekly',
-      showReset: true,
-      showPace: true,
+      type: 'quota-timer',
+      window: 'weekly',
+      metric: 'limit-eta',
     });
     expect(widgets[9]!.type).toBe('output-style');
     expect(widgets[10]!.type).toBe('pr-status');
@@ -321,6 +325,299 @@ describe('importCcstatuslineObject', () => {
     expect(widgets[18]!.type).toBe('tool-confirmation');
     expect(widgets[19]!.type).toBe('effort');
     expect(widgets[20]!.type).toBe('effort');
+  });
+
+  it('maps ALL 103+ ccstatusline v1-v4 widget types with zero skipped widgets and valid Zod schema', () => {
+    const expectedFoldedMappings: Array<[string, Record<string, unknown>]> = [
+      // Direct native mappings
+      ['model', { type: 'model' }],
+      ['output-style', { type: 'output-style' }],
+      ['git-branch', { type: 'git-branch' }],
+      ['git-changes', { type: 'git-changes' }],
+      ['git-root-dir', { type: 'git-root-dir' }],
+      ['git-review', { type: 'pr-status' }],
+      ['git-pr', { type: 'pr-status' }],
+      ['git-ci-status', { type: 'git-ci-status' }],
+      ['git-worktree', { type: 'git-worktree' }],
+      ['git-sha', { type: 'git-sha' }],
+      ['git-origin-owner-repo', { type: 'git-remote' }],
+      ['current-working-dir', { type: 'cwd' }],
+      ['tokens-input', { type: 'tokens-input' }],
+      ['tokens-output', { type: 'tokens-output' }],
+      ['tokens-cached', { type: 'tokens-cached' }],
+      ['tokens-total', { type: 'tokens-total' }],
+      ['cache-hit-rate', { type: 'cache-rate' }],
+      ['context-length', { type: 'context-length' }],
+      ['context-window', { type: 'context-window' }],
+      ['context-percentage', { type: 'context-percentage' }],
+      ['context-percentage-usable', { type: 'context-usable' }],
+      ['context-bar', { type: 'context-bar' }],
+      ['session-clock', { type: 'session-clock' }],
+      ['session-cost', { type: 'session-cost' }],
+      ['session-cost-rate', { type: 'cost-rate' }],
+      ['terminal-width', { type: 'terminal-width' }],
+      ['version', { type: 'version' }],
+      ['custom-text', { type: 'custom-text' }],
+      ['custom-command', { type: 'custom-command' }],
+      ['link', { type: 'link' }],
+      ['claude-session-id', { type: 'session-id' }],
+      ['claude-status', { type: 'claude-status' }],
+      ['sandbox-status', { type: 'sandbox' }],
+      ['session-name', { type: 'session-name' }],
+      ['free-memory', { type: 'free-memory' }],
+      ['session-usage', { type: 'rate-limit-5h' }],
+      ['weekly-usage', { type: 'rate-limit-weekly' }],
+      ['skills', { type: 'skills' }],
+      ['thinking-effort', { type: 'effort' }],
+      ['vim-mode', { type: 'vim-mode' }],
+      ['voice-status', { type: 'voice-status' }],
+      ['fast-mode', { type: 'fast-mode' }],
+      ['remote-control-status', { type: 'remote-control' }],
+      ['compaction-counter', { type: 'compaction-count' }],
+      ['cache-timer', { type: 'cache-timer' }],
+      ['cache-misses', { type: 'cache-misses' }],
+      ['last-cache-miss', { type: 'last-cache-miss' }],
+      ['separator', { type: 'separator' }],
+      ['flex-separator', { type: 'flex-separator' }],
+      // Option-folded split widgets
+      ['git-insertions', { type: 'git-changes', part: 'insertions' }],
+      ['git-deletions', { type: 'git-changes', part: 'deletions' }],
+      ['git-staged', { type: 'git-changes', part: 'staged' }],
+      ['git-staged-files', { type: 'git-changes', part: 'staged' }],
+      ['git-unstaged', { type: 'git-changes', part: 'unstaged' }],
+      ['git-unstaged-files', { type: 'git-changes', part: 'unstaged' }],
+      ['git-untracked', { type: 'git-changes', part: 'untracked' }],
+      ['git-untracked-files', { type: 'git-changes', part: 'untracked' }],
+      ['git-clean-status', { type: 'git-changes', part: 'status', showClean: true }],
+      ['git-status', { type: 'git-changes', part: 'status' }],
+      ['git-ahead-behind', { type: 'git-changes', part: 'ahead-behind' }],
+      ['git-conflicts', { type: 'git-changes', part: 'conflicts' }],
+      ['git-origin-owner', { type: 'git-remote', format: 'owner' }],
+      ['git-origin-repo', { type: 'git-remote', format: 'repo' }],
+      ['git-upstream-owner', { type: 'git-fork', mode: 'upstream-owner' }],
+      ['git-upstream-repo', { type: 'git-fork', mode: 'upstream-repo' }],
+      ['git-upstream-owner-repo', { type: 'git-fork', mode: 'upstream-owner/repo' }],
+      ['git-is-fork', { type: 'git-fork', mode: 'badge' }],
+      ['jj-bookmarks', { type: 'git-branch' }],
+      ['jj-workspace', { type: 'git-worktree' }],
+      ['jj-root-dir', { type: 'git-root-dir' }],
+      ['jj-changes', { type: 'git-changes' }],
+      ['jj-insertions', { type: 'git-changes', part: 'insertions' }],
+      ['jj-deletions', { type: 'git-changes', part: 'deletions' }],
+      ['jj-revision', { type: 'vcs-revision' }],
+      ['jj-description', { type: 'vcs-revision', showDescription: true }],
+      ['cache-read', { type: 'cache-io', mode: 'read' }],
+      ['cache-write', { type: 'cache-io', mode: 'write' }],
+      ['cache-miss-tokens', { type: 'cache-misses', mode: 'tokens' }],
+      ['cache-if-cold', { type: 'cache-misses', mode: 'if-cold' }],
+      ['input-speed', { type: 'token-speed', mode: 'input' }],
+      ['output-speed', { type: 'token-speed', mode: 'output' }],
+      ['total-speed', { type: 'token-speed', mode: 'total' }],
+      ['custom-symbol', { type: 'custom-text', text: '★' }],
+      ['claude-account-email', { type: 'account', showEmail: true, showPlan: false }],
+      ['block-timer', { type: 'quota-timer', window: '5h', metric: 'elapsed' }],
+      ['reset-timer', { type: 'quota-timer', window: '5h', metric: 'reset' }],
+      ['block-reset-timer', { type: 'quota-timer', window: '5h', metric: 'reset' }],
+      ['block-forecast', { type: 'quota-timer', window: '5h', metric: 'forecast' }],
+      ['block-limit-timer', { type: 'quota-timer', window: '5h', metric: 'limit-eta' }],
+      ['weekly-reset-timer', { type: 'quota-timer', window: 'weekly', metric: 'reset' }],
+      ['weekly-limit-timer', { type: 'quota-timer', window: 'weekly', metric: 'limit-eta' }],
+      ['fable-weekly-limit-timer', { type: 'quota-timer', window: 'fable', metric: 'limit-eta' }],
+      ['weekly-sonnet-usage', { type: 'model-quota', bucket: 'sonnet' }],
+      ['weekly-opus-usage', { type: 'model-quota', bucket: 'opus' }],
+      ['fable-weekly-usage', { type: 'model-quota', bucket: 'fable' }],
+      ['spend-limit-usage', { type: 'spend-limit', mode: 'usage' }],
+      ['spend-limit-amount', { type: 'spend-limit', mode: 'amount' }],
+      ['extra-usage-utilization', { type: 'extra-usage', metric: 'utilization' }],
+      ['extra-usage-remaining', { type: 'extra-usage', metric: 'remaining' }],
+      ['extra-usage-used', { type: 'extra-usage', metric: 'used' }],
+      ['extra-usage-limit', { type: 'extra-usage', metric: 'limit' }],
+      ['extra-usage-today', { type: 'extra-usage', metric: 'today' }],
+      ['extra-usage-daily-budget', { type: 'extra-usage', metric: 'daily-budget' }],
+      ['worktree-mode', { type: 'git-worktree', mode: 'mode' }],
+      ['worktree-name', { type: 'git-worktree', mode: 'name' }],
+      ['worktree-branch', { type: 'git-worktree', mode: 'branch' }],
+      ['worktree-original-branch', { type: 'git-worktree', mode: 'original-branch' }],
+    ];
+
+    expect(expectedFoldedMappings.length).toBeGreaterThanOrEqual(103);
+    expect(CCSTATUSLINE_WIDGET_TYPES.length).toBeGreaterThanOrEqual(103);
+
+    const rawWidgets = expectedFoldedMappings.map(([type], idx) => ({
+      id: `w-${idx + 1}`,
+      type,
+      ...(type === 'custom-symbol' ? { customSymbol: '★' } : {}),
+    }));
+
+    const result = importCcstatuslineObject({
+      version: 4,
+      lines: [rawWidgets],
+    });
+
+    expect(result.sourceVersion).toBe(4);
+    expect(result.skippedWidgets).toBe(0);
+    expect(result.mappedWidgets).toBe(expectedFoldedMappings.length);
+    expect(result.warnings).toEqual([]);
+    expect(StatuslineConfigSchema.safeParse(result.config).success).toBe(true);
+
+    const mappedLine = result.config.lines[0]!;
+    expect(mappedLine).toHaveLength(expectedFoldedMappings.length);
+    for (let i = 0; i < expectedFoldedMappings.length; i += 1) {
+      const [, expectedProps] = expectedFoldedMappings[i]!;
+      expect(mappedLine[i]).toMatchObject(expectedProps);
+    }
+
+    // Also verify every entry exported in CCSTATUSLINE_WIDGET_TYPES maps cleanly with zero skips
+    const fullExported = importCcstatuslineObject({
+      version: 4,
+      lines: [CCSTATUSLINE_WIDGET_TYPES.map((type) => ({ type }))],
+    });
+    expect(fullExported.skippedWidgets).toBe(0);
+    expect(fullExported.mappedWidgets).toBe(CCSTATUSLINE_WIDGET_TYPES.length);
+    expect(StatuslineConfigSchema.safeParse(fullExported.config).success).toBe(true);
+  });
+
+  it('imports ccstatusline v4 settings: minimalistMode, numberFormat, paddingSide, inheritSeparatorColors, cache TTLs, dim parens, excludeFromAutoAlign, gradients, metadata, and 4 new themes', () => {
+    const v4 = {
+      version: 4,
+      colorLevel: 3,
+      minimalistMode: true,
+      defaultPaddingSide: 'left',
+      inheritSeparatorColors: true,
+      overrideForegroundColor: 'gradient:aurora',
+      numberFormat: {
+        token: { style: 'compact', decimals: 1 },
+        cost: { style: 'precise', decimals: 3 },
+        percent: 'whole',
+      },
+      gitCacheTtlSeconds: 15,
+      customCommandCacheTtlSeconds: 30,
+      terminalWidthCacheTtlSeconds: 5,
+      powerline: {
+        enabled: true,
+        autoAlign: true,
+        theme: 'onedark',
+      },
+      lines: [
+        [
+          {
+            id: 'm1',
+            type: 'model',
+            color: 'gradient:atlas',
+            dim: 'parens',
+            excludeFromAutoAlign: true,
+            metadata: { label: 'LLM' },
+          },
+          {
+            id: 't1',
+            type: 'tokens-total',
+            color: 'gradient:hex:ff0000-hex:00ff00',
+            numberFormat: { style: 'whole' },
+          },
+          {
+            id: 'l1',
+            type: 'link',
+            color: 'gradient:hex:38bdf8,#f472b6',
+            metadata: { url: 'https://docs.anthropic.com', text: 'Docs' },
+          },
+          {
+            id: 's1',
+            type: 'custom-symbol',
+            customSymbol: '⚡',
+          },
+        ],
+      ],
+    };
+
+    const result = importCcstatuslineObject(v4);
+
+    expect(result.sourceVersion).toBe(4);
+    expect(result.skippedWidgets).toBe(0);
+    expect(result.warnings).toEqual([]);
+    expect(StatuslineConfigSchema.safeParse(result.config).success).toBe(true);
+
+    expect(result.config.minimalistMode).toBe(true);
+    expect(result.config.defaultPaddingSide).toBe('left');
+    expect(result.config.inheritSeparatorColors).toBe(true);
+    expect(result.config.globalFg).toBe('gradient:aurora');
+    expect(result.config.theme).toBe('one-dark');
+    expect(result.config.numberFormat).toEqual({
+      token: { style: 'compact', decimals: 1 },
+      cost: { style: 'precise', decimals: 3 },
+      percent: { style: 'whole' },
+    });
+    expect(result.config.cache).toEqual({
+      gitTtlSeconds: 15,
+      customCommandTtlSeconds: 30,
+      terminalWidthTtlSeconds: 5,
+    });
+
+    expect(result.presentTopLevelKeys).toEqual(
+      expect.arrayContaining([
+        'colorLevel',
+        'minimalistMode',
+        'defaultPaddingSide',
+        'inheritSeparatorColors',
+        'globalFg',
+        'numberFormat',
+        'cache',
+        'powerline',
+        'theme',
+        'lines',
+      ]),
+    );
+    expect(result.presentTopLevelKeys).not.toContain('defaultSeparator');
+    expect(result.presentTopLevelKeys).not.toContain('flexMode');
+    expect(result.presentNestedKeys?.powerline).toEqual(['enabled', 'autoAlign']);
+
+    const line = result.config.lines[0]!;
+    expect(line[0]).toMatchObject({
+      id: 'm1',
+      type: 'model',
+      fg: 'gradient:atlas',
+      dim: 'parens',
+      excludeFromAutoAlign: true,
+      label: 'LLM',
+    });
+    expect(line[1]).toMatchObject({
+      id: 't1',
+      type: 'tokens-total',
+      fg: 'gradient:#ff0000-#00ff00',
+      numberFormat: { style: 'whole' },
+    });
+    expect(line[2]).toMatchObject({
+      id: 'l1',
+      type: 'link',
+      fg: 'gradient:hex:38bdf8,#f472b6',
+      url: 'https://docs.anthropic.com',
+      text: 'Docs',
+    });
+    expect(line[3]).toMatchObject({
+      id: 's1',
+      type: 'custom-text',
+      text: '⚡',
+    });
+
+    // Verify all 4 new themes map cleanly
+    const themeCases: Array<[string, string]> = [
+      ['monokai', 'monokai'],
+      ['solarized', 'solarized'],
+      ['solarized-dark', 'solarized'],
+      ['onedark', 'one-dark'],
+      ['one-dark', 'one-dark'],
+      ['nord-aurora', 'nord-aurora'],
+    ];
+    for (const [inputTheme, expectedTheme] of themeCases) {
+      const themed = importCcstatuslineObject({
+        version: 4,
+        powerline: { theme: inputTheme },
+        lines: [[{ type: 'model' }]],
+      });
+      expect(themed.config.theme).toBe(expectedTheme);
+      expect(themed.warnings).toEqual([]);
+      // Only theme was inside powerline -> `powerline` itself is NOT flagged as present for merge
+      expect(themed.presentTopLevelKeys).toEqual(['theme', 'lines']);
+    }
   });
 });
 
@@ -594,7 +891,7 @@ describe('import-cmd CLI handler', () => {
     expect(fs.existsSync(jsonOut.backupPath!)).toBe(true);
     expect(jsonOut.mappedWidgets).toBe(2);
     expect(jsonOut.skippedWidgets).toBe(1);
-    expect(jsonOut.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(jsonOut.warnings).toEqual([expect.stringContaining('mystery-widget')]);
   });
 
   it('guards against Object.prototype keys, dangerous metadata keys, and non-regular/oversized ccstatusline files', () => {

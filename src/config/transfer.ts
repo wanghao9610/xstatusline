@@ -1,12 +1,24 @@
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { HARNESS_IDS, type HarnessId } from '../core/types.js';
+import { POWERLINE_GLYPHS } from '../render/themes.js';
 import { expandHome } from './defaults.js';
-import { importCcstatuslineObject } from './import-ccstatusline.js';
 import {
+  CCSTATUSLINE_EXCLUSIVE_WIDGET_TYPES,
+  CCSTATUSLINE_WIDGET_TYPES,
+  importCcstatuslineObject,
+  type PresentNestedKeys,
+} from './import-ccstatusline.js';
+import {
+  NUMBER_FORMAT_KINDS,
   StatuslineConfigSchema,
   WIDGET_TYPES,
+  type CacheSettings,
+  type CodexRenderOptions,
+  type GlobalNumberFormat,
+  type HarnessOverrideConfig,
   type LineConfig,
+  type PowerlineConfig,
   type StatuslineConfig,
 } from './schema.js';
 import {
@@ -56,10 +68,23 @@ export interface UnifiedImportResult {
   skippedWidgets: number;
   warnings: string[];
   customCommands: CustomCommandEntry[];
+  /** Canonical top-level `StatuslineConfig` keys explicitly present in the raw import payload. */
+  presentTopLevelKeys?: string[];
+  /** Nested object keys explicitly present in the raw import payload for granular merge overlays. */
+  presentNestedKeys?: PresentNestedKeys;
+}
+
+export type ParsedImportResult = UnifiedImportResult;
+
+export interface MergeImportResult {
+  config: StatuslineConfig;
+  updatedKeys: string[];
 }
 
 const NATIVE_CONFIG_KEYS = new Set<string>(Object.keys(StatuslineConfigSchema.shape));
 const NATIVE_WIDGET_TYPES = new Set<string>(WIDGET_TYPES);
+const KNOWN_CC_WIDGET_TYPES = new Set<string>(CCSTATUSLINE_WIDGET_TYPES);
+const NATIVE_NUMBER_FORMAT_KIND_SET = new Set<string>(NUMBER_FORMAT_KINDS);
 
 const NATIVE_EXCLUSIVE_TOP_KEYS = new Set<string>([
   'theme',
@@ -67,44 +92,64 @@ const NATIVE_EXCLUSIVE_TOP_KEYS = new Set<string>([
   'truncateMode',
   'globalFg',
   'globalBg',
+  'cache',
   'maxLines',
   'codex',
   'overrides',
 ]);
 
-const CC_LEGACY_COLOR_LEVELS = new Set<string>(['basic', 'ansi256', '24bit', '0', '1', '2', '3']);
-
-const CC_EXCLUSIVE_WIDGET_TYPES = new Set<string>([
-  'context-percentage-usable',
-  'output-speed',
-  'input-speed',
-  'total-speed',
-  'cache-hit-rate',
-  'session-cost-rate',
-  'block-timer',
-  'block-reset-timer',
-  'block-limit-timer',
-  'session-usage',
-  'five-hour-usage',
-  'weekly-usage',
-  'seven-day-usage',
-  'weekly-reset-timer',
-  'weekly-limit-timer',
-  'current-working-dir',
-  'git-origin-owner-repo',
-  'git-pr',
-  'sandbox-status',
-  'thinking-effort',
-  'model-effort',
+const CC_EXCLUSIVE_TOP_KEYS = new Set<string>([
+  'overrideForegroundColor',
+  'overrideBackgroundColor',
+  'gitCacheTtlSeconds',
+  'customCommandCacheTtlSeconds',
+  'terminalWidthCacheTtlSeconds',
 ]);
+
+const CC_LEGACY_COLOR_LEVELS = new Set<string>(['basic', 'ansi256', '24bit', '0', '1', '2', '3']);
 
 const CC_EXCLUSIVE_WIDGET_KEYS = new Set<string>([
   'color',
   'backgroundColor',
   'customText',
+  'customSymbol',
   'commandPath',
   'timeout',
 ]);
+
+const SCALAR_TOP_LEVEL_KEYS = [
+  'theme',
+  'colorLevel',
+  'iconStyle',
+  'defaultSeparator',
+  'defaultPadding',
+  'defaultPaddingSide',
+  'flexMode',
+  'truncateMode',
+  'globalBold',
+  'globalFg',
+  'globalBg',
+  'minimalistMode',
+  'inheritSeparatorColors',
+  'maxLines',
+] as const;
+
+const SCALAR_OVERRIDE_KEYS = [
+  'theme',
+  'colorLevel',
+  'iconStyle',
+  'defaultSeparator',
+  'defaultPadding',
+  'defaultPaddingSide',
+  'flexMode',
+  'truncateMode',
+  'globalBold',
+  'globalFg',
+  'globalBg',
+  'minimalistMode',
+  'inheritSeparatorColors',
+  'maxLines',
+] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -126,9 +171,44 @@ function countConfigWidgets(config: StatuslineConfig): number {
   return total;
 }
 
+function collectPresentNestedKeys(safeRaw: Record<string, unknown>): PresentNestedKeys {
+  const nested: PresentNestedKeys = {};
+
+  if (isPlainObject(safeRaw.powerline)) {
+    nested.powerline = Object.keys(safeRaw.powerline);
+  }
+  if (isPlainObject(safeRaw.codex)) {
+    nested.codex = Object.keys(safeRaw.codex);
+  }
+  if (isPlainObject(safeRaw.numberFormat)) {
+    nested.numberFormat = Object.keys(safeRaw.numberFormat).filter((k) =>
+      NATIVE_NUMBER_FORMAT_KIND_SET.has(k),
+    );
+  }
+  if (isPlainObject(safeRaw.cache)) {
+    nested.cache = Object.keys(safeRaw.cache);
+  }
+  if (isPlainObject(safeRaw.overrides)) {
+    const overrideKeys: Record<string, string[]> = {};
+    for (const harnessId of HARNESS_IDS) {
+      const harnessRaw = safeRaw.overrides[harnessId];
+      if (isPlainObject(harnessRaw)) {
+        overrideKeys[harnessId] = Object.keys(harnessRaw);
+      }
+    }
+    if (Object.keys(overrideKeys).length > 0) {
+      nested.overrides = overrideKeys;
+    }
+  }
+
+  return nested;
+}
+
 function validateNativeConfigObject(raw: Record<string, unknown>): {
   config: StatuslineConfig;
   warnings: string[];
+  presentTopLevelKeys: string[];
+  presentNestedKeys: PresentNestedKeys;
 } {
   const safeRaw = sanitizeUntrustedRecord(raw);
   const rawKeys = Object.keys(safeRaw);
@@ -157,7 +237,10 @@ function validateNativeConfigObject(raw: Record<string, unknown>): {
     throw new Error(`Invalid xstatusline config: ${issueSummary}`);
   }
 
-  return { config: validated.data, warnings };
+  const presentTopLevelKeys = knownKeys.filter((key) => key !== 'version');
+  const presentNestedKeys = collectPresentNestedKeys(safeRaw);
+
+  return { config: validated.data, warnings, presentTopLevelKeys, presentNestedKeys };
 }
 
 /**
@@ -185,6 +268,8 @@ export function encodeShareCode(config: StatuslineConfig): string {
 export function decodeShareCode(raw: string): {
   config: StatuslineConfig;
   warnings: string[];
+  presentTopLevelKeys: string[];
+  presentNestedKeys: PresentNestedKeys;
 } {
   const rawBytes = Buffer.byteLength(raw, 'utf8');
   if (rawBytes > MAX_SHARE_CODE_BYTES * 2) {
@@ -297,6 +382,40 @@ export function findCustomCommands(config: StatuslineConfig): CustomCommandEntry
 }
 
 /**
+ * Extract `custom-command` widgets from `config`.
+ * When `baseline` is provided (e.g. during `--merge`), returns only commands that are newly
+ * introduced or added beyond what `baseline` already contained in each `(scope, command)` bucket.
+ */
+export function extractCustomCommands(
+  config: StatuslineConfig,
+  baseline?: StatuslineConfig,
+): CustomCommandEntry[] {
+  const currentEntries = findCustomCommands(config);
+  if (!baseline) {
+    return currentEntries;
+  }
+
+  const baselineCounts = new Map<string, number>();
+  for (const entry of findCustomCommands(baseline)) {
+    const key = `${entry.scope}\0${entry.command}`;
+    baselineCounts.set(key, (baselineCounts.get(key) ?? 0) + 1);
+  }
+
+  const introduced: CustomCommandEntry[] = [];
+  for (const entry of currentEntries) {
+    const key = `${entry.scope}\0${entry.command}`;
+    const existing = baselineCounts.get(key) ?? 0;
+    if (existing > 0) {
+      baselineCounts.set(key, existing - 1);
+    } else {
+      introduced.push(entry);
+    }
+  }
+
+  return introduced;
+}
+
+/**
  * Return an immutable deep-cloned config with all `custom-command` widgets removed
  * from both global lines and harness overrides. Any previously non-empty line that
  * becomes empty after removal is also dropped.
@@ -367,10 +486,278 @@ export function exportConfig(
   };
 }
 
-function hasCcstatuslineWidgetSignals(lines: unknown): boolean {
+function mergeGlobalNumberFormatValues(
+  base: GlobalNumberFormat | undefined,
+  incoming: GlobalNumberFormat | undefined,
+  presentKinds?: string[],
+): GlobalNumberFormat | undefined {
+  if (!incoming) {
+    return base ? structuredClone(base) : undefined;
+  }
+  const merged: GlobalNumberFormat = base ? structuredClone(base) : {};
+  const allowedKinds = presentKinds ? new Set(presentKinds) : null;
+
+  for (const kind of NUMBER_FORMAT_KINDS) {
+    if (allowedKinds && !allowedKinds.has(kind)) {
+      continue;
+    }
+    const incomingEntry = incoming[kind];
+    if (incomingEntry) {
+      merged[kind] = {
+        ...merged[kind],
+        ...structuredClone(incomingEntry),
+      };
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeCacheValues(
+  base: CacheSettings | undefined,
+  incoming: CacheSettings | undefined,
+  presentKeys?: string[],
+): CacheSettings | undefined {
+  if (!incoming) {
+    return base ? structuredClone(base) : undefined;
+  }
+  const merged: CacheSettings = base ? structuredClone(base) : {};
+  const allowed = presentKeys ? new Set(presentKeys) : null;
+
+  const keys: Array<keyof CacheSettings> = [
+    'gitTtlSeconds',
+    'customCommandTtlSeconds',
+    'terminalWidthTtlSeconds',
+  ];
+  for (const key of keys) {
+    if (allowed && !allowed.has(key)) continue;
+    if (incoming[key] !== undefined) {
+      merged[key] = incoming[key];
+    }
+  }
+
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergePowerlineValues(
+  base: PowerlineConfig,
+  incoming: PowerlineConfig,
+  presentKeys?: string[],
+): PowerlineConfig {
+  const merged: PowerlineConfig = structuredClone(base);
+  const allowed = presentKeys && presentKeys.length > 0 ? new Set(presentKeys) : null;
+
+  const keys: Array<keyof PowerlineConfig> = [
+    'enabled',
+    'style',
+    'startCap',
+    'endCap',
+    'autoAlign',
+    'continueThemeAcrossLines',
+  ];
+  for (const key of keys) {
+    if (allowed && !allowed.has(key)) continue;
+    const val = incoming[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+    }
+  }
+
+  // When style switches without explicit cap overrides, follow the new style's default caps
+  // if the existing config still used the previous style's default caps.
+  if (merged.style !== base.style) {
+    const prevGlyphs = POWERLINE_GLYPHS[base.style];
+    const nextGlyphs = POWERLINE_GLYPHS[merged.style];
+    if ((!allowed || !allowed.has('startCap')) && base.startCap === prevGlyphs.startCap) {
+      merged.startCap = nextGlyphs.startCap;
+    }
+    if ((!allowed || !allowed.has('endCap')) && base.endCap === prevGlyphs.endCap) {
+      merged.endCap = nextGlyphs.endCap;
+    }
+  }
+
+  return merged;
+}
+
+function mergeCodexValues(
+  base: CodexRenderOptions | undefined,
+  incoming: CodexRenderOptions | undefined,
+  presentKeys?: string[],
+): CodexRenderOptions | undefined {
+  if (!incoming) {
+    return base ? structuredClone(base) : undefined;
+  }
+  if (!base) {
+    return structuredClone(incoming);
+  }
+  const merged: CodexRenderOptions = structuredClone(base);
+  const allowed = presentKeys && presentKeys.length > 0 ? new Set(presentKeys) : null;
+
+  const keys: Array<keyof CodexRenderOptions> = ['mode', 'maxItems', 'compact'];
+  for (const key of keys) {
+    if (allowed && !allowed.has(key)) continue;
+    const val = incoming[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+    }
+  }
+
+  return merged;
+}
+
+function mergeSingleHarnessOverride(
+  base: HarnessOverrideConfig | undefined,
+  incoming: HarnessOverrideConfig,
+  presentFields?: string[],
+): HarnessOverrideConfig {
+  const merged: HarnessOverrideConfig = base ? structuredClone(base) : {};
+  const allowed = presentFields ? new Set(presentFields) : null;
+
+  for (const key of SCALAR_OVERRIDE_KEYS) {
+    if (allowed && !allowed.has(key)) continue;
+    const val = incoming[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+    }
+  }
+
+  if ((!allowed || allowed.has('powerline')) && incoming.powerline) {
+    merged.powerline = {
+      ...merged.powerline,
+      ...structuredClone(incoming.powerline),
+    };
+  }
+
+  if ((!allowed || allowed.has('codex')) && incoming.codex) {
+    merged.codex = {
+      ...merged.codex,
+      ...structuredClone(incoming.codex),
+    };
+  }
+
+  if ((!allowed || allowed.has('numberFormat')) && incoming.numberFormat) {
+    merged.numberFormat = mergeGlobalNumberFormatValues(merged.numberFormat, incoming.numberFormat);
+  }
+
+  if ((!allowed || allowed.has('cache')) && incoming.cache) {
+    merged.cache = mergeCacheValues(merged.cache, incoming.cache);
+  }
+
+  if ((!allowed || allowed.has('lines')) && incoming.lines !== undefined) {
+    merged.lines = structuredClone(incoming.lines);
+  }
+
+  return merged;
+}
+
+/**
+ * Overlay only explicitly present fields from `parsed` onto `current` without mutating either input.
+ * Deep-merges `powerline`, `codex`, `numberFormat`, `cache`, and per-harness `overrides` while
+ * preserving untouched local settings and harness overrides, then validates against `StatuslineConfigSchema`.
+ */
+export function mergeImportedConfig(
+  current: StatuslineConfig,
+  parsed: ParsedImportResult,
+): MergeImportResult {
+  const merged: StatuslineConfig = structuredClone(current);
+  const incoming = parsed.config;
+  const updatedKeys: string[] = [];
+
+  const markUpdated = (key: string) => {
+    if (!updatedKeys.includes(key)) {
+      updatedKeys.push(key);
+    }
+  };
+
+  const explicitTopKeys = parsed.presentTopLevelKeys
+    ? new Set(parsed.presentTopLevelKeys.filter((k) => k !== 'version'))
+    : null;
+  const shouldOverlay = (key: string): boolean =>
+    explicitTopKeys === null ? true : explicitTopKeys.has(key);
+
+  for (const key of SCALAR_TOP_LEVEL_KEYS) {
+    if (!shouldOverlay(key)) continue;
+    const val = incoming[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+      markUpdated(key);
+    }
+  }
+
+  if (shouldOverlay('powerline') && incoming.powerline) {
+    const presentPlKeys = parsed.presentNestedKeys?.powerline;
+    if (!presentPlKeys || presentPlKeys.length > 0) {
+      merged.powerline = mergePowerlineValues(merged.powerline, incoming.powerline, presentPlKeys);
+      markUpdated('powerline');
+    }
+  }
+
+  if (shouldOverlay('codex') && incoming.codex) {
+    const presentCodexKeys = parsed.presentNestedKeys?.codex;
+    if (!presentCodexKeys || presentCodexKeys.length > 0) {
+      merged.codex = mergeCodexValues(merged.codex, incoming.codex, presentCodexKeys);
+      markUpdated('codex');
+    }
+  }
+
+  if (shouldOverlay('numberFormat') && incoming.numberFormat) {
+    const presentKinds = parsed.presentNestedKeys?.numberFormat;
+    if (!presentKinds || presentKinds.length > 0) {
+      merged.numberFormat = mergeGlobalNumberFormatValues(
+        merged.numberFormat,
+        incoming.numberFormat,
+        presentKinds,
+      );
+      markUpdated('numberFormat');
+    }
+  }
+
+  if (shouldOverlay('cache') && incoming.cache) {
+    const presentCacheKeys = parsed.presentNestedKeys?.cache;
+    if (!presentCacheKeys || presentCacheKeys.length > 0) {
+      merged.cache = mergeCacheValues(merged.cache, incoming.cache, presentCacheKeys);
+      markUpdated('cache');
+    }
+  }
+
+  if (shouldOverlay('lines') && incoming.lines !== undefined) {
+    merged.lines = structuredClone(incoming.lines);
+    markUpdated('lines');
+  }
+
+  if (shouldOverlay('overrides') && incoming.overrides) {
+    const presentOverrides = parsed.presentNestedKeys?.overrides;
+    let mergedAnyOverride = false;
+    for (const harnessId of HARNESS_IDS) {
+      if (presentOverrides && !Object.hasOwn(presentOverrides, harnessId)) {
+        continue;
+      }
+      const incomingOverride = incoming.overrides[harnessId];
+      if (!incomingOverride) {
+        continue;
+      }
+      merged.overrides[harnessId] = mergeSingleHarnessOverride(
+        merged.overrides[harnessId],
+        incomingOverride,
+        presentOverrides?.[harnessId],
+      );
+      mergedAnyOverride = true;
+    }
+    if (mergedAnyOverride) {
+      markUpdated('overrides');
+    }
+  }
+
+  const validated = StatuslineConfigSchema.parse(merged);
+  return { config: validated, updatedKeys };
+}
+
+function hasCcstatuslineWidgetSignals(lines: unknown, hasNativeExclusiveKeys: boolean): boolean {
   if (!Array.isArray(lines)) {
     return false;
   }
+
+  let hasWidgetWithoutIdWithKnownCcType = false;
 
   for (const line of lines) {
     if (!Array.isArray(line)) {
@@ -390,18 +777,53 @@ function hasCcstatuslineWidgetSignals(lines: unknown): boolean {
       }
       if (typeof item.type === 'string') {
         const trimmedType = item.type.trim();
-        if (CC_EXCLUSIVE_WIDGET_TYPES.has(trimmedType) && !NATIVE_WIDGET_TYPES.has(trimmedType)) {
+        if (
+          CCSTATUSLINE_EXCLUSIVE_WIDGET_TYPES.has(trimmedType) &&
+          !NATIVE_WIDGET_TYPES.has(trimmedType)
+        ) {
           return true;
+        }
+        if (item.id === undefined && KNOWN_CC_WIDGET_TYPES.has(trimmedType)) {
+          hasWidgetWithoutIdWithKnownCcType = true;
         }
       }
     }
   }
 
+  // Versionless ccstatusline snippets omit widget `id` (required in native xstatusline JSON).
+  if (hasWidgetWithoutIdWithKnownCcType && !hasNativeExclusiveKeys) {
+    return true;
+  }
+
+  return false;
+}
+
+function hasCcstatuslineNumberFormatSignal(rawNumberFormat: unknown): boolean {
+  if (typeof rawNumberFormat === 'string') {
+    return true;
+  }
+  if (!isPlainObject(rawNumberFormat)) {
+    return false;
+  }
+  const keys = Object.keys(rawNumberFormat);
+  if (keys.length === 0) {
+    return false;
+  }
+  // Flat `{ style, decimals }` or pluralized ccstatusline aliases (`tokens`, `percentage`)
+  // are not valid native `GlobalNumberFormatSchema` keys.
+  if (
+    rawNumberFormat.style !== undefined ||
+    rawNumberFormat.decimals !== undefined ||
+    rawNumberFormat.tokens !== undefined ||
+    rawNumberFormat.percentage !== undefined
+  ) {
+    return true;
+  }
   return false;
 }
 
 /**
- * Distinguish a parsed JSON configuration object between ccstatusline (v1-v3)
+ * Distinguish a parsed JSON configuration object between ccstatusline (v1-v4)
  * and native xstatusline JSON using strong structural signals.
  * Invalid native xstatusline configs stay classified as `'xstatusline-json'`
  * so schema validation surfaces accurate errors instead of silently falling back.
@@ -409,12 +831,14 @@ function hasCcstatuslineWidgetSignals(lines: unknown): boolean {
 export function detectConfigFormat(
   raw: Record<string, unknown>,
 ): 'xstatusline-json' | 'ccstatusline' {
-  // Unambiguous ccstatusline structural properties
+  // Unambiguous ccstatusline structural properties (v1-v4)
   if (Array.isArray(raw.widgets)) {
     return 'ccstatusline';
   }
-  if (raw.overrideForegroundColor !== undefined || raw.overrideBackgroundColor !== undefined) {
-    return 'ccstatusline';
+  for (const ccKey of CC_EXCLUSIVE_TOP_KEYS) {
+    if (raw[ccKey] !== undefined) {
+      return 'ccstatusline';
+    }
   }
   if (typeof raw.colorLevel === 'number') {
     return 'ccstatusline';
@@ -438,12 +862,18 @@ export function detectConfigFormat(
     }
   }
 
-  if (hasCcstatuslineWidgetSignals(raw.lines)) {
+  const hasNativeExclusiveKeys =
+    raw.version === 1 || Object.keys(raw).some((key) => NATIVE_EXCLUSIVE_TOP_KEYS.has(key));
+
+  if (hasCcstatuslineWidgetSignals(raw.lines, hasNativeExclusiveKeys)) {
     return 'ccstatusline';
   }
 
-  // ccstatusline v2/v3 version marker when no xstatusline-exclusive keys are present
-  const hasNativeExclusiveKeys = Object.keys(raw).some((key) => NATIVE_EXCLUSIVE_TOP_KEYS.has(key));
+  if (!hasNativeExclusiveKeys && hasCcstatuslineNumberFormatSignal(raw.numberFormat)) {
+    return 'ccstatusline';
+  }
+
+  // ccstatusline v2/v3/v4 version marker when no xstatusline-exclusive keys are present
   if (typeof raw.version === 'number' && raw.version >= 2 && !hasNativeExclusiveKeys) {
     return 'ccstatusline';
   }
@@ -453,12 +883,13 @@ export function detectConfigFormat(
 
 /**
  * Parse, auto-detect (or enforce), validate, and security-scan a config payload
- * from raw text (native JSON, `xsl1:` share code, or ccstatusline JSON).
+ * from raw text (native JSON, `xsl1:` share code, or ccstatusline v1-v4 JSON),
+ * populating `presentTopLevelKeys` and `presentNestedKeys` for Merge mode.
  */
-export function importConfigFromText(
+export function parseImportPayload(
   rawText: string,
   options: { from?: ImportSourceFormat } = {},
-): UnifiedImportResult {
+): ParsedImportResult {
   const byteLength = Buffer.byteLength(rawText, 'utf8');
   if (byteLength > MAX_IMPORT_BYTES) {
     throw new Error(`Import input exceeds maximum allowed size (${MAX_IMPORT_BYTES} bytes).`);
@@ -486,6 +917,8 @@ export function importConfigFromText(
       skippedWidgets: 0,
       warnings: decoded.warnings,
       customCommands: findCustomCommands(decoded.config),
+      presentTopLevelKeys: decoded.presentTopLevelKeys,
+      presentNestedKeys: decoded.presentNestedKeys,
     };
   }
 
@@ -513,6 +946,8 @@ export function importConfigFromText(
       skippedWidgets: cc.skippedWidgets,
       warnings: cc.warnings,
       customCommands: findCustomCommands(cc.config),
+      presentTopLevelKeys: cc.presentTopLevelKeys,
+      presentNestedKeys: cc.presentNestedKeys,
     };
   }
 
@@ -526,6 +961,8 @@ export function importConfigFromText(
       skippedWidgets: 0,
       warnings: native.warnings,
       customCommands: findCustomCommands(native.config),
+      presentTopLevelKeys: native.presentTopLevelKeys,
+      presentNestedKeys: native.presentNestedKeys,
     };
   }
 
@@ -540,6 +977,8 @@ export function importConfigFromText(
       skippedWidgets: cc.skippedWidgets,
       warnings: cc.warnings,
       customCommands: findCustomCommands(cc.config),
+      presentTopLevelKeys: cc.presentTopLevelKeys,
+      presentNestedKeys: cc.presentNestedKeys,
     };
   }
 
@@ -552,11 +991,23 @@ export function importConfigFromText(
     skippedWidgets: 0,
     warnings: native.warnings,
     customCommands: findCustomCommands(native.config),
+    presentTopLevelKeys: native.presentTopLevelKeys,
+    presentNestedKeys: native.presentNestedKeys,
   };
 }
 
 /**
- * Read a config file from disk (expanding leading `~`) and import it via `importConfigFromText`.
+ * Alias of `parseImportPayload` retained for backwards compatibility.
+ */
+export function importConfigFromText(
+  rawText: string,
+  options: { from?: ImportSourceFormat } = {},
+): UnifiedImportResult {
+  return parseImportPayload(rawText, options);
+}
+
+/**
+ * Read a config file from disk (expanding leading `~`) and import it via `parseImportPayload`.
  */
 export function importConfigFromFile(
   filePath: string,
@@ -573,5 +1024,5 @@ export function importConfigFromFile(
     readFailedPrefix: `Failed to read config file at ${resolvedPath}`,
   });
 
-  return importConfigFromText(rawText, options);
+  return parseImportPayload(rawText, options);
 }
