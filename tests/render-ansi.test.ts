@@ -9,14 +9,19 @@ import type {
   ResolvedStatuslineConfig,
 } from '../src/core/types.js';
 import {
+  CONFIG_WARNING_BADGE_TEXT,
+  CONFIG_WARNING_SEGMENT_ID,
   ansi256ToHex,
   ansiColorCode,
   colorizeAnsi,
+  prependConfigWarningSegment,
   renderAnsi,
   sanitizeSgrOnly,
   sanitizeTerminalText,
+  splitParensRuns,
   wrapOsc8,
 } from '../src/render/ansi.js';
+import { sampleGradientStopColor } from '../src/render/gradient.js';
 import {
   createFlexSegment,
   createSeparatorSegment,
@@ -110,7 +115,8 @@ describe('ANSI color helpers', () => {
     expect(sanitized).not.toContain('\u001B[31m');
   });
 
-  it('maintains WCAG AA contrast across all 7 themes on Powerline surfaces and harness badges', () => {
+  it('maintains WCAG AA contrast across all 11 themes on Powerline surfaces and harness badges', () => {
+    expect(THEME_IDS).toHaveLength(11);
     const relativeLuminance = (hex: string): number => {
       const clean = hex.replace('#', '');
       const toLinear = (channel: number) => {
@@ -1251,5 +1257,700 @@ describe('renderPlain & renderJsonDebug', () => {
     expect(rendered).not.toContain('\u009B');
     expect(rendered).toContain('\u001B[32mok\u001B[0m');
     expect(stripAnsiCodes(rendered)).toContain('feat/safe');
+  });
+});
+
+describe('Phase 3 ANSI upgrades: OKLab gradients, dim:parens, paddingSide, separator inheritance, autoAlign exclusion, config warning', () => {
+  const noPowerline = {
+    enabled: false,
+    style: 'none' as const,
+    startCap: '',
+    endCap: '',
+    autoAlign: false,
+    continueThemeAcrossLines: false,
+  };
+
+  function extractTruecolorFgMap(ansi: string): Array<{ char: string; fg: string | null }> {
+    const tokenRegex = /(\u001B\[[0-9;]*m)/g;
+    const out: Array<{ char: string; fg: string | null }> = [];
+    let currentFg: string | null = null;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRegex.exec(ansi)) !== null) {
+      if (match.index > lastIndex) {
+        for (const ch of ansi.slice(lastIndex, match.index)) {
+          out.push({ char: ch, fg: currentFg });
+        }
+      }
+      const seq = match[1];
+      if (seq === '\u001B[0m') {
+        currentFg = null;
+      } else if (/^\u001B\[38;2;\d+;\d+;\d+m$/.test(seq)) {
+        currentFg = seq;
+      }
+      lastIndex = match.index + seq.length;
+    }
+    if (lastIndex < ansi.length) {
+      for (const ch of ansi.slice(lastIndex)) {
+        out.push({ char: ch, fg: currentFg });
+      }
+    }
+    return out;
+  }
+
+  it('renders per-widget OKLab gradients across color levels 0/1/2/3 and preserves Powerline pill contrast', () => {
+    const line: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: '1',
+          widgetType: 'model',
+          text: 'Opus 5.5',
+          fg: 'gradient:ff0000-0000ff',
+          priority: 90,
+        }),
+        createWidgetSegment({
+          id: '2',
+          widgetType: 'cwd',
+          text: '~/repo',
+          fg: 'gradient:aurora',
+          priority: 80,
+        }),
+      ],
+    };
+
+    const plCfg = makeConfig('claude', {
+      flexMode: 'full',
+      powerline: {
+        enabled: true,
+        style: 'arrow',
+        startCap: '\uE0B2',
+        endCap: '\uE0B0',
+        autoAlign: false,
+        continueThemeAcrossLines: false,
+      },
+    });
+
+    // Level 3 (truecolor): per-grapheme OKLab fg codes with preserved Powerline pill bg & caps
+    const lvl3 = renderAnsi([line], plCfg, makeStatus({ terminal: { width: 80, colorLevel: 3 } }));
+    expect(stripAnsiCodes(lvl3)).toBe('\uE0B2 Opus 5.5 \uE0B0 ~/repo \uE0B0');
+    // Pill 0 bg (#313244 -> 49,50,68) and Pill 1 bg (#45475a -> 69,71,90) remain intact
+    expect(lvl3).toContain('\u001B[48;2;49;50;68m');
+    expect(lvl3).toContain('\u001B[48;2;69;71;90m');
+    // Start cap uses Pill 0 bg as fg, NOT gradient fg
+    expect(lvl3.startsWith('\u001B[38;2;49;50;68m\uE0B2\u001B[0m')).toBe(true);
+    // Gradient endpoints on Pill 0 ('O' -> #ff0000, final '5' -> #0000ff)
+    const fgMap = extractTruecolorFgMap(lvl3);
+    const oChar = fgMap.find((e) => e.char === 'O');
+    const lastFive = [...fgMap].reverse().find((e) => e.char === '5');
+    expect(oChar?.fg).toBe('\u001B[38;2;255;0;0m');
+    expect(lastFive?.fg).toBe('\u001B[38;2;0;0;255m');
+    // Every SGR escape sequence stays <= 19 chars (Ink 5 safe)
+    for (const seq of lvl3.match(/\u001B\[[0-9;]*m/g) ?? []) {
+      expect(seq.length).toBeLessThanOrEqual(19);
+    }
+
+    // Level 2 (256-color)
+    const lvl2 = renderAnsi(
+      [line],
+      { ...plCfg, colorLevel: '256' },
+      makeStatus({ terminal: { width: 80, colorLevel: 2 } }),
+    );
+    expect(lvl2).toContain('\u001B[38;5;');
+    expect(lvl2).not.toContain('\u001B[38;2;');
+    expect(stripAnsiCodes(lvl2)).toBe('\uE0B2 Opus 5.5 \uE0B0 ~/repo \uE0B0');
+
+    // Level 1 (16-color graceful degradation: single ANSI-16 fg code, no 256/truecolor;
+    // colliding dark surface bgs degrade transition to thin divider `\uE0B1` for contrast)
+    const lvl1 = renderAnsi(
+      [line],
+      { ...plCfg, colorLevel: '16' },
+      makeStatus({ terminal: { width: 80, colorLevel: 1 } }),
+    );
+    expect(lvl1).not.toContain('\u001B[38;2;');
+    expect(lvl1).not.toContain('\u001B[38;5;');
+    expect(lvl1).toMatch(/\u001B\[(3\d|9\d)m/);
+    expect(stripAnsiCodes(lvl1)).toBe('\uE0B2 Opus 5.5 \uE0B1 ~/repo \uE0B0');
+
+    // Level 0 (none): plain text without any ANSI codes or Powerline glyphs
+    const lvl0 = renderAnsi(
+      [line],
+      { ...plCfg, colorLevel: 'none', defaultSeparator: ' │ ' },
+      makeStatus({ terminal: { width: 80, colorLevel: 0 } }),
+    );
+    expect(lvl0).not.toContain('\u001B');
+    expect(lvl0).toBe('Opus 5.5 │ ~/repo');
+  });
+
+  it('paints whole-line globalFg OKLab gradient continuously across columns while protecting badges, rawAnsi, and runsColored', () => {
+    const line: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: 'badge',
+          widgetType: 'harness',
+          text: '✻ CLAUDE',
+          fg: '#181825',
+          bg: '#fab387',
+          bold: true,
+          priority: 95,
+        }),
+        createWidgetSegment({
+          id: 'left',
+          widgetType: 'model',
+          text: 'ALPHA',
+          fg: 'widgets.model',
+          priority: 90,
+        }),
+        createWidgetSegment({
+          id: 'raw',
+          widgetType: 'custom-command',
+          text: '\u001B[32mRAW\u001B[0m',
+          rawAnsi: true,
+          priority: 85,
+        }),
+        createWidgetSegment({
+          id: 'runs',
+          widgetType: 'effort',
+          text: '[\u001B[33mhigh\u001B[0m]',
+          fg: '#cdd6f4',
+          runsColored: true,
+          priority: 82,
+        }),
+        createFlexSegment('f1'),
+        createWidgetSegment({
+          id: 'right',
+          widgetType: 'session-cost',
+          text: 'OMEGA',
+          fg: 'widgets.cost',
+          priority: 75,
+        }),
+      ],
+    };
+
+    const cfg = makeConfig('claude', {
+      flexMode: 'full',
+      globalFg: 'gradient:ff0000-0000ff',
+      powerline: {
+        enabled: true,
+        style: 'arrow',
+        startCap: '\uE0B2',
+        endCap: '\uE0B0',
+        autoAlign: false,
+        continueThemeAcrossLines: false,
+      },
+    });
+
+    const out = renderAnsi([line], cfg, makeStatus({ terminal: { width: 80, colorLevel: 3 } }));
+    expect(displayWidth(out)).toBe(80);
+    const plain = stripAnsiCodes(out);
+    expect(plain).toContain('✻ CLAUDE');
+    expect(plain).toContain('ALPHA');
+    expect(plain).toContain('RAW');
+    expect(plain).toContain('[high]');
+    expect(plain).toContain('OMEGA');
+
+    // Badge keeps its high-contrast dark fg (#181825 -> 24,24,37) on #fab387 (250,179,135)
+    expect(out).toContain('\u001B[38;2;24;24;37m\u001B[48;2;250;179;135m✻ CLAUDE\u001B[0m');
+    // rawAnsi and runsColored keep their original SGR codes without gradient overwrite
+    expect(out).toContain('\u001B[32mRAW\u001B[0m');
+    expect(out).toContain('\u001B[33mhigh\u001B[0m');
+
+    // Whole-line continuous sweep: first non-badge widget 'A' starts at pure red (#ff0000),
+    // last non-badge widget trailing 'A' ends at pure blue (#0000ff), and 'ALPHA' does NOT
+    // reach pure blue by itself (proving column-range continuity across the entire line!).
+    const fgMap = extractTruecolorFgMap(out);
+    const alphaStart = fgMap.findIndex(
+      (_, idx) =>
+        fgMap
+          .slice(idx, idx + 5)
+          .map((x) => x.char)
+          .join('') === 'ALPHA',
+    );
+    const omegaStart = fgMap.findIndex(
+      (_, idx) =>
+        fgMap
+          .slice(idx, idx + 5)
+          .map((x) => x.char)
+          .join('') === 'OMEGA',
+    );
+    expect(alphaStart).toBeGreaterThan(-1);
+    expect(omegaStart).toBeGreaterThan(alphaStart);
+    expect(fgMap[alphaStart].fg).toBe('\u001B[38;2;255;0;0m');
+    expect(fgMap[alphaStart + 4].fg).not.toBe('\u001B[38;2;0;0;255m');
+    expect(fgMap[omegaStart].fg).not.toBe('\u001B[38;2;255;0;0m');
+    expect(fgMap[omegaStart + 4].fg).toBe('\u001B[38;2;0;0;255m');
+
+    // Explicit distinct per-widget gradient overrides whole-line globalFg gradient
+    const overrideLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: 'a',
+          widgetType: 'model',
+          text: 'LEFT',
+          fg: 'gradient:00ff00-00ff00',
+        }),
+        createWidgetSegment({
+          id: 'b',
+          widgetType: 'cwd',
+          text: 'RIGHT',
+        }),
+      ],
+    };
+    const overrideOut = renderAnsi(
+      [overrideLine],
+      makeConfig('claude', { globalFg: 'gradient:ff0000-0000ff', powerline: noPowerline }),
+      makeStatus({ terminal: { width: 80, colorLevel: 3 } }),
+    );
+    expect(overrideOut).toContain('\u001B[38;2;0;255;0m');
+    expect(overrideOut).toContain('\u001B[38;2;255;0;0m');
+
+    // Grok 1024-char cap still holds with whole-line truecolor gradient on many widgets
+    const grokHeavy: RenderedLine = {
+      segments: Array.from({ length: 25 }, (_, i) =>
+        createWidgetSegment({
+          id: `g-${i}`,
+          widgetType: 'custom-text',
+          text: `Widget${i}`,
+          priority: 100 - i,
+        }),
+      ),
+    };
+    const grokOut = renderAnsi(
+      [grokHeavy],
+      makeConfig('grok', {
+        flexMode: 'full',
+        truncateMode: 'none',
+        globalFg: 'gradient:rainbow',
+      }),
+      makeStatus({
+        harness: { id: 'grok', displayName: 'Grok' },
+        terminal: { width: 300, colorLevel: 3 },
+      }),
+    );
+    expect(grokOut.length).toBeLessThanOrEqual(1024);
+  });
+
+  it("supports dim: 'parens' with and without bold, nested/multiple/unmatched parens, and gradients", () => {
+    expect(splitParensRuns('Opus (high) ok')).toEqual([
+      { text: 'Opus ', inParens: false },
+      { text: '(high)', inParens: true },
+      { text: ' ok', inParens: false },
+    ]);
+    expect(splitParensRuns('foo (a (b) c) (d)')).toEqual([
+      { text: 'foo ', inParens: false },
+      { text: '(a (b) c)', inParens: true },
+      { text: ' ', inParens: false },
+      { text: '(d)', inParens: true },
+    ]);
+    expect(splitParensRuns('unclosed (paren')).toEqual([
+      { text: 'unclosed (paren', inParens: false },
+    ]);
+
+    // 1. Non-bold segment: dims ONLY (...) with \x1b[2m...\x1b[22m
+    const normalLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: '1',
+          widgetType: 'model',
+          text: 'Opus 5.5 (high) tail',
+          fg: '#cdd6f4',
+          dim: 'parens',
+        }),
+      ],
+    };
+    const normalOut = renderAnsi(
+      [normalLine],
+      makeConfig('claude', { powerline: noPowerline }),
+      makeStatus(),
+    );
+    expect(normalOut).toBe(
+      '\u001B[38;2;205;214;244mOpus 5.5 \u001B[2m(high)\u001B[22m tail\u001B[0m',
+    );
+    expect(stripAnsiCodes(normalOut)).toBe('Opus 5.5 (high) tail');
+
+    // 2. Bold segment: re-asserts bold via \x1b[22;1m after closing dim
+    const boldLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: '1',
+          widgetType: 'model',
+          text: 'Opus 5.5 (high) tail',
+          fg: '#cdd6f4',
+          bold: true,
+          dim: 'parens',
+        }),
+      ],
+    };
+    const boldOut = renderAnsi(
+      [boldLine],
+      makeConfig('claude', { powerline: noPowerline }),
+      makeStatus(),
+    );
+    expect(boldOut).toBe(
+      '\u001B[1m\u001B[38;2;205;214;244mOpus 5.5 \u001B[2m(high)\u001B[22;1m tail\u001B[0m',
+    );
+
+    // 3. globalBold: true triggers \x1b[22;1m unless segment explicitly opts out with bold: false
+    const globalBoldOut = renderAnsi(
+      [normalLine],
+      makeConfig('claude', { globalBold: true, powerline: noPowerline }),
+      makeStatus(),
+    );
+    expect(globalBoldOut).toContain('\u001B[2m(high)\u001B[22;1m');
+
+    const boldOptOutLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: '1',
+          widgetType: 'model',
+          text: 'Opus (high)',
+          fg: '#cdd6f4',
+          bold: false,
+          dim: 'parens',
+        }),
+      ],
+    };
+    const optOut = renderAnsi(
+      [boldOptOutLine],
+      makeConfig('claude', { globalBold: true, powerline: noPowerline }),
+      makeStatus(),
+    );
+    expect(optOut).toContain('\u001B[2m(high)\u001B[22m');
+    expect(optOut).not.toContain('\u001B[22;1m');
+
+    // 4. Multiple paren groups & no-paren text & unmatched parens & colorLevel 0
+    const multiOut = colorizeAnsi('5h 48% (2h15m) / 7d 24% (3d4h)', {
+      fg: '#cdd6f4',
+      dim: 'parens',
+      colorLevel: 3,
+    });
+    expect(multiOut).toContain('\u001B[2m(2h15m)\u001B[22m');
+    expect(multiOut).toContain('\u001B[2m(3d4h)\u001B[22m');
+
+    const noParenOut = colorizeAnsi('Opus 5.5', { fg: '#cdd6f4', dim: 'parens', colorLevel: 3 });
+    expect(noParenOut).not.toContain('\u001B[2m');
+
+    const bareParenOut = colorizeAnsi('a (b) c', { dim: 'parens', colorLevel: 3 });
+    expect(bareParenOut).toBe('a \u001B[2m(b)\u001B[22m c');
+
+    const level0Out = colorizeAnsi('Opus (high)', {
+      fg: '#cdd6f4',
+      bold: true,
+      dim: 'parens',
+      colorLevel: 0,
+    });
+    expect(level0Out).toBe('Opus (high)');
+
+    // 5. Combined with OKLab gradient + bold
+    const gradParenOut = colorizeAnsi('Opus (hi) x', {
+      fg: 'gradient:ff0000-0000ff',
+      bold: true,
+      dim: 'parens',
+      colorLevel: 3,
+    });
+    expect(stripAnsiCodes(gradParenOut)).toBe('Opus (hi) x');
+    expect(gradParenOut).toContain('\u001B[2m');
+    expect(gradParenOut).toContain('\u001B[22;1m');
+    expect(gradParenOut).toContain('\u001B[38;2;255;0;0m');
+    expect(gradParenOut).toContain('\u001B[38;2;0;0;255m');
+  });
+
+  it('supports defaultPaddingSide (both, left, right) in Powerline and explicit-bg plain ANSI modes', () => {
+    const plLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({ id: '1', widgetType: 'model', text: 'Opus' }),
+        createWidgetSegment({ id: '2', widgetType: 'session-cost', text: '$0.10' }),
+      ],
+    };
+    const plBase = {
+      enabled: true,
+      style: 'arrow' as const,
+      startCap: '\uE0B2',
+      endCap: '\uE0B0',
+      autoAlign: false,
+      continueThemeAcrossLines: false,
+    };
+
+    const bothPl = renderAnsi(
+      [plLine],
+      makeConfig('claude', { defaultPadding: ' ', defaultPaddingSide: 'both', powerline: plBase }),
+      makeStatus(),
+    );
+    const leftPl = renderAnsi(
+      [plLine],
+      makeConfig('claude', { defaultPadding: ' ', defaultPaddingSide: 'left', powerline: plBase }),
+      makeStatus(),
+    );
+    const rightPl = renderAnsi(
+      [plLine],
+      makeConfig('claude', { defaultPadding: ' ', defaultPaddingSide: 'right', powerline: plBase }),
+      makeStatus(),
+    );
+    expect(stripAnsiCodes(bothPl)).toBe('\uE0B2 Opus \uE0B0 $0.10 \uE0B0');
+    expect(stripAnsiCodes(leftPl)).toBe('\uE0B2 Opus\uE0B0 $0.10\uE0B0');
+    expect(stripAnsiCodes(rightPl)).toBe('\uE0B2Opus \uE0B0$0.10 \uE0B0');
+
+    // Plain ANSI mode with explicit bg badge
+    const badgeLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: '1',
+          widgetType: 'harness',
+          text: 'CLAUDE',
+          fg: '#1e1e2e',
+          bg: '#fab387',
+        }),
+      ],
+    };
+    const plainBoth = renderAnsi(
+      [badgeLine],
+      makeConfig('claude', {
+        defaultPadding: ' ',
+        defaultPaddingSide: 'both',
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    const plainLeft = renderAnsi(
+      [badgeLine],
+      makeConfig('claude', {
+        defaultPadding: ' ',
+        defaultPaddingSide: 'left',
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    const plainRight = renderAnsi(
+      [badgeLine],
+      makeConfig('claude', {
+        defaultPadding: ' ',
+        defaultPaddingSide: 'right',
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    expect(stripAnsiCodes(plainBoth)).toBe(' CLAUDE ');
+    expect(stripAnsiCodes(plainLeft)).toBe(' CLAUDE');
+    expect(stripAnsiCodes(plainRight)).toBe('CLAUDE ');
+  });
+
+  it('inherits preceding visible widget fg/bg onto default and unstyled manual separators when inheritSeparatorColors is true', () => {
+    const line: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: 'w1',
+          widgetType: 'model',
+          text: 'Opus',
+          fg: '#ff5500',
+          bg: '#223344',
+        }),
+        // Invisible empty widget between w1 and default separator should be ignored
+        createWidgetSegment({
+          id: 'empty',
+          widgetType: 'custom-text',
+          text: '',
+          fg: '#0000ff',
+        }),
+        createWidgetSegment({
+          id: 'w2',
+          widgetType: 'cwd',
+          text: '~/app',
+          fg: '#00aa55',
+        }),
+        // Manual separator without explicit fg/bg -> should inherit w2 (#00aa55)
+        createSeparatorSegment('s-auto', ' • '),
+        createWidgetSegment({
+          id: 'w3',
+          widgetType: 'git-branch',
+          text: 'main',
+          fg: '#aa44ff',
+        }),
+        // Manual separator WITH explicit fg -> must keep #ffff00
+        createSeparatorSegment('s-explicit', ' / ', { fg: '#ffff00' }),
+        createWidgetSegment({
+          id: 'w4',
+          widgetType: 'session-cost',
+          text: '$0.10',
+          fg: '#88ccff',
+        }),
+      ],
+    };
+
+    const inherited = renderAnsi(
+      [line],
+      makeConfig('claude', {
+        defaultSeparator: ' │ ',
+        inheritSeparatorColors: true,
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    expect(stripAnsiCodes(inherited)).toBe(' Opus  │ ~/app • main / $0.10');
+    // Default separator after w1 inherits w1's fg (#ff5500 -> 255,85,0) AND bg (#223344 -> 34,51,68)
+    expect(inherited).toContain('\u001B[38;2;255;85;0m\u001B[48;2;34;51;68m │ \u001B[0m');
+    // Manual separator without fg/bg after w2 inherits w2's fg (#00aa55 -> 0,170,85) with no bg
+    expect(inherited).toContain('\u001B[38;2;0;170;85m • \u001B[0m');
+    // Manual separator with explicit fg keeps #ffff00 (255,255,0)
+    expect(inherited).toContain('\u001B[38;2;255;255;0m / \u001B[0m');
+
+    // When disabled (default), separators use theme.separator (#6c7086 -> 108,112,134)
+    const normal = renderAnsi(
+      [line],
+      makeConfig('claude', {
+        defaultSeparator: ' │ ',
+        inheritSeparatorColors: false,
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    expect(normal).toContain('\u001B[38;2;108;112;134m │ \u001B[0m');
+    expect(normal).toContain('\u001B[38;2;108;112;134m • \u001B[0m');
+
+    // Inheriting from a per-widget gradient segment samples its trailing stop color cleanly
+    const gradSepLine: RenderedLine = {
+      segments: [
+        createWidgetSegment({
+          id: 'g1',
+          widgetType: 'model',
+          text: 'Grad',
+          fg: 'gradient:ff0000-00ff00',
+        }),
+        createWidgetSegment({ id: 'g2', widgetType: 'cwd', text: 'Next', fg: '#ffffff' }),
+      ],
+    };
+    const gradSepOut = renderAnsi(
+      [gradSepLine],
+      makeConfig('claude', {
+        defaultSeparator: ' │ ',
+        inheritSeparatorColors: true,
+        powerline: noPowerline,
+      }),
+      makeStatus(),
+    );
+    const trailingHex = sampleGradientStopColor('gradient:ff0000-00ff00', 1);
+    expect(trailingHex).toBe('#00ff00');
+    expect(gradSepOut).toContain('\u001B[38;2;0;255;0m │ \u001B[0m');
+  });
+
+  it('aligns multiple Powerline columns across lines and respects excludeFromAutoAlign for that pill and all trailing pills on the line', () => {
+    const lines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({ id: '0a', widgetType: 'harness', text: 'A' }),
+          createWidgetSegment({ id: '0b', widgetType: 'model', text: 'BBBBBB' }),
+          createWidgetSegment({ id: '0c', widgetType: 'cwd', text: 'CC' }),
+        ],
+      },
+      {
+        segments: [
+          createWidgetSegment({ id: '1a', widgetType: 'harness', text: 'AAAA' }),
+          createWidgetSegment({
+            id: '1b',
+            widgetType: 'git-branch',
+            text: 'X',
+            excludeFromAutoAlign: true,
+          }),
+          createWidgetSegment({ id: '1c', widgetType: 'custom-text', text: 'LONGTAIL1234' }),
+        ],
+      },
+      {
+        segments: [
+          createWidgetSegment({ id: '2a', widgetType: 'harness', text: 'AA' }),
+          createWidgetSegment({ id: '2b', widgetType: 'model', text: 'BBB' }),
+          createWidgetSegment({ id: '2c', widgetType: 'cwd', text: 'CCCC' }),
+        ],
+      },
+    ];
+
+    const out = renderAnsi(
+      lines,
+      makeConfig('claude', {
+        flexMode: 'full',
+        powerline: {
+          enabled: true,
+          style: 'arrow',
+          startCap: '',
+          endCap: '\uE0B0',
+          autoAlign: true,
+          continueThemeAcrossLines: false,
+        },
+      }),
+      makeStatus({ terminal: { width: 100, colorLevel: 3 } }),
+    );
+    const plainLines = out.split('\n').map((l) => stripAnsiCodes(l));
+    expect(plainLines).toHaveLength(3);
+
+    // Column 0 aligns across ALL 3 lines (max width = 4 -> 'AAAA'):
+    // first arrow  sits at the exact same column index on lines 0, 1, and 2!
+    const col0ArrowPositions = plainLines.map((l) => l.indexOf('\uE0B0'));
+    expect(col0ArrowPositions[0]).toBe(col0ArrowPositions[1]);
+    expect(col0ArrowPositions[1]).toBe(col0ArrowPositions[2]);
+
+    // Line 0 and Line 2 align Column 1 (width 6 -> 'BBBBBB') and Column 2 (width 4 -> 'CCCC')
+    // WITHOUT being inflated by Line 1's excluded trailing pill ('LONGTAIL1234')!
+    expect(plainLines[0].trimEnd()).toBe(' A    \uE0B0 BBBBBB \uE0B0 CC   \uE0B0');
+    expect(plainLines[2].trimEnd()).toBe(' AA   \uE0B0 BBB    \uE0B0 CCCC \uE0B0');
+
+    // Line 1: Column 0 aligns ('AAAA'), while excluded pill 1 ('X') AND trailing pill 2 ('LONGTAIL1234')
+    // both keep their exact natural widths!
+    expect(plainLines[1].trimEnd()).toBe(' AAAA \uE0B0 X \uE0B0 LONGTAIL1234 \uE0B0');
+  });
+
+  it('prepends high-visibility [! config error] warning badge safely and idempotently', () => {
+    const baseLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({ id: 'm', widgetType: 'model', text: 'Opus 5.5', priority: 90 }),
+          createWidgetSegment({ id: 'v', widgetType: 'version', text: 'v1.0.0', priority: 20 }),
+        ],
+      },
+      {
+        segments: [createWidgetSegment({ id: 'b', widgetType: 'git-branch', text: 'main' })],
+      },
+    ];
+
+    // No-op when warnings are empty or undefined
+    expect(prependConfigWarningSegment(baseLines, undefined)).toBe(baseLines);
+    expect(prependConfigWarningSegment(baseLines, [])).toBe(baseLines);
+
+    // Prepends onto line 0 without mutating original array
+    const withWarn = prependConfigWarningSegment(baseLines, ['Invalid JSON at line 4']);
+    expect(withWarn).not.toBe(baseLines);
+    expect(baseLines[0].segments).toHaveLength(2);
+    expect(withWarn[0].segments).toHaveLength(3);
+    expect(withWarn[0].segments[0]).toMatchObject({
+      id: CONFIG_WARNING_SEGMENT_ID,
+      widgetType: 'config-warning',
+      text: CONFIG_WARNING_BADGE_TEXT,
+      bg: 'danger',
+      bold: true,
+      priority: 100,
+    });
+    expect(withWarn[1]).toBe(baseLines[1]);
+
+    // Idempotent when called twice
+    expect(prependConfigWarningSegment(withWarn, ['Duplicate'])).toBe(withWarn);
+
+    // Works even on empty lines array
+    const fromEmpty = prependConfigWarningSegment([], ['Corrupt settings']);
+    expect(fromEmpty).toHaveLength(1);
+    expect(fromEmpty[0].segments[0].text).toBe('[! config error]');
+
+    // renderAnsi with configWarnings option: survives whole-line gradient & narrow truncation
+    const rendered = renderAnsi(
+      baseLines,
+      makeConfig('claude', {
+        flexMode: 'full',
+        truncateMode: 'smart',
+        globalFg: 'gradient:aurora',
+      }),
+      makeStatus({ terminal: { width: 32, colorLevel: 3 } }),
+      { configWarnings: ['Malformed settings.json'] },
+    );
+    const renderedLines = rendered.split('\n');
+    expect(stripAnsiCodes(renderedLines[0])).toContain('[! config error]');
+    // Warning badge keeps its dark #1e1e2e (30,30,46) fg on danger bg (#f79db5 -> 247,157,181)
+    expect(renderedLines[0]).toContain(
+      '\u001B[1m\u001B[38;2;30;30;46m\u001B[48;2;247;157;181m[! config error]\u001B[0m',
+    );
   });
 });

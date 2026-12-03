@@ -1,5 +1,11 @@
 import type { NormalizedStatusContext, ResolvedStatuslineConfig } from '../core/types.js';
-import { ansi256ToHex } from './ansi.js';
+import {
+  ansi256ToHex,
+  isProtectedBadgeSegment,
+  prependConfigWarningSegment,
+  splitParensRuns,
+} from './ansi.js';
+import { isGradientSpec, sampleGradientStopColor } from './gradient.js';
 import {
   normalizeRenderedLine,
   normalizeRenderedLines,
@@ -158,6 +164,9 @@ function toCodexColor(
   if (!trimmed) {
     return undefined;
   }
+  if (isGradientSpec(trimmed)) {
+    return sampleGradientStopColor(trimmed, 0.35) ?? undefined;
+  }
   if (VALID_NAMED_CODEX_COLORS.has(trimmed)) {
     return trimmed as CodexColor;
   }
@@ -287,17 +296,61 @@ function exceedsCodexLimits(metrics: CodexTreeMetrics): boolean {
   );
 }
 
+interface BuildSegmentOptions {
+  pillGradientFg?: CodexHexColor;
+  suppressParensDim?: boolean;
+}
+
+function isSameSpec(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) {
+    return false;
+  }
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function resolveCodexSegmentFgColor(
+  segment: RenderedSegment,
+  config: ResolvedStatuslineConfig,
+  theme: ThemePalette,
+  colorEnabled: boolean,
+  pillGradientFg?: CodexHexColor,
+): CodexColor | undefined {
+  if (!colorEnabled) {
+    return undefined;
+  }
+  if (
+    pillGradientFg &&
+    segment.kind === 'widget' &&
+    !segment.rawAnsi &&
+    !segment.runsColored &&
+    !isProtectedBadgeSegment(segment, config)
+  ) {
+    if (segment.fg && isGradientSpec(segment.fg) && !isSameSpec(segment.fg, config.globalFg)) {
+      return toCodexColor(segment.fg, theme, colorEnabled);
+    }
+    return pillGradientFg;
+  }
+  return toCodexColor(
+    segment.fg ?? (segment.dim === true ? 'muted' : config.globalFg),
+    theme,
+    colorEnabled,
+  );
+}
+
 function buildInlineSegmentNode(
   segment: RenderedSegment,
   config: ResolvedStatuslineConfig,
   theme: ThemePalette,
   colorEnabled: boolean,
+  options?: BuildSegmentOptions,
 ): CodexElement {
   const cleanText = stripAnsiCodes(segment.text);
-  const fgColor = toCodexColor(
-    segment.fg ?? (segment.dim ? 'muted' : config.globalFg),
+  const fgColor = resolveCodexSegmentFgColor(
+    segment,
+    config,
     theme,
     colorEnabled,
+    options?.pillGradientFg,
   );
   const isBold = segment.bold ?? Boolean(config.globalBold && segment.kind === 'widget');
   const isItalic = Boolean(segment.italic);
@@ -309,14 +362,68 @@ function buildInlineSegmentNode(
   if (isItalic) textProps.italic = true;
   if (isUnderline) textProps.underline = true;
 
-  let leafNode: CodexElement =
-    Object.keys(textProps).length > 0
-      ? {
+  let leafNode: CodexElement;
+  if (segment.dim === 'parens' && colorEnabled && !options?.suppressParensDim) {
+    const runs = splitParensRuns(cleanText);
+    const hasParens = runs.some((r) => r.inParens);
+    if (hasParens) {
+      const mutedColor = toCodexColor('muted', theme, colorEnabled) ?? 'status-metadata';
+      if (runs.length === 1 && runs[0].inParens) {
+        const parenProps: NonNullable<CodexTextElement['props']> = {
+          color: mutedColor,
+        };
+        if (isItalic) parenProps.italic = true;
+        if (isUnderline) parenProps.underline = true;
+        leafNode = {
           type: 'text',
-          props: textProps,
-          children: [cleanText],
-        }
-      : cleanText;
+          props: parenProps,
+          children: [runs[0].text],
+        };
+      } else {
+        const children: CodexElement[] = runs.map((run) =>
+          run.inParens
+            ? {
+                type: 'text',
+                props: {
+                  color: mutedColor,
+                  ...(isBold ? { weight: 'normal' as const } : {}),
+                },
+                children: [run.text],
+              }
+            : run.text,
+        );
+        leafNode =
+          Object.keys(textProps).length > 0
+            ? {
+                type: 'text',
+                props: textProps,
+                children,
+              }
+            : {
+                type: 'text',
+                children,
+              };
+      }
+    } else {
+      leafNode =
+        Object.keys(textProps).length > 0
+          ? {
+              type: 'text',
+              props: textProps,
+              children: [cleanText],
+            }
+          : cleanText;
+    }
+  } else {
+    leafNode =
+      Object.keys(textProps).length > 0
+        ? {
+            type: 'text',
+            props: textProps,
+            children: [cleanText],
+          }
+        : cleanText;
+  }
 
   if (isValidCodexLinkHref(segment.linkUrl)) {
     leafNode = {
@@ -336,8 +443,12 @@ function buildPillElement(
   theme: ThemePalette,
   colorEnabled: boolean,
   pad: string,
+  segOptions?: BuildSegmentOptions,
 ): CodexElement {
   const codexPad = toCodexPadding(pad);
+  const padSide = config.defaultPaddingSide ?? 'both';
+  const leftPad = codexPad.length > 0 && padSide !== 'right' ? codexPad : '';
+  const rightPad = codexPad.length > 0 && padSide !== 'left' ? codexPad : '';
 
   // Group consecutive `mergeNoPad` segments into tight (`gap: 0`) clusters separated by
   // padded `merge` boundaries (`gap: 1`), because Codex CLI 0.173+ drops standalone `' '`
@@ -349,12 +460,16 @@ function buildPillElement(
     if (r > 0 && !run[r - 1].mergeNoPad) {
       clusters.push([]);
     }
-    const inlineNode = buildInlineSegmentNode(item, config, theme, colorEnabled);
+    const inlineNode = buildInlineSegmentNode(item, config, theme, colorEnabled, segOptions);
     let node: CodexElement = inlineNode;
     if (!pillBg) {
       const itemBg = toCodexColor(item.bg ?? config.globalBg, theme, colorEnabled);
       if (itemBg) {
         // CRITICAL Codex 0.173 invariant: `background` exists ONLY on `row`, NEVER on `text`.
+        const itemChildren: CodexElement[] = [];
+        if (leftPad) itemChildren.push(leftPad);
+        itemChildren.push(inlineNode);
+        if (rightPad) itemChildren.push(rightPad);
         node = {
           type: 'row',
           props: {
@@ -362,7 +477,7 @@ function buildPillElement(
             background: itemBg,
             wrap: 'nowrap',
           },
-          children: codexPad.length > 0 ? [codexPad, inlineNode, codexPad] : [inlineNode],
+          children: itemChildren,
         };
       }
     }
@@ -384,7 +499,7 @@ function buildPillElement(
 
   // CRITICAL Codex 0.173 invariant: `background` exists ONLY on `row`, NEVER on `text`.
   if (pillBg) {
-    if (codexPad.length > 0) {
+    if (leftPad || rightPad) {
       const innerChildren: CodexElement[] =
         clusterNodes.length === 1
           ? clusters[0]
@@ -398,6 +513,10 @@ function buildPillElement(
                 children: clusterNodes,
               },
             ];
+      const pillChildren: CodexElement[] = [];
+      if (leftPad) pillChildren.push(leftPad);
+      pillChildren.push(...innerChildren);
+      if (rightPad) pillChildren.push(rightPad);
       return {
         type: 'row',
         props: {
@@ -405,7 +524,7 @@ function buildPillElement(
           background: pillBg,
           wrap: 'nowrap',
         },
-        children: [codexPad, ...innerChildren, codexPad],
+        children: pillChildren,
       };
     }
 
@@ -440,6 +559,10 @@ interface BuildGroupOptions {
   usePowerlineGlyphs: boolean;
   isRightSide: boolean;
   startPillIndex: number;
+  startLinePillIndex: number;
+  totalLinePills: number;
+  globalGradientSpec?: string;
+  suppressParensDim?: boolean;
 }
 
 function buildGroupElements(
@@ -447,8 +570,16 @@ function buildGroupElements(
   config: ResolvedStatuslineConfig,
   theme: ThemePalette,
   options: BuildGroupOptions,
-): { elements: CodexElement[]; nextPillIndex: number } {
-  const { colorEnabled, usePowerlinePills, usePowerlineGlyphs, isRightSide } = options;
+): { elements: CodexElement[]; nextPillIndex: number; nextLinePillIndex: number } {
+  const {
+    colorEnabled,
+    usePowerlinePills,
+    usePowerlineGlyphs,
+    isRightSide,
+    totalLinePills,
+    globalGradientSpec,
+    suppressParensDim,
+  } = options;
   const isCompact = config.codex?.compact === true;
   // Compact mode strips pill padding and implicit decorative separators so more widgets
   // fit Codex's single-line footer with fewer UiTree nodes.
@@ -457,6 +588,17 @@ function buildGroupElements(
   const sepColor = toCodexColor('separator', theme, colorEnabled);
   const segmentBgs = theme.segmentBgs.length > 0 ? theme.segmentBgs : [theme.surface];
   let pillIndex = options.startPillIndex;
+  let linePillIndex = options.startLinePillIndex;
+
+  const sampleNextPillGradientFg = (): CodexHexColor | undefined => {
+    const idx = linePillIndex;
+    linePillIndex += 1;
+    if (!globalGradientSpec) {
+      return undefined;
+    }
+    const t = idx / Math.max(1, totalLinePills - 1);
+    return sampleGradientStopColor(globalGradientSpec, t) ?? undefined;
+  };
 
   if (usePowerlinePills) {
     const builtPills: Array<{ element: CodexElement; bg: CodexColor }> = [];
@@ -487,8 +629,12 @@ function buildGroupElements(
         pillBg = toCodexColor(chosen, theme, colorEnabled) ?? 'surface';
       }
 
+      const pillGradientFg = sampleNextPillGradientFg();
       builtPills.push({
-        element: buildPillElement(run, pillBg, config, theme, colorEnabled, pad),
+        element: buildPillElement(run, pillBg, config, theme, colorEnabled, pad, {
+          pillGradientFg,
+          suppressParensDim,
+        }),
         bg: pillBg,
       });
 
@@ -496,13 +642,14 @@ function buildGroupElements(
     }
 
     if (builtPills.length === 0) {
-      return { elements: [], nextPillIndex: pillIndex };
+      return { elements: [], nextPillIndex: pillIndex, nextLinePillIndex: linePillIndex };
     }
 
     if (!usePowerlineGlyphs) {
       return {
         elements: builtPills.map((p) => p.element),
         nextPillIndex: pillIndex,
+        nextLinePillIndex: linePillIndex,
       };
     }
 
@@ -591,12 +738,31 @@ function buildGroupElements(
       });
     }
 
-    return { elements, nextPillIndex: pillIndex };
+    return { elements, nextPillIndex: pillIndex, nextLinePillIndex: linePillIndex };
   }
 
   // Plain (non-Powerline) mode: parent row uses `gap: 1`, with optional separator tokens.
   const elements: CodexElement[] = [];
+  let lastWidgetColors: { fg?: CodexColor; bg?: CodexColor } | undefined;
   let i = 0;
+
+  const buildPlainSeparatorElement = (
+    text: string,
+    fg: CodexColor | undefined,
+    bg: CodexColor | undefined,
+  ): CodexElement => {
+    const inner: CodexElement = fg
+      ? { type: 'text', props: { color: fg }, children: [text] }
+      : text;
+    if (bg) {
+      return {
+        type: 'row',
+        props: { gap: 0, background: bg, wrap: 'nowrap' },
+        children: [inner],
+      };
+    }
+    return inner;
+  };
 
   while (i < segments.length) {
     const seg = segments[i];
@@ -605,8 +771,16 @@ function buildGroupElements(
       const cleanSep = stripAnsiCodes(seg.text);
       const sepText = cleanSep.trim() || cleanSep;
       if (sepText.length > 0) {
-        const color = toCodexColor(seg.fg ?? 'separator', theme, colorEnabled);
-        elements.push(color ? { type: 'text', props: { color }, children: [sepText] } : sepText);
+        const inherit =
+          config.inheritSeparatorColors === true &&
+          lastWidgetColors !== undefined &&
+          !seg.fg &&
+          !seg.bg;
+        const color = inherit
+          ? lastWidgetColors!.fg
+          : toCodexColor(seg.fg ?? 'separator', theme, colorEnabled);
+        const bg = inherit ? lastWidgetColors!.bg : toCodexColor(seg.bg, theme, colorEnabled);
+        elements.push(buildPlainSeparatorElement(sepText, color, bg));
       }
       i += 1;
       continue;
@@ -637,10 +811,13 @@ function buildGroupElements(
       i - run.length >= 0 &&
       segments[i - run.length]?.kind === 'widget'
     ) {
+      const inherit = config.inheritSeparatorColors === true && lastWidgetColors !== undefined;
       elements.push(
-        sepColor
-          ? { type: 'text', props: { color: sepColor }, children: [defaultSep] }
-          : defaultSep,
+        buildPlainSeparatorElement(
+          defaultSep,
+          inherit ? lastWidgetColors!.fg : sepColor,
+          inherit ? lastWidgetColors!.bg : undefined,
+        ),
       );
     }
 
@@ -649,17 +826,37 @@ function buildGroupElements(
       theme,
       colorEnabled,
     );
+    const pillGradientFg = sampleNextPillGradientFg();
     pillIndex += 1;
-    elements.push(buildPillElement(run, explicitBg, config, theme, colorEnabled, pad));
+    elements.push(
+      buildPillElement(run, explicitBg, config, theme, colorEnabled, pad, {
+        pillGradientFg,
+        suppressParensDim,
+      }),
+    );
+
+    const lastSeg = run[run.length - 1];
+    if (lastSeg) {
+      const lastFg = resolveCodexSegmentFgColor(
+        lastSeg,
+        config,
+        theme,
+        colorEnabled,
+        pillGradientFg,
+      );
+      const lastBg = toCodexColor(lastSeg.bg, theme, colorEnabled) ?? explicitBg;
+      lastWidgetColors = { fg: lastFg, bg: lastBg };
+    }
 
     i += 1;
   }
 
-  return { elements, nextPillIndex: pillIndex };
+  return { elements, nextPillIndex: pillIndex, nextLinePillIndex: linePillIndex };
 }
 
 interface BuildTreeOptions {
   suppressPowerlineGlyphs?: boolean;
+  suppressParensDim?: boolean;
 }
 
 function buildTreeFromSingleLine(
@@ -680,6 +877,9 @@ function buildTreeFromSingleLine(
   // Powerline pills abut directly (`gap: 0`) both with separator glyphs and in flat
   // `style: 'none'` mode, while plain non-Powerline widgets rely on `gap: 1`.
   const groupGap = usePowerlinePills ? 0 : 1;
+  const totalLinePills = collectWidgetPillSpans(normalized).length;
+  const globalGradientSpec =
+    colorEnabled && isGradientSpec(config.globalFg) ? config.globalFg : undefined;
 
   const hasFlex = normalized.segments.some((s) => s.kind === 'flex');
 
@@ -694,6 +894,7 @@ function buildTreeFromSingleLine(
     }
 
     let nextPillIndex = 0;
+    let nextLinePillIndex = 0;
     const builtRuns: Array<{ runIdx: number; elements: CodexElement[] }> = [];
     for (let r = 0; r < rawRuns.length; r += 1) {
       const built = buildGroupElements(rawRuns[r], config, theme, {
@@ -702,8 +903,13 @@ function buildTreeFromSingleLine(
         usePowerlineGlyphs,
         isRightSide: r > 0 && rawRuns.length > 1,
         startPillIndex: nextPillIndex,
+        startLinePillIndex: nextLinePillIndex,
+        totalLinePills,
+        globalGradientSpec,
+        suppressParensDim: options.suppressParensDim,
       });
       nextPillIndex = built.nextPillIndex;
+      nextLinePillIndex = built.nextLinePillIndex;
       if (built.elements.length > 0) {
         builtRuns.push({ runIdx: r, elements: built.elements });
       }
@@ -750,6 +956,10 @@ function buildTreeFromSingleLine(
     usePowerlineGlyphs,
     isRightSide: false,
     startPillIndex: 0,
+    startLinePillIndex: 0,
+    totalLinePills,
+    globalGradientSpec,
+    suppressParensDim: options.suppressParensDim,
   });
   if (built.elements.length === 0) {
     return null;
@@ -983,6 +1193,11 @@ function truncateCodexTreeToWidth(
   return { line: workingLine, tree };
 }
 
+export interface RenderCodexUiTreeOptions {
+  /** Optional configuration load warnings surfaced as a leading `[! config error]` badge. */
+  configWarnings?: string[];
+}
+
 /**
  * Render canonical `RenderedLine[]` IR into a Codex 0.173.0 compliant `UiTree`,
  * strictly enforcing:
@@ -990,6 +1205,9 @@ function truncateCodexTreeToWidth(
  * - Required non-negative `gap` on every `row`
  * - `background` ONLY on `row`, never on `text`
  * - `link.href` restricted to `http://` / `https://` without control chars (`<= 8 KiB`)
+ * - Graceful `gradient:...` OKLab color sampling (per-widget stop + whole-line pill sweep)
+ * - `dim: 'parens'` muted child splitting with automatic single-node fallback near budget
+ * - `defaultPaddingSide` (`both` | `left` | `right`) with NBSP padding preservation
  * - Single-line terminal width budget (`truncateMode`: `'smart' | 'drop' | 'ellipsis'`) so Codex
  *   never squeezes rightmost pills and wraps them onto a second line
  * - Hard limits: <= 64 KiB JSON, <= 16 KiB leaf text, <= 256 non-null nodes, depth <= 16
@@ -998,16 +1216,25 @@ export function renderCodexUiTree(
   lines: RenderedLine[],
   config: ResolvedStatuslineConfig,
   status: NormalizedStatusContext,
+  options?: RenderCodexUiTreeOptions,
 ): CodexUiTree {
   const theme = getTheme(config.theme);
-  let workingLine = applyMaxItemsLimit(flattenLinesForCodex(lines, config), config.codex?.maxItems);
+  const linesWithWarnings = prependConfigWarningSegment(lines, options?.configWarnings);
+  let workingLine = applyMaxItemsLimit(
+    flattenLinesForCodex(linesWithWarnings, config),
+    config.codex?.maxItems,
+  );
 
   if (workingLine.segments.length === 0) {
     return null;
   }
 
   let suppressPowerlineGlyphs = false;
-  let tree = buildTreeFromSingleLine(workingLine, config, theme, { suppressPowerlineGlyphs });
+  let suppressParensDim = false;
+  let tree = buildTreeFromSingleLine(workingLine, config, theme, {
+    suppressPowerlineGlyphs,
+    suppressParensDim,
+  });
   if (tree === null) {
     return null;
   }
@@ -1023,7 +1250,10 @@ export function renderCodexUiTree(
           break;
         }
         workingLine = nextLine;
-        tree = buildTreeFromSingleLine(workingLine, config, theme, { suppressPowerlineGlyphs });
+        tree = buildTreeFromSingleLine(workingLine, config, theme, {
+          suppressPowerlineGlyphs,
+          suppressParensDim,
+        });
         if (tree === null) {
           return null;
         }
@@ -1033,6 +1263,7 @@ export function renderCodexUiTree(
     if (measureCodexUiTreeWidth(tree) > maxAllowedWidth) {
       const fitted = truncateCodexTreeToWidth(workingLine, tree, config, theme, maxAllowedWidth, {
         suppressPowerlineGlyphs,
+        suppressParensDim,
       });
       workingLine = fitted.line;
       tree = fitted.tree;
@@ -1042,7 +1273,24 @@ export function renderCodexUiTree(
     }
   }
 
-  // First graceful step if Powerline caps/transitions push past Codex limits:
+  // First graceful step if nested `dim: 'parens'` text children push past Codex limits:
+  // collapse parenthesized splits back into single text nodes before dropping glyphs or widgets.
+  if (
+    exceedsCodexLimits(measureCodexUiTree(tree)) &&
+    !suppressParensDim &&
+    workingLine.segments.some((s) => s.dim === 'parens')
+  ) {
+    suppressParensDim = true;
+    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+      suppressPowerlineGlyphs,
+      suppressParensDim,
+    });
+    if (tree === null) {
+      return null;
+    }
+  }
+
+  // Second graceful step if Powerline caps/transitions still push past Codex limits:
   // drop Powerline glyph wrappers before sacrificing any widgets.
   if (
     exceedsCodexLimits(measureCodexUiTree(tree)) &&
@@ -1050,7 +1298,10 @@ export function renderCodexUiTree(
     config.powerline.style !== 'none'
   ) {
     suppressPowerlineGlyphs = true;
-    tree = buildTreeFromSingleLine(workingLine, config, theme, { suppressPowerlineGlyphs });
+    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+      suppressPowerlineGlyphs,
+      suppressParensDim,
+    });
     if (tree === null) {
       return null;
     }
@@ -1079,7 +1330,10 @@ export function renderCodexUiTree(
       workingLine = normalizeRenderedLine({
         segments: [{ ...seg, text: safeText }],
       });
-      tree = buildTreeFromSingleLine(workingLine, config, theme, { suppressPowerlineGlyphs });
+      tree = buildTreeFromSingleLine(workingLine, config, theme, {
+        suppressPowerlineGlyphs,
+        suppressParensDim,
+      });
       if (tree === null || !exceedsCodexLimits(measureCodexUiTree(tree))) {
         break;
       }
@@ -1100,7 +1354,10 @@ export function renderCodexUiTree(
 
     const nextSegments = workingLine.segments.filter((_, idx) => idx !== dropIdx);
     workingLine = normalizeRenderedLine({ segments: nextSegments, align: workingLine.align });
-    tree = buildTreeFromSingleLine(workingLine, config, theme, { suppressPowerlineGlyphs });
+    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+      suppressPowerlineGlyphs,
+      suppressParensDim,
+    });
     if (tree === null) {
       return null;
     }

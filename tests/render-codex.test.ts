@@ -26,8 +26,10 @@ import {
   renderCodexTreePreviewAnsi,
   renderCodexUiTree,
   type CodexElement,
+  type CodexTextElement,
   type CodexUiTree,
 } from '../src/render/codex-ui.js';
+import { sampleGradientStopColor } from '../src/render/gradient.js';
 import {
   createFlexSegment,
   createSeparatorSegment,
@@ -1237,6 +1239,377 @@ describe('renderCodexUiTree', () => {
       children: [' ', '0/1M', ' ', '0%', ' '],
     };
     expect(stripAnsiCodes(renderCodexTreePreviewAnsi(bareSpaceRow, 80))).toBe('0/1M0%');
+  });
+
+  it('samples per-widget and whole-line OKLab gradient hex colors across pills while staying <= 256 nodes', () => {
+    // 1. Per-widget gradients (preset, dash-hex, comma-hex, and invalid fallback)
+    const perWidgetLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'g1',
+            widgetType: 'model',
+            text: 'Aurora',
+            fg: 'gradient:aurora',
+            priority: 90,
+          }),
+          createWidgetSegment({
+            id: 'g2',
+            widgetType: 'cwd',
+            text: 'DashHex',
+            fg: 'gradient:ff0000-00ff00',
+            priority: 85,
+          }),
+          createWidgetSegment({
+            id: 'g3',
+            widgetType: 'git-branch',
+            text: 'CommaHex',
+            fg: 'gradient:hex:#38bdf8,#f472b6',
+            priority: 80,
+          }),
+          createWidgetSegment({
+            id: 'g4',
+            widgetType: 'custom-text',
+            text: 'BadGrad',
+            fg: 'gradient:doesnotexist',
+            priority: 75,
+          }),
+        ],
+      },
+    ];
+    const perWidgetTree = renderCodexUiTree(perWidgetLines, baseConfig, status);
+    expect(perWidgetTree).not.toBeNull();
+    assertValidCodexTree(perWidgetTree);
+    const perWidgetJson = JSON.stringify(perWidgetTree);
+    expect(perWidgetJson).toContain(
+      `"color":"${sampleGradientStopColor('gradient:aurora', 0.35)}"`,
+    );
+    expect(perWidgetJson).toContain(
+      `"color":"${sampleGradientStopColor('gradient:ff0000-00ff00', 0.35)}"`,
+    );
+    expect(perWidgetJson).toContain(
+      `"color":"${sampleGradientStopColor('gradient:hex:#38bdf8,#f472b6', 0.35)}"`,
+    );
+    expect(perWidgetJson).not.toContain('gradient:');
+
+    // 2. Whole-line globalFg gradient sweeps sampled #rrggbb across pills (including across flex groups)
+    //    while protecting self-colored badges and explicit per-widget gradient overrides.
+    const sweepLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'p0',
+            widgetType: 'harness',
+            text: 'CDX',
+            fg: '#181825',
+            bg: '#a6e3a1',
+            bold: true,
+            priority: 95,
+          }),
+          createWidgetSegment({
+            id: 'p1',
+            widgetType: 'model',
+            text: 'Model',
+            fg: 'widgets.model',
+            priority: 90,
+          }),
+          createFlexSegment('f1'),
+          createWidgetSegment({
+            id: 'p2',
+            widgetType: 'cwd',
+            text: 'Repo',
+            fg: 'widgets.cwd',
+            priority: 85,
+          }),
+          createWidgetSegment({
+            id: 'p3',
+            widgetType: 'session-cost',
+            text: '$0.25',
+            fg: 'widgets.cost',
+            priority: 80,
+          }),
+        ],
+      },
+    ];
+    const plSweepConfig = {
+      ...baseConfig,
+      globalFg: 'gradient:ff0000-0000ff',
+      powerline: {
+        ...baseConfig.powerline,
+        enabled: true,
+        style: 'arrow' as const,
+        startCap: '\uE0B2',
+        endCap: '\uE0B0',
+      },
+    };
+    const sweepTree = renderCodexUiTree(
+      sweepLines,
+      plSweepConfig,
+      getMockStatusContext('codex', { terminalWidth: 140 }),
+    );
+    expect(sweepTree).not.toBeNull();
+    assertValidCodexTree(sweepTree);
+
+    const sweepJson = JSON.stringify(sweepTree);
+    // Protected harness badge retains dark #181825 fg on #a6e3a1 bg
+    expect(sweepJson).toContain('"background":"#a6e3a1"');
+    expect(sweepJson).toContain('"color":"#181825"');
+    // Pills 1, 2, 3 out of 4 pills sample t = 1/3, 2/3, 1.0 along OKLab #ff0000 -> #0000ff
+    const c1 = sampleGradientStopColor('gradient:ff0000-0000ff', 1 / 3)!;
+    const c2 = sampleGradientStopColor('gradient:ff0000-0000ff', 2 / 3)!;
+    const c3 = sampleGradientStopColor('gradient:ff0000-0000ff', 1)!;
+    expect(new Set([c1, c2, c3]).size).toBe(3);
+    expect(sweepJson).toContain(`"color":"${c1}"`);
+    expect(sweepJson).toContain(`"color":"${c2}"`);
+    expect(sweepJson).toContain(`"color":"${c3}"`);
+
+    // colorLevel === 'none' strips all gradient colors cleanly
+    const noColorSweep = renderCodexUiTree(
+      sweepLines,
+      { ...plSweepConfig, colorLevel: 'none' },
+      status,
+    );
+    assertValidCodexTree(noColorSweep);
+    expect(JSON.stringify(noColorSweep)).not.toContain('"color":');
+
+    // 3. Stress test: 160 widgets with whole-line gradient + Powerline arrows stays strictly <= 256 nodes
+    const manyGradientSegs = Array.from({ length: 160 }, (_, idx) =>
+      createWidgetSegment({
+        id: `mg-${idx}`,
+        widgetType: 'custom-text',
+        text: `P${idx}`,
+        priority: idx === 0 ? 100 : 10,
+      }),
+    );
+    const stressTree = renderCodexUiTree(
+      [{ segments: manyGradientSegs }],
+      { ...plSweepConfig, truncateMode: 'none' },
+      getMockStatusContext('codex', { terminalWidth: 400 }),
+    );
+    expect(stressTree).not.toBeNull();
+    assertValidCodexTree(stressTree);
+    expect(measureCodexUiTree(stressTree).nodeCount).toBeLessThanOrEqual(CODEX_LIMITS.MAX_NODES);
+    expect(JSON.stringify(stressTree)).toContain('P0');
+  });
+
+  it("splits dim: 'parens' into muted CodexTextElement children and falls back to single nodes near the 256-node budget", () => {
+    const collectTextNodes = (node: CodexUiTree): CodexTextElement[] => {
+      if (!node || typeof node === 'string') return [];
+      const found: CodexTextElement[] = node.type === 'text' ? [node] : [];
+      for (const child of node.children) {
+        found.push(...collectTextNodes(child));
+      }
+      return found;
+    };
+
+    // 1. Mixed outer + parenthesized text with bold: outer stays bold + fg, paren child is muted + normal weight
+    const lines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'm1',
+            widgetType: 'model',
+            text: 'GPT-6.2-Sol (xhigh) ok',
+            fg: 'widgets.model',
+            bold: true,
+            dim: 'parens',
+            priority: 95,
+          }),
+          createWidgetSegment({
+            id: 'm2',
+            widgetType: 'custom-text',
+            text: 'NoParens',
+            fg: 'widgets.cwd',
+            dim: 'parens',
+            priority: 90,
+          }),
+          createWidgetSegment({
+            id: 'm3',
+            widgetType: 'custom-text',
+            text: '(only)',
+            fg: 'widgets.git',
+            dim: 'parens',
+            priority: 85,
+          }),
+        ],
+      },
+    ];
+
+    const tree = renderCodexUiTree(lines, baseConfig, status);
+    expect(tree).not.toBeNull();
+    assertValidCodexTree(tree);
+
+    const textNodes = collectTextNodes(tree);
+    // Find outer model text node
+    const modelOuter = textNodes.find(
+      (n) => n.children.includes('GPT-6.2-Sol ') && n.children.includes(' ok'),
+    );
+    expect(modelOuter).toBeDefined();
+    expect(modelOuter?.props?.color).toBe('#b4befe');
+    expect(modelOuter?.props?.weight).toBe('bold');
+    // Nested paren child has muted color (#a6adc8 in catppuccin-mocha) and normal weight
+    expect(modelOuter?.children).toContainEqual({
+      type: 'text',
+      props: { color: '#a6adc8', weight: 'normal' },
+      children: ['(xhigh)'],
+    });
+
+    // No-paren segment keeps its normal fg color (#99c0fb), NOT muted
+    const noParenNode = textNodes.find((n) => n.children.includes('NoParens'));
+    expect(noParenNode?.props?.color).toBe('#99c0fb');
+
+    // Entirely parenthesized segment renders directly as muted single text node
+    const onlyParenNode = textNodes.find((n) => n.children.includes('(only)'));
+    expect(onlyParenNode?.props?.color).toBe('#a6adc8');
+
+    // Preview preserves exact visible string
+    const previewPlain = stripAnsiCodes(renderCodexTreePreviewAnsi(tree, 100));
+    expect(previewPlain).toBe('GPT-6.2-Sol (xhigh) ok │ NoParens │ (only)');
+
+    // 2. Budget fallback: 70 `dim: 'parens'` widgets without separators:
+    //    - With paren splitting: 1 root + 70 * 4 = 281 nodes (> 256)
+    //    - Collapsed fallback: 1 root + 70 * 2 = 141 nodes (<= 256) -> ALL 70 widgets survive!
+    const seventyParenWidgets = Array.from({ length: 70 }, (_, idx) =>
+      createWidgetSegment({
+        id: `dp-${idx}`,
+        widgetType: 'custom-text',
+        text: `w${idx} (m)`,
+        fg: '#cdd6f4',
+        dim: 'parens',
+        priority: 50,
+      }),
+    );
+    const budgetTree = renderCodexUiTree(
+      [{ segments: seventyParenWidgets }],
+      {
+        ...baseConfig,
+        defaultSeparator: '',
+        truncateMode: 'none',
+        powerline: { ...baseConfig.powerline, enabled: false },
+      },
+      getMockStatusContext('codex', { terminalWidth: 1000 }),
+    );
+    expect(budgetTree).not.toBeNull();
+    assertValidCodexTree(budgetTree);
+    const budgetMetrics = measureCodexUiTree(budgetTree);
+    expect(budgetMetrics.nodeCount).toBeLessThanOrEqual(CODEX_LIMITS.MAX_NODES);
+    const budgetJson = JSON.stringify(budgetTree);
+    expect(budgetJson).toContain('w0 (m)');
+    expect(budgetJson).toContain('w69 (m)');
+    // Single-node fallback does not emit split muted children
+    expect(budgetJson).not.toContain('"#a6adc8"');
+  });
+
+  it('respects defaultPaddingSide (both, left, right) on Codex Powerline and explicit-bg pills while preserving NBSP invariants', () => {
+    const lines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: '1',
+            widgetType: 'model',
+            text: 'Opus',
+            fg: 'widgets.model',
+            priority: 90,
+          }),
+          createWidgetSegment({
+            id: '2',
+            widgetType: 'session-cost',
+            text: '$0.10',
+            fg: 'widgets.cost',
+            priority: 80,
+          }),
+        ],
+      },
+    ];
+
+    const flatPl = {
+      ...baseConfig,
+      powerline: {
+        ...baseConfig.powerline,
+        enabled: true,
+        style: 'none' as const,
+        startCap: '',
+        endCap: '',
+      },
+    };
+
+    const bothTree = renderCodexUiTree(
+      lines,
+      { ...flatPl, defaultPadding: ' ', defaultPaddingSide: 'both' },
+      status,
+    );
+    const leftTree = renderCodexUiTree(
+      lines,
+      { ...flatPl, defaultPadding: ' ', defaultPaddingSide: 'left' },
+      status,
+    );
+    const rightTree = renderCodexUiTree(
+      lines,
+      { ...flatPl, defaultPadding: ' ', defaultPaddingSide: 'right' },
+      status,
+    );
+
+    assertValidCodexTree(bothTree);
+    assertValidCodexTree(leftTree);
+    assertValidCodexTree(rightTree);
+
+    // Check NBSP children on pill 0
+    if (bothTree && typeof bothTree === 'object' && bothTree.type === 'row') {
+      const p0 = bothTree.children[0];
+      expect(p0 && typeof p0 === 'object' && p0.type === 'row').toBe(true);
+      if (p0 && typeof p0 === 'object' && p0.type === 'row') {
+        expect(p0.children[0]).toBe('\u00A0');
+        expect(p0.children[p0.children.length - 1]).toBe('\u00A0');
+      }
+    }
+    if (leftTree && typeof leftTree === 'object' && leftTree.type === 'row') {
+      const p0 = leftTree.children[0];
+      expect(p0 && typeof p0 === 'object' && p0.type === 'row').toBe(true);
+      if (p0 && typeof p0 === 'object' && p0.type === 'row') {
+        expect(p0.children[0]).toBe('\u00A0');
+        expect(p0.children[p0.children.length - 1]).not.toBe('\u00A0');
+      }
+    }
+    if (rightTree && typeof rightTree === 'object' && rightTree.type === 'row') {
+      const p0 = rightTree.children[0];
+      expect(p0 && typeof p0 === 'object' && p0.type === 'row').toBe(true);
+      if (p0 && typeof p0 === 'object' && p0.type === 'row') {
+        expect(p0.children[0]).not.toBe('\u00A0');
+        expect(p0.children[p0.children.length - 1]).toBe('\u00A0');
+      }
+    }
+
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(bothTree, 80))).toBe(' Opus  $0.10 ');
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(leftTree, 80))).toBe(' Opus $0.10');
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(rightTree, 80))).toBe('Opus $0.10 ');
+    expect(measureCodexUiTreeWidth(leftTree)).toBe(measureCodexUiTreeWidth(bothTree) - 2);
+    expect(measureCodexUiTreeWidth(rightTree)).toBe(measureCodexUiTreeWidth(bothTree) - 2);
+  });
+
+  it('prepends protected [! config error] warning badge onto Codex UI Tree when configWarnings is non-empty', () => {
+    const lines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'm1',
+            widgetType: 'model',
+            text: 'GPT-6.2-Sol',
+            fg: 'widgets.model',
+            priority: 90,
+          }),
+        ],
+      },
+    ];
+    const tree = renderCodexUiTree(lines, { ...baseConfig, globalFg: 'gradient:aurora' }, status, {
+      configWarnings: ['Broken settings.json'],
+    });
+    expect(tree).not.toBeNull();
+    assertValidCodexTree(tree);
+    const json = JSON.stringify(tree);
+    expect(json).toContain('[! config error]');
+    // Warning row uses danger hex (#f79db5 in catppuccin-mocha) and dark #1e1e2e fg (protected from gradient)
+    expect(json).toContain('"background":"#f79db5"');
+    expect(json).toContain('"color":"#1e1e2e"');
   });
 });
 
