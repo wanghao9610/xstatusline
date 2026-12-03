@@ -2,6 +2,8 @@ import { stripAnsiCodes } from './width.js';
 
 export type SegmentKind = 'widget' | 'separator' | 'flex';
 
+export type SegmentDimMode = boolean | 'parens';
+
 export interface RenderedSegment {
   id: string;
   kind: SegmentKind;
@@ -13,7 +15,8 @@ export interface RenderedSegment {
   fg?: string;
   bg?: string;
   bold?: boolean;
-  dim?: boolean;
+  /** Whole-segment dim (`true`) or parenthesized-substring-only dim (`'parens'`). */
+  dim?: SegmentDimMode;
   italic?: boolean;
   underline?: boolean;
   /** OSC 8 clickable hyperlink URL (e.g. file:// or vscode://). */
@@ -22,6 +25,10 @@ export interface RenderedSegment {
   mergeWithNext?: boolean;
   /** When `mergeWithNext` is true, join with zero spacing instead of a single space. */
   mergeNoPad?: boolean;
+  /** Exclude this segment (and trailing segments on the same row) from Powerline auto-alignment. */
+  excludeFromAutoAlign?: boolean;
+  /** True when `text` already embeds targeted inline color runs (e.g. leveled effort or status history). */
+  runsColored?: boolean;
   /** Higher priority segments are kept longer on narrow terminals (0..100). */
   priority: number;
   /** Minimum readable width hint (reserved for future soft-truncation layouts). */
@@ -48,7 +55,7 @@ export function createWidgetSegment(
 export function createSeparatorSegment(
   id: string,
   text: string,
-  options?: { fg?: string; bg?: string; dim?: boolean },
+  options?: { fg?: string; bg?: string; dim?: SegmentDimMode },
 ): RenderedSegment {
   return {
     id,

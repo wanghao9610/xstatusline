@@ -23,6 +23,14 @@ export interface QuotaBucket {
   windowSeconds?: number;
   /** Remaining discrete credit/quota amount (e.g. AGY `remaining_amount`). */
   remainingAmount?: number;
+  /** Spent amount in USD (or `currency`) for spend-limit / on-demand buckets. */
+  usedUsd?: number;
+  /** Configured spending cap in USD (or `currency`). */
+  limitUsd?: number;
+  /** Optional ISO currency code (e.g. `'USD'`, `'EUR'`). */
+  currency?: string;
+  /** Optional quota billing period descriptor (e.g. `'monthly'`, `'daily'`). */
+  period?: string;
 }
 
 export interface BankedResetsInfo {
@@ -37,6 +45,13 @@ export interface CreditsInfo {
   used?: number;
 }
 
+export interface PromptCacheMissCause {
+  causes: string[];
+  toolsAdded?: number;
+  toolsRemoved?: number;
+  systemCharDelta?: number;
+}
+
 export interface PromptCacheInfo {
   /**
    * Cache hit ratio in [0, 1], computed using each harness's canonical denominator:
@@ -47,11 +62,20 @@ export interface PromptCacheInfo {
   hitRatio?: number;
   warm?: boolean;
   ttlSeconds?: number;
+  /** Human-readable TTL label reported by host (e.g. `'5m'`, `'1h'`). */
+  ttlLabel?: string;
   /** Expiration timestamp (epoch ms). */
   expiresAt?: number;
   requests?: number;
   misses?: number;
   recacheTokensIfCold?: number;
+  expectedRebuilds?: number;
+  cacheWriteTokens?: number;
+  missRecacheTokens?: number;
+  /** Epoch ms timestamp of the most recent prompt cache miss. */
+  lastMissAt?: number;
+  lastMissCause?: PromptCacheMissCause;
+  missCauses?: Record<string, number>;
 }
 
 export interface TokenSpeedInfo {
@@ -82,6 +106,15 @@ export interface SandboxInfo {
   enabled: boolean;
   allowNetwork?: boolean;
   profileName?: string;
+  /** Host-reported filesystem isolation mode (e.g. Codex `permissions.file_system.type`). */
+  fileSystemType?: string;
+}
+
+export interface PullRequestCiChecks {
+  state: 'passing' | 'failing' | 'pending';
+  failing: number;
+  pending: number;
+  success: number;
 }
 
 export interface PullRequestInfo {
@@ -90,6 +123,48 @@ export interface PullRequestInfo {
   reviewState?: string;
   isDraft?: boolean;
   title?: string;
+  kind?: 'pr' | 'mr';
+  ciChecks?: PullRequestCiChecks;
+}
+
+export type ServiceStatusHistoryLevel = 'none' | 'minor' | 'major' | 'critical';
+
+export interface ServiceStatusInfo {
+  indicator: string;
+  description?: string;
+  history?: ServiceStatusHistoryLevel[];
+  stale?: boolean;
+}
+
+export interface CompactionDetailsInfo {
+  auto: number;
+  manual: number;
+  unknown: number;
+  reclaimedTokens: number;
+}
+
+export interface SkillsActivityInfo {
+  current?: string;
+  totalCalls: number;
+  recent: string[];
+}
+
+export interface ExtraUsageInfo {
+  enabled: boolean;
+  utilization?: number;
+  usedUsd?: number;
+  limitUsd?: number;
+  remainingUsd?: number;
+  todayUsd?: number;
+  dailyBudgetUsd?: number;
+  currency?: string;
+  resetsAt?: number;
+}
+
+export interface CodexSessionStateInfo {
+  durationMs?: number;
+  turnDurationMs?: number;
+  turnCount?: number;
 }
 
 export interface NormalizedStatusContext {
@@ -99,10 +174,13 @@ export interface NormalizedStatusContext {
     version?: string;
     planTier?: string;
     accountEmail?: string;
+    profile?: string;
+    serviceStatus?: ServiceStatusInfo;
   };
   session: {
     id?: string;
     name?: string;
+    promptId?: string;
     agentState?: 'idle' | 'thinking' | 'working' | 'tool_use' | string;
     effort?: string;
     fastMode?: boolean;
@@ -114,11 +192,16 @@ export interface NormalizedStatusContext {
     outputStyle?: string;
     thinkingEnabled?: boolean;
     cycleMode?: string;
+    approvalReviewer?: string;
+    voiceEnabled?: boolean;
+    remoteControlEnabled?: boolean;
     toolConfirmationPending?: boolean;
     /** Queued user input count from host harness (retained for JSON output & future widgets). */
     pendingInputCount?: number;
     turnCount?: number;
     compactionCount?: number;
+    compactionDetails?: CompactionDetailsInfo;
+    skills?: SkillsActivityInfo;
     /** Host-reported 200k-token threshold flag (retained for JSON output & future widgets). */
     exceeds200k?: boolean;
   };
@@ -126,6 +209,8 @@ export interface NormalizedStatusContext {
     id?: string;
     displayName: string;
     reasoningEffort?: string;
+    provider?: string;
+    accessProgram?: string;
   };
   contextWindow?: {
     usedTokens?: number;
@@ -167,6 +252,8 @@ export interface NormalizedStatusContext {
     weekly?: QuotaBucket;
     /** Additional named buckets (e.g. `spend_limit`, `on-demand`, per-model limits; retained for JSON output & future widgets). */
     extra?: Record<string, QuotaBucket>;
+    extraUsage?: ExtraUsageInfo;
+    modelQuotas?: Record<string, QuotaBucket>;
     bankedResets?: BankedResetsInfo;
     credits?: CreditsInfo;
   };
@@ -175,11 +262,16 @@ export interface NormalizedStatusContext {
   workspace: {
     cwd: string;
     projectDir?: string;
+    addedDirs?: string[];
+    repoRoot?: string;
   };
   vcs?: {
-    type: 'git' | 'jj';
+    type: 'git' | 'jj' | 'hg';
     branch?: string;
     worktree?: string;
+    worktreeMode?: boolean;
+    worktreeBranch?: string;
+    originalBranch?: string;
     dirty?: boolean;
     staged?: number;
     unstaged?: number;
@@ -193,6 +285,13 @@ export interface NormalizedStatusContext {
     remoteHost?: string;
     remoteOwner?: string;
     remoteRepo?: string;
+    upstreamHost?: string;
+    upstreamOwner?: string;
+    upstreamRepo?: string;
+    isFork?: boolean;
+    jjChangeId?: string;
+    jjDescription?: string;
+    jjBookmarks?: string[];
     pr?: PullRequestInfo;
   };
   terminal: {
@@ -326,6 +425,10 @@ export interface RenderPipelineOptions {
   cacheDir?: string;
   /** Optional pre-computed token speed (e.g. stateful Codex MCP delta tracker). */
   speed?: TokenSpeedInfo;
+  /** Optional pre-computed Codex MCP session timing/turn state. */
+  codexSessionState?: CodexSessionStateInfo;
+  /** Optional configuration load warnings surfaced by the renderer (e.g. corrupt config badge). */
+  configWarnings?: string[];
   /** Whether `custom-command` widgets may execute shell commands (defaults to `true`). */
   allowCustomCommands?: boolean;
 }

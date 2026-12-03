@@ -1,6 +1,6 @@
 import { normalizeMergeMode, type WidgetConfig } from '../config/schema.js';
 import type { HarnessId, WidgetContext, WidgetDefinition } from '../core/types.js';
-import { createWidgetSegment, type RenderedSegment } from '../render/ir.js';
+import { createWidgetSegment, type RenderedSegment, type SegmentDimMode } from '../render/ir.js';
 import { displayWidth, truncateAnsi } from '../render/width.js';
 
 /**
@@ -18,6 +18,28 @@ export function isHarnessCompatible(
 }
 
 /**
+ * Return true when raw-value rendering is active via either per-widget `rawValue`
+ * or global `minimalistMode`.
+ */
+export function isEffectiveRawValue(
+  widgetConfig: Pick<WidgetConfig, 'rawValue'>,
+  ctx: Pick<WidgetContext, 'config'>,
+): boolean {
+  return widgetConfig.rawValue === true || ctx.config.minimalistMode === true;
+}
+
+/**
+ * Resolve the effective widget glyph, letting `widgetConfig.glyph` override or suppress (`''`)
+ * the theme's default icon.
+ */
+export function resolveWidgetGlyph(
+  widgetConfig: Pick<WidgetConfig, 'glyph'>,
+  defaultIcon: string,
+): string {
+  return widgetConfig.glyph !== undefined ? widgetConfig.glyph : defaultIcon;
+}
+
+/**
  * Prefix an icon onto text if icon is non-empty.
  */
 export function withIcon(icon: string, text: string, joiner = ' '): string {
@@ -29,30 +51,54 @@ export function withIcon(icon: string, text: string, joiner = ' '): string {
 
 /**
  * Build a styled widget `RenderedSegment` applying common config overrides
- * (`fg`, `bg`, `bold`, `dim`, `label`, `merge`, `priority`, `maxLength`).
+ * (`fg`, `bg`, `bold`, `dim`, `label`, `glyph`, `merge`, `excludeFromAutoAlign`,
+ * `minimalistMode`, `priority`, `maxLength`).
  */
 export function buildWidgetSegment(
   widgetConfig: WidgetConfig,
   ctx: WidgetContext,
   options: {
     text: string;
+    /** Optional raw-value text used when `rawValue` or `minimalistMode` is active. */
+    rawText?: string;
+    /** Optional default icon for the widget, replaced or suppressed by `widgetConfig.glyph`. */
+    icon?: string;
+    /** Joiner inserted between resolved icon/glyph and `text` (defaults to `' '`). */
+    iconJoiner?: string;
     defaultPriority: number;
     defaultFg?: string;
     defaultBg?: string;
     defaultBold?: boolean;
-    defaultDim?: boolean;
+    defaultDim?: SegmentDimMode;
     rawAnsi?: boolean;
     linkUrl?: string;
     minWidth?: number;
+    excludeFromAutoAlign?: boolean;
+    runsColored?: boolean;
     meta?: Record<string, unknown>;
   },
 ): RenderedSegment | null {
-  let text = options.text;
+  const effectiveRawValue = isEffectiveRawValue(widgetConfig, ctx);
+  let text = effectiveRawValue && options.rawText !== undefined ? options.rawText : options.text;
   if (!text) {
     return null;
   }
 
-  if (widgetConfig.label && widgetConfig.label.length > 0 && !widgetConfig.rawValue) {
+  if (!effectiveRawValue) {
+    const joiner = options.iconJoiner ?? ' ';
+    if (options.icon !== undefined) {
+      const glyph = resolveWidgetGlyph(widgetConfig, options.icon);
+      text = withIcon(glyph, text, joiner);
+    } else if (
+      widgetConfig.glyph !== undefined &&
+      widgetConfig.glyph.length > 0 &&
+      !text.startsWith(widgetConfig.glyph)
+    ) {
+      text = withIcon(widgetConfig.glyph, text, joiner);
+    }
+  }
+
+  if (widgetConfig.label && widgetConfig.label.length > 0 && !effectiveRawValue) {
     const prefix = widgetConfig.label;
     text = /\s$/.test(prefix) ? `${prefix}${text}` : `${prefix} ${text}`;
   }
@@ -84,6 +130,8 @@ export function buildWidgetSegment(
     linkUrl: options.linkUrl,
     mergeWithNext: mergeMode !== 'off',
     mergeNoPad: mergeMode === 'merge-no-pad',
+    excludeFromAutoAlign: widgetConfig.excludeFromAutoAlign ?? options.excludeFromAutoAlign,
+    runsColored: options.runsColored,
     priority: widgetConfig.priority ?? options.defaultPriority,
     minWidth: options.minWidth,
     meta: options.meta,
@@ -91,13 +139,13 @@ export function buildWidgetSegment(
 }
 
 /**
- * Format token counts compactly (e.g., `842`, `12.5k`, `200k`, `1.2M`).
+ * Format token counts compactly (e.g., `842`, `12.5k`, `200k`, `1M`, `1.25M`, `1.5B`).
  */
 export function formatCompactNumber(value: number): string {
   if (!Number.isFinite(value) || value < 0) {
     return '0';
   }
-  if (value < 1_000) {
+  if (value < 999.5) {
     return String(Math.round(value));
   }
   if (value < 999_500) {
@@ -105,9 +153,14 @@ export function formatCompactNumber(value: number): string {
     const formatted = k >= 100 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, '');
     return `${formatted}k`;
   }
-  const m = value / 1_000_000;
-  const formatted = m >= 100 ? Math.round(m).toString() : m.toFixed(2).replace(/\.?0+$/, '');
-  return `${formatted}M`;
+  if (value < 999_500_000) {
+    const m = value / 1_000_000;
+    const formatted = m >= 100 ? Math.round(m).toString() : m.toFixed(2).replace(/\.?0+$/, '');
+    return `${formatted}M`;
+  }
+  const b = value / 1_000_000_000;
+  const formatted = b >= 100 ? Math.round(b).toString() : b.toFixed(2).replace(/\.?0+$/, '');
+  return `${formatted}B`;
 }
 
 /**

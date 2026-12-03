@@ -61,7 +61,7 @@ function encodePathForUri(absPath: string): string {
 }
 
 function buildClickableUrl(
-  clickable: boolean | 'file' | 'vscode' | 'cursor' | undefined,
+  clickable: boolean | 'file' | 'vscode' | 'cursor' | 'zed' | undefined,
   absPath: string,
 ): string | undefined {
   if (!clickable) {
@@ -73,6 +73,9 @@ function buildClickableUrl(
   }
   if (clickable === 'cursor') {
     return `cursor://file${encoded}`;
+  }
+  if (clickable === 'zed') {
+    return `zed://file${encoded}`;
   }
   return `file://${encoded}`;
 }

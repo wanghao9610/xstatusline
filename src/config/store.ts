@@ -5,7 +5,10 @@ import { createBackupFile, writeFileAtomic } from '../installers/json-editor.js'
 import { POWERLINE_GLYPHS, type PowerlineStyle } from '../render/themes.js';
 import { createDefaultConfig, expandHome, getConfigPath } from './defaults.js';
 import {
+  NUMBER_FORMAT_KINDS,
   StatuslineConfigSchema,
+  type CacheSettings,
+  type GlobalNumberFormat,
   type HarnessOverrideConfig,
   type StatuslineConfig,
 } from './schema.js';
@@ -19,6 +22,8 @@ export interface LoadConfigResult {
   config: StatuslineConfig;
   path: string;
   exists: boolean;
+  /** True when the config file on disk failed to read, parse as JSON, or validate against the schema. */
+  hasError: boolean;
   warnings: string[];
 }
 
@@ -151,6 +156,40 @@ export function readRegularFileBounded(
   }
 }
 
+function mergeGlobalNumberFormat(
+  base: GlobalNumberFormat | undefined,
+  override: GlobalNumberFormat | undefined,
+): GlobalNumberFormat | undefined {
+  if (!base && !override) {
+    return undefined;
+  }
+  const merged: GlobalNumberFormat = {};
+  for (const kind of NUMBER_FORMAT_KINDS) {
+    const baseEntry = base?.[kind];
+    const overrideEntry = override?.[kind];
+    if (baseEntry || overrideEntry) {
+      merged[kind] = {
+        ...baseEntry,
+        ...overrideEntry,
+      };
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function mergeCacheSettings(
+  base: CacheSettings | undefined,
+  override: CacheSettings | undefined,
+): CacheSettings | undefined {
+  if (!base && !override) {
+    return undefined;
+  }
+  return {
+    ...base,
+    ...override,
+  };
+}
+
 export function mergeRawWithDefaults(raw: Record<string, unknown>): Record<string, unknown> {
   const safeRaw = sanitizeUntrustedRecord(raw);
   const defaults = createDefaultConfig();
@@ -169,6 +208,24 @@ export function mergeRawWithDefaults(raw: Record<string, unknown>): Record<strin
       ...defaults.powerline,
       ...(styleGlyphs ? { startCap: styleGlyphs.startCap, endCap: styleGlyphs.endCap } : {}),
       ...safeRaw.powerline,
+    };
+  }
+
+  if (isPlainObject(safeRaw.numberFormat)) {
+    const baseNumberFormat = isPlainObject(defaults.numberFormat) ? defaults.numberFormat : {};
+    const mergedNumberFormat: Record<string, unknown> = { ...baseNumberFormat };
+    for (const [kind, value] of Object.entries(safeRaw.numberFormat)) {
+      const existing = mergedNumberFormat[kind];
+      mergedNumberFormat[kind] =
+        isPlainObject(existing) && isPlainObject(value) ? { ...existing, ...value } : value;
+    }
+    merged.numberFormat = mergedNumberFormat;
+  }
+
+  if (isPlainObject(safeRaw.cache)) {
+    merged.cache = {
+      ...(defaults.cache ?? {}),
+      ...safeRaw.cache,
     };
   }
 
@@ -204,6 +261,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
       config: createDefaultConfig(),
       path: targetPath,
       exists: false,
+      hasError: false,
       warnings,
     };
   }
@@ -218,6 +276,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
       config: createDefaultConfig(),
       path: targetPath,
       exists: true,
+      hasError: true,
       warnings,
     };
   }
@@ -232,6 +291,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
       config: createDefaultConfig(),
       path: targetPath,
       exists: true,
+      hasError: true,
       warnings,
     };
   }
@@ -242,6 +302,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
       config: createDefaultConfig(),
       path: targetPath,
       exists: true,
+      hasError: true,
       warnings,
     };
   }
@@ -257,6 +318,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
       config: createDefaultConfig(),
       path: targetPath,
       exists: true,
+      hasError: true,
       warnings,
     };
   }
@@ -265,6 +327,7 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
     config: validated.data,
     path: targetPath,
     exists: true,
+    hasError: false,
     warnings,
   };
 }
@@ -354,11 +417,16 @@ export function resolveConfigForHarness(
     iconStyle: override?.iconStyle ?? config.iconStyle,
     defaultSeparator: override?.defaultSeparator ?? config.defaultSeparator,
     defaultPadding: override?.defaultPadding ?? config.defaultPadding,
+    defaultPaddingSide: override?.defaultPaddingSide ?? config.defaultPaddingSide,
     flexMode: override?.flexMode ?? config.flexMode,
     truncateMode: override?.truncateMode ?? config.truncateMode,
     globalBold: override?.globalBold ?? config.globalBold,
     globalFg: override?.globalFg ?? config.globalFg,
     globalBg: override?.globalBg ?? config.globalBg,
+    minimalistMode: override?.minimalistMode ?? config.minimalistMode,
+    inheritSeparatorColors: override?.inheritSeparatorColors ?? config.inheritSeparatorColors,
+    numberFormat: mergeGlobalNumberFormat(config.numberFormat, override?.numberFormat),
+    cache: mergeCacheSettings(config.cache, override?.cache),
     maxLines,
     powerline: mergedPowerline,
     codex: mergedCodex,

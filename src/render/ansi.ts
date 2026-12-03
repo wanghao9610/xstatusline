@@ -473,7 +473,7 @@ function renderSegmentText(
       fg,
       bg: bgColor,
       bold: seg.bold ?? (config.globalBold ? true : undefined),
-      dim: seg.dim,
+      dim: seg.dim === true,
       italic: seg.italic,
       underline: seg.underline,
       colorLevel,
@@ -660,7 +660,7 @@ function renderPlainAnsiRun(
       out += colorizeAnsi(sanitizeTerminalText(item.segment.text), {
         fg: item.segment.fg ?? theme.separator,
         bg: item.segment.bg,
-        dim: item.segment.dim,
+        dim: item.segment.dim === true,
         colorLevel,
         theme,
       });

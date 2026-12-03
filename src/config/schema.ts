@@ -81,6 +81,42 @@ export const MERGE_MODES = ['off', 'merge', 'merge-no-pad'] as const;
 export const MergeModeSchema = z.enum(MERGE_MODES);
 export type MergeMode = z.infer<typeof MergeModeSchema>;
 
+export const NUMBER_STYLES = ['precise', 'compact', 'whole'] as const;
+export const NumberStyleSchema = z.enum(NUMBER_STYLES);
+export type NumberStyle = z.infer<typeof NumberStyleSchema>;
+
+export const NUMBER_FORMAT_KINDS = ['token', 'speed', 'percent', 'memory', 'cost'] as const;
+export type NumberFormatKind = (typeof NUMBER_FORMAT_KINDS)[number];
+
+export const NumberFormatSchema = z.object({
+  style: NumberStyleSchema.optional(),
+  decimals: z.number().int().min(0).max(6).optional(),
+});
+export type NumberFormat = z.infer<typeof NumberFormatSchema>;
+
+export const GlobalNumberFormatSchema = z.object({
+  token: NumberFormatSchema.optional(),
+  speed: NumberFormatSchema.optional(),
+  percent: NumberFormatSchema.optional(),
+  memory: NumberFormatSchema.optional(),
+  cost: NumberFormatSchema.optional(),
+});
+export type GlobalNumberFormat = z.infer<typeof GlobalNumberFormatSchema>;
+
+export const PADDING_SIDES = ['both', 'left', 'right'] as const;
+export const PaddingSideSchema = z.enum(PADDING_SIDES);
+export type PaddingSide = z.infer<typeof PaddingSideSchema>;
+
+export const CacheSettingsSchema = z.object({
+  gitTtlSeconds: z.number().min(0).max(86400).optional(),
+  customCommandTtlSeconds: z.number().min(0).max(86400).optional(),
+  terminalWidthTtlSeconds: z.number().min(0).max(86400).optional(),
+});
+export type CacheSettings = z.infer<typeof CacheSettingsSchema>;
+
+export const DimModeSchema = z.union([z.boolean(), z.literal('parens')]);
+export type DimMode = z.infer<typeof DimModeSchema>;
+
 export const WidgetConfigSchema = z.looseObject({
   id: z.string().min(1),
   type: WidgetTypeSchema,
@@ -88,16 +124,37 @@ export const WidgetConfigSchema = z.looseObject({
   fg: z.string().optional(),
   bg: z.string().optional(),
   bold: z.boolean().optional(),
-  dim: z.boolean().optional(),
+  dim: DimModeSchema.optional(),
   rawValue: z.boolean().optional(),
   label: z.string().optional(),
+  glyph: z.string().optional(),
   merge: z.union([z.boolean(), MergeModeSchema]).optional(),
+  excludeFromAutoAlign: z.boolean().optional(),
+  numberFormat: NumberFormatSchema.optional(),
   priority: z.number().int().min(0).max(100).optional(),
   maxLength: z.number().int().positive().optional(),
   // Widget-specific options
   style: z.string().optional(),
   format: z.string().optional(),
   mode: z.string().optional(),
+  metric: z.string().optional(),
+  direction: z.string().optional(),
+  bucket: z.string().optional(),
+  window: z.string().optional(),
+  part: z.string().optional(),
+  basis: z.string().optional(),
+  brackets: z.enum(['off', '()', '[]', '{}', '<>']).optional(),
+  levelColors: z.union([z.boolean(), z.record(z.string(), z.string())]).optional(),
+  url: z.string().optional(),
+  timezone: z.string().optional(),
+  locale: z.string().optional(),
+  timeFormat: z.enum(['12h', '24h']).optional(),
+  windowSeconds: z.number().int().min(0).max(3600).optional(),
+  segments: z.number().int().positive().max(20).optional(),
+  length: z.union([z.number().int().positive().max(64), z.literal('full')]).optional(),
+  fallbackTtl: z.number().int().positive().max(86400).optional(),
+  fishStyle: z.boolean().optional(),
+  invertFill: z.boolean().optional(),
   width: z.number().int().positive().max(100).optional(),
   warnAt: z.number().min(0).max(100).optional(),
   dangerAt: z.number().min(0).max(100).optional(),
@@ -125,13 +182,31 @@ export const WidgetConfigSchema = z.looseObject({
   showDraft: z.boolean().optional(),
   showReview: z.boolean().optional(),
   showExpiry: z.boolean().optional(),
+  showTimeCursor: z.boolean().optional(),
+  showLimitEta: z.boolean().optional(),
+  showTitle: z.boolean().optional(),
+  showNetwork: z.boolean().optional(),
+  showFs: z.boolean().optional(),
+  showReviewer: z.boolean().optional(),
+  showShare: z.boolean().optional(),
+  showTriggers: z.boolean().optional(),
+  showReclaimed: z.boolean().optional(),
+  showDescription: z.boolean().optional(),
+  showHistory: z.boolean().optional(),
+  showDate: z.boolean().optional(),
+  showClean: z.boolean().optional(),
+  weekdaysOnly: z.boolean().optional(),
+  hoursOnly: z.boolean().optional(),
+  ownerOnlyIfFork: z.boolean().optional(),
   hideWhenZero: z.boolean().optional(),
   hideWhenOff: z.boolean().optional(),
+  hideWhenEmpty: z.boolean().optional(),
   hideDefault: z.boolean().optional(),
+  hideStates: z.array(z.string()).optional(),
   lowThreshold: z.number().min(0).optional(),
   scope: z.string().optional(),
   precision: z.number().int().min(0).max(6).optional(),
-  clickable: z.union([z.boolean(), z.enum(['file', 'vscode', 'cursor'])]).optional(),
+  clickable: z.union([z.boolean(), z.enum(['file', 'vscode', 'cursor', 'zed'])]).optional(),
   character: z.string().optional(),
   text: z.string().optional(),
   command: z.string().optional(),
@@ -186,11 +261,16 @@ export const HarnessOverrideSchema = z.object({
   iconStyle: IconStyleSchema.optional(),
   defaultSeparator: z.string().optional(),
   defaultPadding: z.string().optional(),
+  defaultPaddingSide: PaddingSideSchema.optional(),
   flexMode: FlexModeSchema.optional(),
   truncateMode: TruncateModeSchema.optional(),
   globalBold: z.boolean().optional(),
   globalFg: z.string().optional(),
   globalBg: z.string().optional(),
+  minimalistMode: z.boolean().optional(),
+  inheritSeparatorColors: z.boolean().optional(),
+  numberFormat: GlobalNumberFormatSchema.optional(),
+  cache: CacheSettingsSchema.optional(),
   maxLines: z.number().int().min(1).max(10).optional(),
   powerline: PowerlineOverrideSchema.optional(),
   codex: CodexRenderOverrideSchema.optional(),
@@ -216,11 +296,16 @@ export const StatuslineConfigSchema = z.object({
   iconStyle: IconStyleSchema.default('emoji+nerd'),
   defaultSeparator: z.string().default(' │ '),
   defaultPadding: z.string().default(' '),
+  defaultPaddingSide: PaddingSideSchema.optional(),
   flexMode: FlexModeSchema.default('full-until-compact'),
   truncateMode: TruncateModeSchema.default('smart'),
   globalBold: z.boolean().default(false),
   globalFg: z.string().optional(),
   globalBg: z.string().optional(),
+  minimalistMode: z.boolean().optional(),
+  inheritSeparatorColors: z.boolean().optional(),
+  numberFormat: GlobalNumberFormatSchema.optional(),
+  cache: CacheSettingsSchema.optional(),
   maxLines: z.number().int().min(1).max(10).optional(),
   powerline: PowerlineConfigSchema.default({
     enabled: true,
