@@ -5,6 +5,7 @@ import {
   normalizeMergeMode,
   type MergeMode,
   type WidgetConfig,
+  type WidgetType,
 } from '../../config/schema.js';
 import { QUICK_EMOJIS } from '../../render/themes.js';
 import { displayWidth, padRight } from '../../render/width.js';
@@ -39,10 +40,59 @@ export interface WidgetConfigModalProps {
   onCancel: () => void;
 }
 
-type FieldDef =
+type BooleanWidgetKey =
+  | 'rawValue'
+  | 'showReasoning'
+  | 'showReset'
+  | 'showMax'
+  | 'showPercentage'
+  | 'showIcon'
+  | 'showBar'
+  | 'showAheadBehind'
+  | 'showDiffStat'
+  | 'showCounts'
+  | 'showPlan'
+  | 'showEmail'
+  | 'showPace'
+  | 'showTtl'
+  | 'showMisses'
+  | 'showForecast'
+  | 'showRoles'
+  | 'showRatio'
+  | 'showSubagent'
+  | 'showRecacheCost'
+  | 'showCompactions'
+  | 'showDraft'
+  | 'showReview'
+  | 'showExpiry'
+  | 'showTimeCursor'
+  | 'showTitle'
+  | 'showNetwork'
+  | 'showFs'
+  | 'showReviewer'
+  | 'showShare'
+  | 'showTriggers'
+  | 'showReclaimed'
+  | 'showDescription'
+  | 'showHistory'
+  | 'showDate'
+  | 'showClean'
+  | 'fishStyle'
+  | 'invertFill'
+  | 'weekdaysOnly'
+  | 'hoursOnly'
+  | 'ownerOnlyIfFork'
+  | 'hideWhenZero'
+  | 'hideWhenOff'
+  | 'hideWhenEmpty'
+  | 'hideDefault'
+  | 'preserveColors'
+  | 'levelColors';
+
+export type FieldDef =
   | {
       kind: 'text';
-      key: 'text' | 'command' | 'label' | 'character';
+      key: 'text' | 'command' | 'label' | 'character' | 'glyph' | 'url';
       label: string;
       placeholder?: string;
     }
@@ -53,35 +103,7 @@ type FieldDef =
     }
   | {
       kind: 'boolean';
-      key:
-        | 'rawValue'
-        | 'showReasoning'
-        | 'showReset'
-        | 'showMax'
-        | 'showPercentage'
-        | 'showIcon'
-        | 'showBar'
-        | 'showAheadBehind'
-        | 'showDiffStat'
-        | 'showCounts'
-        | 'showPlan'
-        | 'showEmail'
-        | 'showPace'
-        | 'showTtl'
-        | 'showMisses'
-        | 'showForecast'
-        | 'showRoles'
-        | 'showRatio'
-        | 'showSubagent'
-        | 'showRecacheCost'
-        | 'showCompactions'
-        | 'showDraft'
-        | 'showReview'
-        | 'showExpiry'
-        | 'hideWhenZero'
-        | 'hideWhenOff'
-        | 'hideDefault'
-        | 'preserveColors';
+      key: BooleanWidgetKey;
       label: string;
       defaultValue: boolean;
     }
@@ -94,7 +116,88 @@ type FieldDef =
       setValue: (w: WidgetConfig, val: unknown) => WidgetConfig;
     };
 
-function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
+/**
+ * Icon-bearing widgets that resolve a glyph via `resolveWidgetGlyph()` / `ctx.icons`.
+ * Excludes text-only/layout widgets (`separator`, `flex-separator`, `custom-text`, `custom-command`,
+ * `rate-limit-5h`, `rate-limit-weekly`, etc.) so their forms stay concise and focused.
+ */
+const ICON_BEARING_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
+  'model',
+  'context-length',
+  'context-window',
+  'exceeds-200k',
+  'compaction-count',
+  'tokens-cached',
+  'tokens-total',
+  'token-speed',
+  'cache-rate',
+  'cache-timer',
+  'cache-io',
+  'cache-misses',
+  'last-cache-miss',
+  'session-cost',
+  'lines-changed',
+  'spend-limit',
+  'extra-usage',
+  'quota-timer',
+  'banked-resets',
+  'ai-credits',
+  'session-clock',
+  'turn-timer',
+  'session-name',
+  'session-id',
+  'agent-state',
+  'active-agent',
+  'subagents',
+  'artifacts',
+  'background-tasks',
+  'pending-input',
+  'sandbox',
+  'output-style',
+  'profile',
+  'thinking',
+  'tool-confirmation',
+  'effort',
+  'vim-mode',
+  'fast-mode',
+  'version',
+  'account',
+  'skills',
+  'voice-status',
+  'remote-control',
+  'claude-status',
+  'cwd',
+  'added-dirs',
+  'git-root-dir',
+  'git-branch',
+  'git-sha',
+  'git-worktree',
+  'git-remote',
+  'pr-status',
+  'git-fork',
+  'vcs-revision',
+  'free-memory',
+  'terminal-width',
+  'link',
+]);
+
+const BAR_STYLE_OPTIONS: Array<{ value: string; display: string }> = [
+  { value: 'blocks', display: 'blocks (█░)' },
+  { value: 'line', display: 'line (━─)' },
+  { value: 'braille', display: 'braille (⣿⣀)' },
+  { value: 'ascii', display: 'ascii (#-)' },
+  { value: 'dots', display: 'dots (●○)' },
+];
+
+const EDITOR_CLICKABLE_OPTIONS: Array<{ value: WidgetConfig['clickable']; display: string }> = [
+  { value: false, display: 'off' },
+  { value: 'vscode', display: 'vscode://' },
+  { value: 'cursor', display: 'cursor://' },
+  { value: 'zed', display: 'zed://' },
+  { value: 'file', display: 'file://' },
+];
+
+export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
   const fields: FieldDef[] = [];
 
   if (widget.type === 'custom-text') {
@@ -105,6 +208,20 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       placeholder: 'e.g. 🚀 Prod Ready',
     });
     fields.push({ kind: 'emoji-strip', targetKey: 'text', label: 'Quick Emojis' });
+  } else if (widget.type === 'link') {
+    fields.push({
+      kind: 'text',
+      key: 'text',
+      label: 'Link Text',
+      placeholder: 'e.g. Docs',
+    });
+    fields.push({
+      kind: 'text',
+      key: 'url',
+      label: 'Target URL',
+      placeholder: 'e.g. https://docs.example.com',
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'custom-command') {
     fields.push({
       kind: 'text',
@@ -193,14 +310,15 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       kind: 'cycle',
       key: 'style',
       label: 'Bar Style',
-      options: [
-        { value: 'blocks', display: 'blocks (█░)' },
-        { value: 'braille', display: 'braille (⣿⣀)' },
-        { value: 'ascii', display: 'ascii (#-)' },
-        { value: 'dots', display: 'dots (●○)' },
-      ],
+      options: BAR_STYLE_OPTIONS,
       getValue: (w) => w.style ?? 'blocks',
       setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'invertFill',
+      label: 'Invert Fill',
+      defaultValue: false,
     });
     fields.push({
       kind: 'cycle',
@@ -320,6 +438,54 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+  } else if (widget.type === 'context-window') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+  } else if (widget.type === 'exceeds-200k') {
+    fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Display Style',
+      options: [
+        { value: 'badge', display: 'badge' },
+        { value: 'text', display: 'text' },
+      ],
+      getValue: (w) => w.style ?? 'badge',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+  } else if (widget.type === 'compaction-count') {
+    fields.push({
+      kind: 'cycle',
+      key: 'metric',
+      label: 'Metric',
+      options: [
+        { value: 'count', display: 'count (total)' },
+        { value: 'auto', display: 'auto triggers' },
+        { value: 'manual', display: 'manual triggers' },
+        { value: 'unknown', display: 'unknown triggers' },
+        { value: 'reclaimed', display: 'reclaimed tokens' },
+      ],
+      getValue: (w) => w.metric ?? 'count',
+      setValue: (w, val) => ({ ...w, metric: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showTriggers',
+      label: 'Show Triggers',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showReclaimed',
+      label: 'Show Reclaimed',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: true,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'cwd') {
     fields.push({
       kind: 'cycle',
@@ -335,18 +501,50 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
     });
     fields.push({
       kind: 'cycle',
+      key: 'segments',
+      label: 'Max Segments',
+      options: [
+        { value: undefined, display: 'unlimited' },
+        { value: 1, display: '1 segment' },
+        { value: 2, display: '2 segments' },
+        { value: 3, display: '3 segments' },
+        { value: 4, display: '4 segments' },
+      ],
+      getValue: (w) => w.segments,
+      setValue: (w, val) => {
+        const next = { ...w };
+        if (val === undefined) delete next.segments;
+        else next.segments = val as number;
+        return next;
+      },
+    });
+    fields.push({
+      kind: 'cycle',
       key: 'clickable',
       label: 'Clickable OSC 8',
-      options: [
-        { value: false, display: 'off' },
-        { value: 'vscode', display: 'vscode://' },
-        { value: 'cursor', display: 'cursor://' },
-        { value: 'file', display: 'file://' },
-      ],
+      options: EDITOR_CLICKABLE_OPTIONS,
       // Runtime treats boolean `true` as `'file'`, so normalize it here for accurate display.
       getValue: (w) => (w.clickable === true ? 'file' : (w.clickable ?? false)),
       setValue: (w, val) => ({ ...w, clickable: val as WidgetConfig['clickable'] }),
     });
+  } else if (widget.type === 'added-dirs') {
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: true,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+  } else if (widget.type === 'git-root-dir') {
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: EDITOR_CLICKABLE_OPTIONS,
+      getValue: (w) => (w.clickable === true ? 'file' : (w.clickable ?? false)),
+      setValue: (w, val) => ({ ...w, clickable: val as WidgetConfig['clickable'] }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'rate-limit-5h' || widget.type === 'rate-limit-weekly') {
     fields.push({
       kind: 'cycle',
@@ -380,6 +578,26 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
     fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
     fields.push({
       kind: 'cycle',
+      key: 'style',
+      label: 'Bar Style',
+      options: BAR_STYLE_OPTIONS,
+      getValue: (w) => w.style ?? 'blocks',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'invertFill',
+      label: 'Invert Fill',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showTimeCursor',
+      label: 'Show Time Cursor',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
       key: 'warnAt',
       label: 'Warn Threshold',
       options: [50, 60, 70, 80].map((v) => ({ value: v, display: `${v}%` })),
@@ -394,6 +612,162 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.dangerAt ?? 90,
       setValue: (w, val) => ({ ...w, dangerAt: val as number }),
     });
+  } else if (widget.type === 'spend-limit') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'both', display: 'both ($ + %)' },
+        { value: 'usage', display: 'usage (%)' },
+        { value: 'amount', display: 'amount ($)' },
+      ],
+      getValue: (w) => w.mode ?? 'both',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'direction',
+      label: 'Direction',
+      options: [
+        { value: 'used', display: 'used' },
+        { value: 'remaining', display: 'remaining' },
+      ],
+      getValue: (w) => w.direction ?? 'used',
+      setValue: (w, val) => ({ ...w, direction: val as string }),
+    });
+    fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'showReset',
+      label: 'Show Reset Timer',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'extra-usage') {
+    fields.push({
+      kind: 'cycle',
+      key: 'metric',
+      label: 'Metric',
+      options: [
+        { value: 'utilization', display: 'utilization (%)' },
+        { value: 'used', display: 'used ($)' },
+        { value: 'remaining', display: 'remaining ($)' },
+        { value: 'limit', display: 'limit ($)' },
+        { value: 'today', display: 'today ($)' },
+        { value: 'daily-budget', display: 'daily-budget' },
+        { value: 'summary', display: 'summary' },
+      ],
+      getValue: (w) => w.metric ?? 'utilization',
+      setValue: (w, val) => ({ ...w, metric: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'direction',
+      label: 'Direction',
+      options: [
+        { value: 'used', display: 'used' },
+        { value: 'remaining', display: 'remaining' },
+      ],
+      getValue: (w) => w.direction ?? 'used',
+      setValue: (w, val) => ({ ...w, direction: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'weekdaysOnly',
+      label: 'Weekdays Only',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'showReset',
+      label: 'Show Reset Timer',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'model-quota') {
+    fields.push({
+      kind: 'cycle',
+      key: 'bucket',
+      label: 'Quota Bucket',
+      options: [
+        { value: 'auto', display: 'auto' },
+        { value: 'sonnet', display: 'sonnet' },
+        { value: 'opus', display: 'opus' },
+        { value: 'fable', display: 'fable' },
+      ],
+      getValue: (w) => w.bucket ?? 'auto',
+      setValue: (w, val) => ({ ...w, bucket: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'direction',
+      label: 'Direction',
+      options: [
+        { value: 'used', display: 'used' },
+        { value: 'remaining', display: 'remaining' },
+      ],
+      getValue: (w) => w.direction ?? 'used',
+      setValue: (w, val) => ({ ...w, direction: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showReset',
+      label: 'Show Reset Timer',
+      defaultValue: true,
+    });
+    fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+  } else if (widget.type === 'quota-timer') {
+    fields.push({
+      kind: 'cycle',
+      key: 'window',
+      label: 'Quota Window',
+      options: [
+        { value: '5h', display: '5h' },
+        { value: 'weekly', display: 'weekly' },
+        { value: 'fable', display: 'fable' },
+      ],
+      getValue: (w) => w.window ?? '5h',
+      setValue: (w, val) => ({ ...w, window: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'metric',
+      label: 'Timer Metric',
+      options: [
+        { value: 'reset', display: 'reset' },
+        { value: 'elapsed', display: 'elapsed' },
+        { value: 'limit-eta', display: 'limit-eta' },
+        { value: 'forecast', display: 'forecast' },
+      ],
+      getValue: (w) => w.metric ?? 'reset',
+      setValue: (w, val) => ({ ...w, metric: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showDate',
+      label: 'Show Reset Clock',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'timeFormat',
+      label: 'Time Format',
+      options: [
+        { value: '24h', display: '24h' },
+        { value: '12h', display: '12h' },
+      ],
+      getValue: (w) => w.timeFormat ?? '24h',
+      setValue: (w, val) => ({ ...w, timeFormat: val as '12h' | '24h' }),
+    });
+    fields.push({ kind: 'boolean', key: 'hoursOnly', label: 'Hours Only', defaultValue: false });
+    fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+    fields.push({ kind: 'boolean', key: 'invertFill', label: 'Invert Fill', defaultValue: false });
   } else if (widget.type === 'token-speed') {
     fields.push({
       kind: 'cycle',
@@ -417,6 +791,21 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       ],
       getValue: (w) => w.style ?? 'default',
       setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'windowSeconds',
+      label: 'Rolling Window',
+      options: [
+        { value: 0, display: '0 (session)' },
+        { value: 30, display: '30s' },
+        { value: 60, display: '60s' },
+        { value: 300, display: '300s (5m)' },
+        { value: 900, display: '900s (15m)' },
+        { value: 3600, display: '3600s (1h)' },
+      ],
+      getValue: (w) => w.windowSeconds ?? 0,
+      setValue: (w, val) => ({ ...w, windowSeconds: val as number }),
     });
     fields.push({
       kind: 'cycle',
@@ -486,6 +875,61 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+  } else if (widget.type === 'cache-io') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'both', display: 'both (R/W)' },
+        { value: 'read', display: 'read' },
+        { value: 'write', display: 'write' },
+      ],
+      getValue: (w) => w.mode ?? 'both',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'scope',
+      label: 'Token Scope',
+      options: [
+        { value: 'turn', display: 'turn' },
+        { value: 'session', display: 'session' },
+      ],
+      getValue: (w) => w.scope ?? 'turn',
+      setValue: (w, val) => ({ ...w, scope: val as string }),
+    });
+    fields.push({ kind: 'boolean', key: 'showShare', label: 'Show Share %', defaultValue: true });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: true,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'cache-misses') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'ratio', display: 'ratio (miss N/M)' },
+        { value: 'tokens', display: 'tokens (recache)' },
+        { value: 'if-cold', display: 'if-cold (cost)' },
+        { value: 'summary', display: 'summary' },
+      ],
+      getValue: (w) => w.mode ?? 'ratio',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+  } else if (widget.type === 'last-cache-miss') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'banked-resets') {
     fields.push({
       kind: 'boolean',
@@ -510,6 +954,17 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       defaultValue: false,
     });
   } else if (widget.type === 'cost-rate') {
+    fields.push({
+      kind: 'cycle',
+      key: 'basis',
+      label: 'Duration Basis',
+      options: [
+        { value: 'clock', display: 'clock (session)' },
+        { value: 'api', display: 'api (active)' },
+      ],
+      getValue: (w) => w.basis ?? 'clock',
+      setValue: (w, val) => ({ ...w, basis: val as string }),
+    });
     fields.push({
       kind: 'cycle',
       key: 'precision',
@@ -540,11 +995,39 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.maxLength ?? 24,
       setValue: (w, val) => ({ ...w, maxLength: val as number }),
     });
+  } else if (widget.type === 'session-id') {
+    fields.push({
+      kind: 'cycle',
+      key: 'length',
+      label: 'ID Length',
+      options: [
+        { value: 6, display: '6 chars' },
+        { value: 8, display: '8 chars' },
+        { value: 12, display: '12 chars' },
+        { value: 16, display: '16 chars' },
+        { value: 'full', display: 'full' },
+      ],
+      getValue: (w) => w.length ?? 8,
+      setValue: (w, val) => ({ ...w, length: val as number | 'full' }),
+    });
   } else if (widget.type === 'agent-state') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'active-agent') {
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'subagents') {
     fields.push({ kind: 'boolean', key: 'showRoles', label: 'Show Roles', defaultValue: false });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: true,
+    });
+  } else if (
+    widget.type === 'artifacts' ||
+    widget.type === 'background-tasks' ||
+    widget.type === 'pending-input'
+  ) {
     fields.push({
       kind: 'boolean',
       key: 'hideWhenZero',
@@ -563,6 +1046,18 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       ],
       getValue: (w) => w.style ?? 'text',
       setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showNetwork',
+      label: 'Show Network Flag',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showFs',
+      label: 'Show FS Mode',
+      defaultValue: false,
     });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
     fields.push({
@@ -583,6 +1078,12 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.style ?? 'text',
       setValue: (w, val) => ({ ...w, style: val as string }),
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'showReviewer',
+      label: 'Show Reviewer',
+      defaultValue: false,
+    });
   } else if (widget.type === 'output-style') {
     fields.push({
       kind: 'boolean',
@@ -591,6 +1092,116 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       defaultValue: true,
     });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+  } else if (widget.type === 'profile') {
+    fields.push({
+      kind: 'boolean',
+      key: 'hideDefault',
+      label: 'Hide Default Profile',
+      defaultValue: true,
+    });
+  } else if (widget.type === 'effort') {
+    fields.push({
+      kind: 'cycle',
+      key: 'brackets',
+      label: 'Brackets',
+      options: [
+        { value: 'off', display: 'off' },
+        { value: '()', display: '(high)' },
+        { value: '[]', display: '[high]' },
+        { value: '{}', display: '{high}' },
+        { value: '<>', display: '<high>' },
+      ],
+      getValue: (w) => w.brackets ?? 'off',
+      setValue: (w, val) => ({ ...w, brackets: val as WidgetConfig['brackets'] }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'levelColors',
+      label: 'Level Colors',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'skills') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'current', display: 'current' },
+        { value: 'count', display: 'count' },
+        { value: 'list', display: 'list' },
+      ],
+      getValue: (w) => w.mode ?? 'current',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'voice-status') {
+    fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Display Style',
+      options: [
+        { value: 'icon', display: 'icon' },
+        { value: 'icon-text', display: 'icon-text' },
+        { value: 'text', display: 'text' },
+        { value: 'word', display: 'word' },
+      ],
+      getValue: (w) => w.style ?? 'icon-text',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenOff',
+      label: 'Hide When Off',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'remote-control') {
+    fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Display Style',
+      options: [
+        { value: 'icon', display: 'icon' },
+        { value: 'icon-text', display: 'icon-text' },
+        { value: 'text', display: 'text' },
+        { value: 'word', display: 'word' },
+        { value: 'label-check', display: 'label-check' },
+        { value: 'label-mark', display: 'label-mark' },
+      ],
+      getValue: (w) => w.style ?? 'icon-text',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenOff',
+      label: 'Hide When Off',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'claude-status') {
+    fields.push({
+      kind: 'boolean',
+      key: 'showHistory',
+      label: 'Show 48h History',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: [
+        { value: true, display: 'on' },
+        { value: false, display: 'off' },
+      ],
+      getValue: (w) => w.clickable !== false,
+      setValue: (w, val) => ({ ...w, clickable: val as boolean }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'thinking') {
     fields.push({
       kind: 'cycle',
@@ -644,9 +1255,68 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Show Review State',
       defaultValue: true,
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'showTitle',
+      label: 'Show PR/MR Title',
+      defaultValue: false,
+    });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'git-branch') {
+    fields.push({
+      kind: 'boolean',
+      key: 'fishStyle',
+      label: 'Fish-Style Abbrev',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: [
+        { value: false, display: 'off' },
+        { value: true, display: 'on' },
+      ],
+      getValue: (w) => w.clickable === true,
+      setValue: (w, val) => ({ ...w, clickable: val as boolean }),
+    });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'git-sha') {
+    fields.push({
+      kind: 'cycle',
+      key: 'length',
+      label: 'SHA Length',
+      options: [
+        { value: 7, display: '7 chars' },
+        { value: 8, display: '8 chars' },
+        { value: 10, display: '10 chars' },
+        { value: 12, display: '12 chars' },
+        { value: 'full', display: 'full' },
+      ],
+      getValue: (w) => w.length ?? 7,
+      setValue: (w, val) => ({ ...w, length: val as number | 'full' }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'git-worktree') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'name', display: 'name' },
+        { value: 'mode', display: 'mode' },
+        { value: 'branch', display: 'branch' },
+        { value: 'original-branch', display: 'original-branch' },
+      ],
+      getValue: (w) => w.mode ?? 'name',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'fishStyle',
+      label: 'Fish-Style Abbrev',
+      defaultValue: false,
+    });
   } else if (widget.type === 'git-remote') {
     fields.push({
       kind: 'cycle',
@@ -654,10 +1324,17 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Repo Format',
       options: [
         { value: 'owner/repo', display: 'owner/repo' },
+        { value: 'owner', display: 'owner' },
         { value: 'repo', display: 'repo' },
       ],
       getValue: (w) => w.format ?? 'owner/repo',
       setValue: (w, val) => ({ ...w, format: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'ownerOnlyIfFork',
+      label: 'Owner Only If Fork',
+      defaultValue: false,
     });
     fields.push({
       kind: 'cycle',
@@ -672,6 +1349,30 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
     });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'git-changes') {
+    fields.push({
+      kind: 'cycle',
+      key: 'part',
+      label: 'Changes Part',
+      options: [
+        { value: 'all', display: 'all' },
+        { value: 'status', display: 'status' },
+        { value: 'insertions', display: 'insertions' },
+        { value: 'deletions', display: 'deletions' },
+        { value: 'staged', display: 'staged' },
+        { value: 'unstaged', display: 'unstaged' },
+        { value: 'untracked', display: 'untracked' },
+        { value: 'conflicts', display: 'conflicts' },
+        { value: 'ahead-behind', display: 'ahead-behind' },
+      ],
+      getValue: (w) => w.part ?? 'all',
+      setValue: (w, val) => ({ ...w, part: val as string }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showClean',
+      label: 'Show Clean Check',
+      defaultValue: false,
+    });
     fields.push({
       kind: 'boolean',
       key: 'showDiffStat',
@@ -690,6 +1391,88 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Show File Counts',
       defaultValue: false,
     });
+  } else if (widget.type === 'git-ci-status') {
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: true,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: [
+        { value: false, display: 'off' },
+        { value: true, display: 'on' },
+      ],
+      getValue: (w) => w.clickable === true,
+      setValue: (w, val) => ({ ...w, clickable: val as boolean }),
+    });
+  } else if (widget.type === 'git-fork') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'badge', display: 'badge' },
+        { value: 'upstream-owner', display: 'upstream-owner' },
+        { value: 'upstream-repo', display: 'upstream-repo' },
+        { value: 'upstream-owner/repo', display: 'upstream-owner/repo' },
+      ],
+      getValue: (w) => w.mode ?? 'badge',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: [
+        { value: true, display: 'on' },
+        { value: false, display: 'off' },
+      ],
+      getValue: (w) => w.clickable !== false,
+      setValue: (w, val) => ({ ...w, clickable: val as boolean }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+  } else if (widget.type === 'vcs-revision') {
+    fields.push({
+      kind: 'boolean',
+      key: 'showDescription',
+      label: 'Show Description',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'maxLength',
+      label: 'Max Length',
+      options: [
+        { value: 16, display: '16 cols' },
+        { value: 24, display: '24 cols' },
+        { value: 32, display: '32 cols' },
+        { value: 48, display: '48 cols' },
+      ],
+      getValue: (w) => w.maxLength ?? 32,
+      setValue: (w, val) => ({ ...w, maxLength: val as number }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'free-memory') {
+    fields.push({
+      kind: 'cycle',
+      key: 'mode',
+      label: 'Display Mode',
+      options: [
+        { value: 'free', display: 'free' },
+        { value: 'used', display: 'used' },
+        { value: 'percent', display: 'percent (%)' },
+        { value: 'ratio', display: 'ratio (used/total)' },
+      ],
+      getValue: (w) => w.mode ?? 'free',
+      setValue: (w, val) => ({ ...w, mode: val as string }),
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+  } else if (widget.type === 'terminal-width') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'account') {
     fields.push({ kind: 'boolean', key: 'showPlan', label: 'Show Plan Tier', defaultValue: true });
     fields.push({ kind: 'boolean', key: 'showEmail', label: 'Show Email', defaultValue: false });
@@ -713,6 +1496,16 @@ function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       key: 'hideWhenZero',
       label: 'Hide When Zero',
       defaultValue: false,
+    });
+  }
+
+  // Custom Glyph text input for icon-bearing widgets (empty = default icon).
+  if (ICON_BEARING_WIDGET_TYPES.has(widget.type)) {
+    fields.push({
+      kind: 'text',
+      key: 'glyph',
+      label: 'Custom Glyph',
+      placeholder: '(default)',
     });
   }
 
@@ -843,8 +1636,9 @@ export function WidgetConfigModal({
       if (activeField.kind === 'boolean') {
         if (key.leftArrow || key.rightArrow || key.return || input === ' ') {
           applyDraftUpdate((prev) => {
+            const rawCurrent = prev[activeField.key];
             const current =
-              (prev[activeField.key] as boolean | undefined) ?? activeField.defaultValue;
+              rawCurrent === undefined ? activeField.defaultValue : Boolean(rawCurrent);
             return { ...prev, [activeField.key]: !current };
           });
         }
@@ -898,7 +1692,7 @@ export function WidgetConfigModal({
   const labelColWidth = labelTextWidth + 1;
 
   // Estimate extra wrapped rows consumed by `EmojiPickerStrip` on standard/narrow terminals so
-  // tall forms (e.g. 11-field rate-limit-5h) never clip under StatusLinePreview.
+  // tall forms (e.g. 14-field rate-limit-5h) never clip under StatusLinePreview.
   const hasEmojiStrip = fields.some((f) => f.kind === 'emoji-strip');
   const emojiStripPlainWidth = useMemo(
     () => displayWidth(QUICK_EMOJIS.map((e) => `[${e}]`).join(' ')),
@@ -919,14 +1713,23 @@ export function WidgetConfigModal({
   const availFieldRows = Math.max(4, tokens.terminalRows - chromeRows);
   const heightWithGap =
     fields.length + Math.max(0, fields.length - 1) * tokens.rowGap + emojiExtraRows;
-  const effectiveRowGap = tokens.rowGap > 0 && heightWithGap <= availFieldRows ? tokens.rowGap : 0;
+  const effectiveRowGap =
+    tokens.rowGap > 0 && (heightWithGap <= availFieldRows || tokens.terminalRows >= 40)
+      ? tokens.rowGap
+      : 0;
 
   let startFieldIdx = 0;
   let visibleFields = fields;
   let aboveCount = 0;
   let belowCount = 0;
-  if (effectiveRowGap === 0 && fields.length + emojiExtraRows > availFieldRows) {
-    const windowSize = Math.max(3, availFieldRows - 2 - emojiExtraRows);
+  const totalNeededRows =
+    fields.length + Math.max(0, fields.length - 1) * effectiveRowGap + emojiExtraRows;
+  if (totalNeededRows > availFieldRows) {
+    const budget = Math.max(3, availFieldRows - 2 - emojiExtraRows);
+    const windowSize =
+      effectiveRowGap > 0
+        ? Math.max(3, Math.floor((budget + effectiveRowGap) / (1 + effectiveRowGap)))
+        : budget;
     const win = computeVirtualWindow(fields.length, safeIdx, windowSize);
     startFieldIdx = win.startIdx;
     visibleFields = fields.slice(win.startIdx, win.endIdx);
@@ -1006,7 +1809,8 @@ export function WidgetConfigModal({
           }
 
           if (field.kind === 'boolean') {
-            const val = (draft[field.key] as boolean | undefined) ?? field.defaultValue;
+            const rawVal = draft[field.key];
+            const val = rawVal === undefined ? field.defaultValue : Boolean(rawVal);
             return (
               <AlignedRow
                 key={`${field.key}-${idx}`}

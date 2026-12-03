@@ -22,6 +22,7 @@ import { useTerminalSize } from './hooks/useTerminalSize.js';
 import { HARNESS_META, resetHarnessOverride } from './state/scope-helpers.js';
 import { createInitialTuiState, tuiReducer, type ToastMessage } from './state/store.js';
 import {
+  TUI_COLORS,
   getLayoutTokens,
   getToastStyle,
   resolveHeroRows,
@@ -30,6 +31,8 @@ import {
 
 export interface AppProps {
   initialConfig?: StatuslineConfig;
+  initialConfigError?: boolean;
+  configWarnings?: string[];
   configPath?: string;
   homeDir?: string;
   clipboard?: ClipboardProvider;
@@ -41,12 +44,15 @@ export interface AppProps {
  * - Always-active (`allowWhenLocked: true`): `Ctrl+S` (save) and `Ctrl+C` (unsaved-changes guard).
  * - Unlocked-only (`allowWhenLocked: false`): `Tab`, `1-4`, `v`, `w` for live preview controls.
  *
- * When a top-level confirmation modal (`exitConfirmOpen` / `resetScopeConfirmOpen`) opens, the
- * active screen stays mounted inside `display="none"` with `isActive={false}` so cancelling
- * ("Keep Editing") restores every screen's local cursor and sub-modal state intact.
+ * When a top-level confirmation modal (`exitConfirmOpen` / `resetScopeConfirmOpen` /
+ * `overwriteCorruptConfirm`) opens, the active screen stays mounted inside `display="none"` with
+ * `isActive={false}` so cancelling ("Keep Editing") restores every screen's local cursor and
+ * sub-modal state intact.
  */
 function AppShell({
   initialConfig,
+  initialConfigError,
+  configWarnings,
   configPath,
   homeDir,
   clipboard,
@@ -56,24 +62,52 @@ function AppShell({
   const { columns, rows } = useTerminalSize();
   const layout = getLayoutTokens(columns, rows);
 
+  // Load config once on startup so `hasError` and `warnings` stay consistent without double reads.
+  const initialLoadRef = useRef<{
+    config: StatuslineConfig;
+    hasError: boolean;
+    warnings: string[];
+  } | null>(null);
+  if (initialLoadRef.current === null) {
+    if (initialConfig) {
+      initialLoadRef.current = {
+        config: initialConfig,
+        hasError: Boolean(initialConfigError),
+        warnings: configWarnings ? [...configWarnings] : [],
+      };
+    } else {
+      const loaded = loadConfigSafe({ configPath });
+      initialLoadRef.current = {
+        config: loaded.config,
+        hasError: initialConfigError ?? loaded.hasError,
+        warnings: configWarnings ?? loaded.warnings,
+      };
+    }
+  }
+
   // Track whether the on-disk config loaded with parse/schema warnings or was replaced via
   // TUI import so the next save automatically creates a `.bak` backup before overwriting.
-  const loadedWithWarningsRef = useRef(false);
+  const loadedWithWarningsRef = useRef(
+    initialLoadRef.current.hasError || initialLoadRef.current.warnings.length > 0,
+  );
   const backupOnNextSaveRef = useRef(false);
 
+  const [configHasError, setConfigHasError] = useState<boolean>(
+    () => initialLoadRef.current!.hasError,
+  );
+  const [overwriteCorruptConfirm, setOverwriteCorruptConfirm] = useState<{
+    exitAfter: boolean;
+  } | null>(null);
+
   const [state, dispatch] = useReducer(tuiReducer, undefined, () => {
-    if (initialConfig) {
-      return createInitialTuiState(initialConfig);
-    }
-    const loaded = loadConfigSafe({ configPath });
-    if (loaded.warnings.length > 0) {
-      loadedWithWarningsRef.current = true;
-      return createInitialTuiState(loaded.config, {
+    const initial = initialLoadRef.current!;
+    if (initial.warnings.length > 0) {
+      return createInitialTuiState(initial.config, {
         kind: 'warn',
-        text: loaded.warnings[0],
+        text: initial.warnings[0],
       });
     }
-    return createInitialTuiState(loaded.config);
+    return createInitialTuiState(initial.config);
   });
   const [exitConfirmOpen, setExitConfirmOpen] = useState(false);
   const [resetScopeConfirmOpen, setResetScopeConfirmOpen] = useState(false);
@@ -92,13 +126,18 @@ function AppShell({
     dispatch({ type: 'SET_TOAST', toast });
   }, []);
 
-  const handleSave = useCallback(
-    (exitAfter: boolean) => {
+  const executeSave = useCallback(
+    (exitAfter: boolean, forceBackup = false) => {
       try {
         const res = saveConfig(state.draftConfig, {
           configPath,
-          backup: loadedWithWarningsRef.current || backupOnNextSaveRef.current,
+          backup:
+            forceBackup ||
+            configHasError ||
+            loadedWithWarningsRef.current ||
+            backupOnNextSaveRef.current,
         });
+        setConfigHasError(false);
         loadedWithWarningsRef.current = false;
         backupOnNextSaveRef.current = false;
         dispatch({
@@ -118,7 +157,18 @@ function AppShell({
         });
       }
     },
-    [configPath, doExit, setToast, state.draftConfig],
+    [configHasError, configPath, doExit, setToast, state.draftConfig],
+  );
+
+  const handleSave = useCallback(
+    (exitAfter: boolean) => {
+      if (configHasError) {
+        setOverwriteCorruptConfirm({ exitAfter });
+        return;
+      }
+      executeSave(exitAfter);
+    },
+    [configHasError, executeSave],
   );
 
   // Pre-detect harnesses once in the background so MainMenu displays live counts
@@ -142,7 +192,9 @@ function AppShell({
   useSafeInput(
     (input, key) => {
       if (key.ctrl && (input === 's' || input === 'S')) {
-        handleSave(false);
+        if (!overwriteCorruptConfirm) {
+          handleSave(false);
+        }
         return;
       }
       if (key.ctrl && (input === 'c' || input === 'C')) {
@@ -159,7 +211,7 @@ function AppShell({
   // Global preview hotkeys (automatically disabled whenever inputLocked is true!)
   useSafeInput(
     (input, key) => {
-      if (exitConfirmOpen || resetScopeConfirmOpen) {
+      if (exitConfirmOpen || resetScopeConfirmOpen || overwriteCorruptConfirm !== null) {
         return;
       }
       if (key.tab) {
@@ -253,7 +305,7 @@ function AppShell({
     dispatch({ type: 'SET_DRAFT', config: imported });
   }, []);
 
-  const hasModal = exitConfirmOpen || resetScopeConfirmOpen;
+  const hasModal = exitConfirmOpen || resetScopeConfirmOpen || overwriteCorruptConfirm !== null;
   const contentWidth = layout.maxContentWidth;
   const heroMode: BrandHeroMode = state.screen.name === 'main' ? 'auto' : 'compact';
   const heroRows = resolveHeroRows(heroMode, contentWidth, rows, state.compareAll);
@@ -277,6 +329,15 @@ function AppShell({
           heroMode={heroMode}
         />
 
+        {configHasError ? (
+          <Box marginTop={layout.sectionGap}>
+            <Text bold color={TUI_COLORS.warn} wrap="truncate-end">
+              ⚠ Invalid settings.json loaded with defaults — fix manually or confirm Ctrl+S to
+              overwrite
+            </Text>
+          </Box>
+        ) : null}
+
         {state.toast && toastStyle ? (
           <Box marginTop={layout.sectionGap}>
             <Text bold color={toastStyle.color} wrap="truncate-end">
@@ -299,6 +360,22 @@ function AppShell({
               doExit();
             }}
             onCancel={() => setExitConfirmOpen(false)}
+          />
+        ) : overwriteCorruptConfirm ? (
+          <ConfirmModal
+            title="⚠ Overwrite Invalid settings.json?"
+            message="Your existing settings.json failed to parse or validate and defaults were loaded. Overwrite it with the current configuration? A .bak backup of the original file will be created first."
+            confirmLabel="Backup (.bak) & Overwrite"
+            cancelLabel="Cancel"
+            tone="danger"
+            compact={layout.compact}
+            layout={layout}
+            onConfirm={() => {
+              const { exitAfter } = overwriteCorruptConfirm;
+              setOverwriteCorruptConfirm(null);
+              executeSave(exitAfter, true);
+            }}
+            onCancel={() => setOverwriteCorruptConfirm(null)}
           />
         ) : resetScopeConfirmOpen && state.activeScope !== 'global' ? (
           <ConfirmModal

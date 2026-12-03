@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
-import { Text } from 'ink';
+import { Box, Text } from 'ink';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
 import { createDefaultConfig } from '../../src/config/defaults.js';
-import type { StatuslineConfig, WidgetConfig } from '../../src/config/schema.js';
+import { WIDGET_TYPES, type StatuslineConfig, type WidgetConfig } from '../../src/config/schema.js';
+import { STATUSLINE_GRADIENT_PRESET_NAMES } from '../../src/render/gradient.js';
 import { QUICK_EMOJIS, getTheme } from '../../src/render/themes.js';
 import { stripAnsiCodes } from '../../src/render/width.js';
 import {
@@ -12,14 +13,27 @@ import {
   pickContrastColor,
   resolveDisplaySwatchColor,
 } from '../../src/tui/components/Ansi256Picker.js';
-import { ColorMenu } from '../../src/tui/components/ColorMenu.js';
+import {
+  ColorMenu,
+  formatWidgetStyleLabel,
+  resolveDefaultWidgetThemeColor,
+} from '../../src/tui/components/ColorMenu.js';
 import { GlobalOverridesMenu } from '../../src/tui/components/GlobalOverridesMenu.js';
+import {
+  GradientPickerModal,
+  parseCustomGradientInput,
+} from '../../src/tui/components/GradientPickerModal.js';
 import { HexInputModal, normalizeHexColor } from '../../src/tui/components/HexInputModal.js';
 import { ItemsEditor } from '../../src/tui/components/ItemsEditor.js';
 import { LineSelector } from '../../src/tui/components/LineSelector.js';
+import { StatusLinePreview } from '../../src/tui/components/StatusLinePreview.js';
 import { TerminalOptionsMenu } from '../../src/tui/components/TerminalOptionsMenu.js';
-import { WidgetConfigModal } from '../../src/tui/components/WidgetConfigModal.js';
+import {
+  WidgetConfigModal,
+  buildFieldsForWidget,
+} from '../../src/tui/components/WidgetConfigModal.js';
 import { WidgetPicker } from '../../src/tui/components/WidgetPicker.js';
+import { getLayoutTokens } from '../../src/tui/style/layout.js';
 import {
   InputLockProvider,
   isBackspaceKey,
@@ -661,5 +675,515 @@ describe('WidgetConfigModal Edge Cases, Live Sync & WidgetPicker Navigation', ()
     expect('bg' in updatedWidget).toBe(false);
     expect('bold' in updatedWidget).toBe(false);
     editor.unmount();
+  });
+});
+
+describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides v4, Cache TTLs & 76-Widget Config', () => {
+  it('supports 15 OKLab presets, custom 2-stop hex with input lock, and clear in GradientPickerModal', async () => {
+    expect(parseCustomGradientInput('#ff5f6d-#ffc371')).toEqual({
+      spec: 'gradient:#ff5f6d-#ffc371',
+      stops: ['#ff5f6d', '#ffc371'],
+    });
+    expect(parseCustomGradientInput('#f00-#00f')).toEqual({
+      spec: 'gradient:#ff0000-#0000ff',
+      stops: ['#ff0000', '#0000ff'],
+    });
+    expect(parseCustomGradientInput('#123456')).toBeNull();
+
+    const selectedValues: Array<string | undefined> = [];
+    const globalSpy = vi.fn();
+
+    function GlobalWatcher() {
+      useSafeInput((input) => {
+        if (['1', '2', 'v', 'w', 'j', 'k'].includes(input)) {
+          globalSpy(input);
+        }
+      });
+      return null;
+    }
+
+    function Harness({ initialValue }: { initialValue?: string }) {
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <GlobalWatcher />
+          <GradientPickerModal
+            initialValue={initialValue}
+            onSelect={(val) => selectedValues.push(val)}
+            onCancel={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const r1 = render(<Harness />);
+    await tick();
+    expect(stripAnsiCodes(r1.lastFrame() ?? '')).toContain('15 presets + custom');
+    expect(stripAnsiCodes(r1.lastFrame() ?? '')).toContain(STATUSLINE_GRADIENT_PRESET_NAMES[0]);
+
+    // Move down to index 1 ('cristal') and press Enter
+    r1.stdin.write('j');
+    await tick();
+    r1.stdin.write('\r');
+    await tick();
+    expect(selectedValues.at(-1)).toBe(`gradient:${STATUSLINE_GRADIENT_PRESET_NAMES[1]}`);
+
+    // Press 'c' to clear gradient
+    r1.stdin.write('c');
+    await tick();
+    expect(selectedValues.at(-1)).toBeUndefined();
+
+    // Press 'h' to enter custom 2-stop hex mode; global hotkeys stay locked while typing
+    globalSpy.mockClear();
+    r1.stdin.write('h');
+    await tick();
+    expect(stripAnsiCodes(r1.lastFrame() ?? '')).toContain('Custom 2-Stop Hex');
+    r1.stdin.write('112233-445566');
+    await tick();
+    expect(globalSpy).not.toHaveBeenCalled();
+    expect(stripAnsiCodes(r1.lastFrame() ?? '')).toContain('Valid (gradient:#112233-#445566)');
+    r1.stdin.write('\r');
+    await tick();
+    expect(selectedValues.at(-1)).toBe('gradient:#112233-#445566');
+    r1.unmount();
+  });
+
+  it('cycles dim (off -> true -> parens -> off), opens GradientPicker on g (FG only), resets dim on r, and resolves theme colors for all 76 widgets in ColorMenu', async () => {
+    expect(formatWidgetStyleLabel(false, undefined)).toBe('Normal');
+    expect(formatWidgetStyleLabel(true, undefined)).toBe('Bold');
+    expect(formatWidgetStyleLabel(false, true)).toBe('Dim');
+    expect(formatWidgetStyleLabel(false, 'parens')).toBe('Dim()');
+    expect(formatWidgetStyleLabel(true, true)).toBe('Bold+Dim');
+    expect(formatWidgetStyleLabel(true, 'parens')).toBe('Bold+Dim()');
+
+    // Every single one of the 76 widgets resolves a concrete theme hex color
+    const mocha = getTheme('catppuccin-mocha');
+    expect(WIDGET_TYPES).toHaveLength(76);
+    for (const type of WIDGET_TYPES) {
+      const resolved = resolveDefaultWidgetThemeColor({ id: '1', type }, mocha, 'claude');
+      expect(resolved.fg, `Missing theme fg for widget "${type}"`).toMatch(/^#[0-9a-f]{6}$/i);
+    }
+
+    let latestConfig = createDefaultConfig();
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => createDefaultConfig());
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <ColorMenu
+            config={cfg}
+            scope="global"
+            initialLineIndex={0}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+
+    // Press 'd' cycles dim: undefined -> true -> 'parens' -> undefined
+    stdin.write('d');
+    await tick();
+    expect(latestConfig.lines[0][0].dim).toBe(true);
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Dim');
+
+    stdin.write('d');
+    await tick();
+    expect(latestConfig.lines[0][0].dim).toBe('parens');
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Dim()');
+
+    // Combine with bold -> Bold+Dim()
+    stdin.write('b');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Bold+Dim()');
+
+    // Press 'g' in Foreground mode -> opens GradientPickerModal and applies gradient:atlas
+    stdin.write('g');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Foreground Gradient');
+    stdin.write('\r');
+    await tick();
+    expect(latestConfig.lines[0][0].fg).toBe('gradient:atlas');
+
+    // Press 'f' to switch to Background -> 'g' must NOT open GradientPickerModal
+    stdin.write('f');
+    await tick();
+    stdin.write('g');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).not.toContain('Foreground Gradient');
+
+    // Press 'r' resets fg, bg, bold, AND dim
+    stdin.write('r');
+    await tick();
+    expect(latestConfig.lines[0][0].fg).toBeUndefined();
+    expect(latestConfig.lines[0][0].bold).toBeUndefined();
+    expect(latestConfig.lines[0][0].dim).toBeUndefined();
+
+    unmount();
+  });
+
+  it('edits Minimalist Mode, Padding Side, Inherit Sep Colors, Number Format (preset + per-kind), and whole-line FG gradient in GlobalOverridesMenu and fits 80x24', async () => {
+    let latestConfig = createDefaultConfig();
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => createDefaultConfig());
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <GlobalOverridesMenu
+            config={cfg}
+            scope="claude"
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+
+    // Move to Row 4 (Override Foreground) and press 'g' -> pick gradient:atlas
+    for (let i = 0; i < 4; i += 1) {
+      stdin.write('j');
+      await tick();
+    }
+    stdin.write('g');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Claude Scope Foreground Gradient');
+    stdin.write('\r');
+    await tick();
+    expect(latestConfig.overrides.claude?.globalFg).toBe('gradient:atlas');
+
+    // Move to Row 6 (Minimalist Mode) -> toggle ON
+    stdin.write('j');
+    await tick();
+    stdin.write('j');
+    await tick();
+    stdin.write(' ');
+    await tick();
+    expect(latestConfig.overrides.claude?.minimalistMode).toBe(true);
+
+    // Move to Row 7 (Padding Side) -> cycle both -> left
+    stdin.write('j');
+    await tick();
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.defaultPaddingSide).toBe('left');
+
+    // Move to Row 8 (Inherit Sep Colors) -> toggle ON
+    stdin.write('j');
+    await tick();
+    stdin.write(' ');
+    await tick();
+    expect(latestConfig.overrides.claude?.inheritSeparatorColors).toBe(true);
+
+    // Move to Row 9 (Number Format) -> Right Arrow sets uniform 'precise', Enter opens per-kind view
+    stdin.write('j');
+    await tick();
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat?.token?.style).toBe('precise');
+    expect(latestConfig.overrides.claude?.numberFormat?.cost?.style).toBe('precise');
+
+    stdin.write('\r');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Number Formatting (Per-Kind)');
+    // Cycle token style precise -> compact, then press 'd' for decimals -> 0
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat?.token?.style).toBe('compact');
+    stdin.write('d');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat?.token?.decimals).toBe(0);
+    // Esc returns to GlobalOverridesMenu
+    stdin.write('\u001B');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('Claude Scope Overrides');
+    unmount();
+
+    // Compact 80x24 safety check with StatusLinePreview
+    const layout24 = getLayoutTokens(80, 24);
+    const compactRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <Box flexDirection="column" width={80} paddingX={layout24.pagePaddingX}>
+          <StatusLinePreview
+            draftConfig={createDefaultConfig()}
+            activeScope="global"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={80}
+            isDirty={false}
+            compact={layout24.compact}
+            layout={layout24}
+          />
+          <GlobalOverridesMenu
+            config={createDefaultConfig()}
+            scope="global"
+            width={layout24.maxContentWidth}
+            compact={layout24.compact}
+            layout={layout24}
+            onChangeConfig={() => {}}
+            onBack={() => {}}
+          />
+        </Box>
+      </InputLockProvider>,
+    );
+    await tick(80);
+    const lines24 = stripAnsiCodes(compactRender.lastFrame() ?? '').split('\n');
+    expect(lines24.length).toBeLessThanOrEqual(24);
+    compactRender.unmount();
+  });
+
+  it('cycles and resets Git, Custom Cmd, and Width Cache TTLs in TerminalOptionsMenu and fits 80x24', async () => {
+    let latestConfig = createDefaultConfig();
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => createDefaultConfig());
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <TerminalOptionsMenu
+            config={cfg}
+            scope="claude"
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+    const frame = stripAnsiCodes(lastFrame() ?? '');
+    expect(frame).toContain('Git Cache TTL');
+    expect(frame).toContain('Custom Cmd Cache TTL');
+    expect(frame).toContain('Width Cache TTL');
+
+    // Move down 7 rows to Row 7 (Git Cache TTL): 0 -> 2s -> 5s, then 'r' resets
+    for (let i = 0; i < 7; i += 1) {
+      stdin.write('j');
+      await tick();
+    }
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(2);
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(5);
+    stdin.write('r');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBeUndefined();
+
+    // Row 8 (Custom Cmd Cache TTL): 0s -> 5s
+    stdin.write('j');
+    await tick();
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.customCommandTtlSeconds).toBe(5);
+
+    // Row 9 (Width Cache TTL): 0s -> 5s -> 15s
+    stdin.write('j');
+    await tick();
+    stdin.write('\u001B[C');
+    await tick();
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.terminalWidthTtlSeconds).toBe(15);
+    unmount();
+
+    // Compact 80x24 safety check with StatusLinePreview
+    const layout24 = getLayoutTokens(80, 24);
+    const compactRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <Box flexDirection="column" width={80} paddingX={layout24.pagePaddingX}>
+          <StatusLinePreview
+            draftConfig={createDefaultConfig()}
+            activeScope="global"
+            previewHarness="claude"
+            compareAll={false}
+            previewWidthMode="auto"
+            terminalColumns={80}
+            isDirty={false}
+            compact={layout24.compact}
+            layout={layout24}
+          />
+          <TerminalOptionsMenu
+            config={createDefaultConfig()}
+            scope="global"
+            width={layout24.maxContentWidth}
+            compact={layout24.compact}
+            layout={layout24}
+            onChangeConfig={() => {}}
+            onBack={() => {}}
+          />
+        </Box>
+      </InputLockProvider>,
+    );
+    await tick(80);
+    const lines24 = stripAnsiCodes(compactRender.lastFrame() ?? '').split('\n');
+    expect(lines24.length).toBeLessThanOrEqual(24);
+    compactRender.unmount();
+  });
+
+  it('exposes configuration fields for all 29 new widgets, upgraded options, and Custom Glyph text input in WidgetConfigModal', async () => {
+    const fieldKeys = (type: (typeof WIDGET_TYPES)[number]): string[] =>
+      buildFieldsForWidget({ id: 'w1', type }).map((f) =>
+        f.kind === 'emoji-strip' ? 'emoji' : f.key,
+      );
+
+    // Upgraded existing widgets
+    expect(fieldKeys('effort')).toEqual(
+      expect.arrayContaining(['brackets', 'levelColors', 'glyph']),
+    );
+    expect(fieldKeys('cost-rate')).toContain('basis');
+    expect(fieldKeys('token-speed')).toEqual(expect.arrayContaining(['windowSeconds', 'glyph']));
+    expect(fieldKeys('context-bar')).toEqual(expect.arrayContaining(['style', 'invertFill']));
+    expect(fieldKeys('rate-limit-5h')).toEqual(
+      expect.arrayContaining(['style', 'invertFill', 'showTimeCursor']),
+    );
+    expect(fieldKeys('rate-limit-weekly')).toEqual(
+      expect.arrayContaining(['style', 'invertFill', 'showTimeCursor']),
+    );
+    const cwdFields = buildFieldsForWidget({ id: 'c', type: 'cwd' });
+    const clickableField = cwdFields.find((f) => f.kind === 'cycle' && f.key === 'clickable');
+    expect(
+      clickableField?.kind === 'cycle' && clickableField.options.some((o) => o.value === 'zed'),
+    ).toBe(true);
+    expect(fieldKeys('cwd')).toEqual(expect.arrayContaining(['segments', 'glyph']));
+    expect(fieldKeys('git-branch')).toEqual(
+      expect.arrayContaining(['fishStyle', 'clickable', 'glyph']),
+    );
+    expect(fieldKeys('git-changes')).toEqual(expect.arrayContaining(['part', 'showClean']));
+    expect(fieldKeys('git-worktree')).toEqual(
+      expect.arrayContaining(['mode', 'fishStyle', 'glyph']),
+    );
+    expect(fieldKeys('git-remote')).toEqual(expect.arrayContaining(['format', 'ownerOnlyIfFork']));
+    expect(fieldKeys('pr-status')).toContain('showTitle');
+    expect(fieldKeys('sandbox')).toEqual(expect.arrayContaining(['showNetwork', 'showFs']));
+    expect(fieldKeys('cycle-mode')).toContain('showReviewer');
+
+    // All 29 new widgets
+    expect(fieldKeys('session-id')).toEqual(expect.arrayContaining(['length', 'glyph']));
+    expect(fieldKeys('active-agent')).toEqual(expect.arrayContaining(['showIcon', 'glyph']));
+    expect(fieldKeys('artifacts')).toEqual(expect.arrayContaining(['hideWhenZero', 'glyph']));
+    expect(fieldKeys('background-tasks')).toEqual(
+      expect.arrayContaining(['hideWhenZero', 'glyph']),
+    );
+    expect(fieldKeys('pending-input')).toEqual(expect.arrayContaining(['hideWhenZero', 'glyph']));
+    expect(fieldKeys('profile')).toEqual(expect.arrayContaining(['hideDefault', 'glyph']));
+    expect(fieldKeys('skills')).toEqual(expect.arrayContaining(['mode', 'hideWhenEmpty', 'glyph']));
+    expect(fieldKeys('voice-status')).toEqual(
+      expect.arrayContaining(['style', 'hideWhenOff', 'glyph']),
+    );
+    expect(fieldKeys('remote-control')).toEqual(
+      expect.arrayContaining(['style', 'hideWhenOff', 'glyph']),
+    );
+    expect(fieldKeys('claude-status')).toEqual(
+      expect.arrayContaining(['showHistory', 'clickable', 'glyph']),
+    );
+    expect(fieldKeys('context-window')).toEqual(expect.arrayContaining(['showIcon', 'glyph']));
+    expect(fieldKeys('exceeds-200k')).toEqual(expect.arrayContaining(['style', 'glyph']));
+    expect(fieldKeys('compaction-count')).toEqual(
+      expect.arrayContaining(['metric', 'showTriggers', 'showReclaimed', 'hideWhenZero']),
+    );
+    expect(fieldKeys('cache-io')).toEqual(
+      expect.arrayContaining(['mode', 'scope', 'showShare', 'hideWhenZero']),
+    );
+    expect(fieldKeys('cache-misses')).toEqual(expect.arrayContaining(['mode', 'hideWhenZero']));
+    expect(fieldKeys('last-cache-miss')).toEqual(expect.arrayContaining(['showIcon', 'glyph']));
+    expect(fieldKeys('spend-limit')).toEqual(
+      expect.arrayContaining(['mode', 'direction', 'showBar']),
+    );
+    expect(fieldKeys('extra-usage')).toEqual(
+      expect.arrayContaining(['metric', 'direction', 'weekdaysOnly', 'showBar']),
+    );
+    expect(fieldKeys('model-quota')).toEqual(
+      expect.arrayContaining(['bucket', 'direction', 'showReset', 'showBar']),
+    );
+    expect(fieldKeys('quota-timer')).toEqual(
+      expect.arrayContaining([
+        'window',
+        'metric',
+        'showDate',
+        'timeFormat',
+        'hoursOnly',
+        'showBar',
+        'invertFill',
+      ]),
+    );
+    expect(fieldKeys('added-dirs')).toEqual(expect.arrayContaining(['hideWhenZero', 'glyph']));
+    expect(fieldKeys('git-root-dir')).toEqual(expect.arrayContaining(['clickable', 'glyph']));
+    expect(fieldKeys('git-sha')).toEqual(expect.arrayContaining(['length', 'glyph']));
+    expect(fieldKeys('git-ci-status')).toEqual(
+      expect.arrayContaining(['hideWhenEmpty', 'clickable']),
+    );
+    expect(fieldKeys('git-fork')).toEqual(expect.arrayContaining(['mode', 'clickable', 'glyph']));
+    expect(fieldKeys('vcs-revision')).toEqual(
+      expect.arrayContaining(['showDescription', 'maxLength', 'glyph']),
+    );
+    expect(fieldKeys('free-memory')).toEqual(expect.arrayContaining(['mode', 'glyph']));
+    expect(fieldKeys('terminal-width')).toEqual(expect.arrayContaining(['showIcon', 'glyph']));
+    expect(fieldKeys('link')).toEqual(expect.arrayContaining(['text', 'url', 'glyph']));
+
+    // Interactive test on `link` + Custom Glyph editing (typing sets glyph, backspace clears to undefined)
+    const updates: WidgetConfig[] = [];
+    const { stdin, unmount } = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <WidgetConfigModal
+          widget={{ id: 'l1', type: 'link' }}
+          widgetNumber={1}
+          width={90}
+          onChange={(u) => updates.push(u)}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+
+    // Field 0: Link Text -> type "Docs", Enter advances to Target URL
+    stdin.write('Docs');
+    await tick();
+    expect(updates.at(-1)?.text).toBe('Docs');
+    stdin.write('\r');
+    await tick();
+
+    // Field 1: Target URL -> type "https://x.ai"
+    stdin.write('https://x.ai');
+    await tick();
+    expect(updates.at(-1)?.url).toBe('https://x.ai');
+
+    // Advance past Show Icon (field 2) to Custom Glyph (field 3)
+    stdin.write('\u001B[B');
+    await tick();
+    stdin.write('\u001B[B');
+    await tick();
+    stdin.write('*');
+    await tick();
+    expect(updates.at(-1)?.glyph).toBe('*');
+
+    // Backspace clears glyph back to undefined (default icon)
+    stdin.write('\u007F');
+    await tick();
+    expect(updates.at(-1)?.glyph).toBeUndefined();
+
+    unmount();
   });
 });

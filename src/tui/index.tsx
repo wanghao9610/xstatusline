@@ -1,5 +1,6 @@
 import React from 'react';
 import { render } from 'ink';
+import { loadConfigSafe } from '../config/store.js';
 import { App } from './App.js';
 
 export interface LaunchTuiOptions {
@@ -19,8 +20,13 @@ export async function launchTui(options?: LaunchTuiOptions): Promise<void> {
     );
   }
 
+  const loaded = loadConfigSafe({ configPath: options?.configPath });
+
   const instance = render(
     React.createElement(App, {
+      initialConfig: loaded.config,
+      initialConfigError: loaded.hasError,
+      configWarnings: loaded.warnings,
       configPath: options?.configPath,
       homeDir: options?.homeDir,
     }),

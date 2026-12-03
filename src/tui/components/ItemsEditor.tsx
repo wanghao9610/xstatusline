@@ -2,16 +2,20 @@ import React, { useEffect, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
   MERGE_MODES,
+  NUMBER_STYLES,
   WIDGET_TYPES,
   normalizeMergeMode,
+  type NumberStyle,
   type StatuslineConfig,
   type WidgetConfig,
+  type WidgetType,
 } from '../../config/schema.js';
 import { WIDGET_REGISTRY } from '../../widgets/registry.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
 import {
   createNextWidgetId,
   getEditableLinesForScope,
+  getEffectiveConfigForScope,
   getScopeBadgeInfo,
   updateSingleLineForScope,
   type ConfigScope,
@@ -45,7 +49,42 @@ const NUM_COL_WIDTH = 3;
 const WIDGET_COL_WIDTH = 22;
 const COMPAT_COL_WIDTH = 15; // "[CC AGY GK CDX]"
 
-function formatWidgetOptionsSummary(widget: WidgetConfig): string {
+export const NUMERIC_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
+  'context-bar',
+  'context-percentage',
+  'context-usable',
+  'context-length',
+  'context-window',
+  'compaction-count',
+  'tokens-input',
+  'tokens-output',
+  'tokens-cached',
+  'tokens-total',
+  'token-speed',
+  'cache-rate',
+  'cache-timer',
+  'cache-io',
+  'cache-misses',
+  'session-cost',
+  'cost-rate',
+  'rate-limit-5h',
+  'rate-limit-weekly',
+  'spend-limit',
+  'extra-usage',
+  'model-quota',
+  'quota-timer',
+  'free-memory',
+]);
+
+const WIDGET_NUMBER_STYLE_CYCLE: ReadonlyArray<NumberStyle | undefined> = [
+  undefined,
+  ...NUMBER_STYLES,
+];
+
+function formatWidgetOptionsSummary(
+  widget: WidgetConfig,
+  context?: { autoAlignEnabled?: boolean; mergedFromPrev?: boolean },
+): string {
   const parts: string[] = [];
 
   if (widget.type === 'harness' && widget.style) parts.push(widget.style);
@@ -60,6 +99,7 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
     parts.push(`warn:${widget.warnAt ?? 70}`);
     parts.push(`crit:${widget.dangerAt ?? 85}`);
     if (widget.showPercentage) parts.push('pct');
+    if (widget.invertFill) parts.push('invert');
   }
   if (widget.type === 'context-percentage') {
     parts.push(widget.mode ?? 'used');
@@ -71,9 +111,18 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
     if (widget.showMax === false) parts.push('no-max');
     if (widget.showIcon === true) parts.push('icon');
   }
+  if (widget.type === 'compaction-count') {
+    if (widget.metric && widget.metric !== 'count') parts.push(widget.metric);
+    if (widget.showTriggers) parts.push('triggers');
+    if (widget.showReclaimed) parts.push('reclaimed');
+  }
   if (widget.type === 'cwd') {
     parts.push(widget.format ?? 'fish');
+    if (widget.segments) parts.push(`seg:${widget.segments}`);
     if (widget.clickable) parts.push(widget.clickable === true ? 'file' : String(widget.clickable));
+  }
+  if (widget.type === 'git-root-dir' && widget.clickable) {
+    parts.push(widget.clickable === true ? 'file' : String(widget.clickable));
   }
   if (widget.type === 'rate-limit-5h' || widget.type === 'rate-limit-weekly') {
     if (widget.mode === 'remaining') parts.push('remaining');
@@ -81,15 +130,47 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
     if (widget.showPace) parts.push('pace');
     if (widget.showForecast) parts.push('forecast');
     if (widget.showBar) parts.push('bar');
+    if (widget.showTimeCursor) parts.push('cursor');
+  }
+  if (widget.type === 'spend-limit') {
+    if (widget.mode && widget.mode !== 'both') parts.push(widget.mode);
+    if (widget.direction === 'remaining') parts.push('remaining');
+    if (widget.showBar) parts.push('bar');
+  }
+  if (widget.type === 'extra-usage') {
+    if (widget.metric && widget.metric !== 'utilization') parts.push(widget.metric);
+    if (widget.direction === 'remaining') parts.push('remaining');
+    if (widget.weekdaysOnly) parts.push('wd');
+    if (widget.showBar) parts.push('bar');
+  }
+  if (widget.type === 'model-quota') {
+    if (widget.bucket && widget.bucket !== 'auto') parts.push(widget.bucket);
+    if (widget.direction === 'remaining') parts.push('remaining');
+    if (widget.showBar) parts.push('bar');
+  }
+  if (widget.type === 'quota-timer') {
+    parts.push(widget.window ?? '5h');
+    parts.push(widget.metric ?? 'reset');
+    if (widget.showDate) parts.push(widget.timeFormat ?? '24h');
+    if (widget.showBar) parts.push('bar');
   }
   if (widget.type === 'token-speed') {
     parts.push(widget.mode ?? 'output');
     if (widget.style === 'compact') parts.push('compact');
+    if (widget.windowSeconds && widget.windowSeconds > 0) parts.push(`${widget.windowSeconds}s`);
   }
   if (widget.type === 'cache-rate') {
     parts.push(widget.scope ?? 'session');
     if (widget.showTtl === false) parts.push('ttl:off');
     if (widget.showMisses) parts.push('misses');
+  }
+  if (widget.type === 'cache-io') {
+    if (widget.mode && widget.mode !== 'both') parts.push(widget.mode);
+    if (widget.scope && widget.scope !== 'turn') parts.push(widget.scope);
+    if (widget.showShare === false) parts.push('share:off');
+  }
+  if (widget.type === 'cache-misses' && widget.mode && widget.mode !== 'ratio') {
+    parts.push(widget.mode);
   }
   if (widget.type === 'session-cost') {
     if (widget.precision !== undefined && widget.precision !== 2)
@@ -97,34 +178,82 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
     if (widget.showSubagent) parts.push('sub');
   }
   if (widget.type === 'cost-rate') {
+    if (widget.basis === 'api') parts.push('api');
     if (widget.precision !== undefined && widget.precision !== 2)
       parts.push(`p:${widget.precision}`);
   }
+  if (widget.type === 'git-branch') {
+    if (widget.fishStyle) parts.push('fish');
+    if (widget.clickable) parts.push('link');
+  }
   if (widget.type === 'git-changes') {
+    if (widget.part && widget.part !== 'all') parts.push(widget.part);
     if (widget.showDiffStat === false) parts.push('diff:off');
     if (widget.showAheadBehind === false) parts.push('ab:off');
     if (widget.showCounts) parts.push('counts');
+    if (widget.showClean) parts.push('clean');
+  }
+  if (widget.type === 'git-sha' && widget.length && widget.length !== 7) {
+    parts.push(`len:${widget.length}`);
+  }
+  if (widget.type === 'git-worktree') {
+    if (widget.mode && widget.mode !== 'name') parts.push(widget.mode);
+    if (widget.fishStyle) parts.push('fish');
   }
   if (widget.type === 'git-remote') {
     parts.push(widget.format ?? 'owner/repo');
+    if (widget.ownerOnlyIfFork) parts.push('fork-owner');
     if (widget.clickable === false) parts.push('no-link');
+  }
+  if (widget.type === 'git-fork' && widget.mode && widget.mode !== 'badge') {
+    parts.push(widget.mode);
+  }
+  if (widget.type === 'vcs-revision' && widget.showDescription) {
+    parts.push('desc');
   }
   if (widget.type === 'pr-status') {
     if (widget.showDraft === false) parts.push('draft:off');
     if (widget.showReview === false) parts.push('review:off');
+    if (widget.showTitle) parts.push('title');
   }
   if (widget.type === 'sandbox') {
     if (widget.style) parts.push(widget.style);
+    if (widget.showNetwork) parts.push('net');
+    if (widget.showFs) parts.push('fs');
     if (widget.hideWhenOff) parts.push('hide-off');
   }
-  if (widget.type === 'cycle-mode' && widget.style) {
-    parts.push(widget.style);
+  if (widget.type === 'cycle-mode') {
+    if (widget.style) parts.push(widget.style);
+    if (widget.showReviewer) parts.push('reviewer');
+  }
+  if (widget.type === 'effort') {
+    if (widget.brackets && widget.brackets !== 'off') parts.push(widget.brackets);
+    if (widget.levelColors) parts.push('colored');
   }
   if (widget.type === 'thinking' && widget.mode) {
     parts.push(widget.mode);
   }
   if (widget.type === 'output-style' && widget.hideDefault === false) {
     parts.push('show-default');
+  }
+  if (widget.type === 'profile' && widget.hideDefault === false) {
+    parts.push('show-default');
+  }
+  if (widget.type === 'skills' && widget.mode && widget.mode !== 'current') {
+    parts.push(widget.mode);
+  }
+  if (
+    (widget.type === 'voice-status' || widget.type === 'remote-control') &&
+    widget.style &&
+    widget.style !== 'icon-text'
+  ) {
+    parts.push(widget.style);
+  }
+  if (widget.type === 'claude-status' && widget.showHistory) {
+    parts.push('48h');
+  }
+  if (widget.type === 'session-id' && widget.length && widget.length !== 8) {
+    parts.push(`len:${widget.length}`);
   }
   if (widget.type === 'subagents' && widget.showRoles) {
     parts.push('roles');
@@ -135,6 +264,9 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
   if (widget.type === 'account') {
     if (widget.showPlan === false) parts.push('plan:off');
     if (widget.showEmail) parts.push('email');
+  }
+  if (widget.type === 'free-memory' && widget.mode && widget.mode !== 'free') {
+    parts.push(widget.mode);
   }
   if (widget.type === 'flex-separator') {
     parts.push('spring');
@@ -150,14 +282,24 @@ function formatWidgetOptionsSummary(widget: WidgetConfig): string {
     if (widget.preserveColors) parts.push('ansi');
     if (widget.maxWidth) parts.push(`w:${widget.maxWidth}`);
   }
+  if (widget.type === 'link') {
+    if (widget.text) parts.push(`"${widget.text}"`);
+    else if (widget.url) parts.push(widget.url);
+  }
   if (widget.hideWhenZero === true) {
     parts.push('hide0');
   }
   if (widget.rawValue) {
     parts.push('raw');
   }
+  if (widget.numberFormat?.style) {
+    parts.push(`num:${widget.numberFormat.style}`);
+  }
   const mergeMode = normalizeMergeMode(widget.merge);
   if (mergeMode !== 'off') parts.push(mergeMode);
+  if (context?.autoAlignEnabled && !context?.mergedFromPrev && widget.excludeFromAutoAlign) {
+    parts.push('[no-align]');
+  }
   if (widget.label) parts.push(`lbl:"${widget.label}"`);
 
   return parts.join(' · ') || 'default';
@@ -176,6 +318,8 @@ export function ItemsEditor({
   onBack,
 }: ItemsEditorProps): React.ReactElement {
   const allLines = getEditableLinesForScope(config, scope);
+  const effectiveConfig = getEffectiveConfigForScope(config, scope);
+  const autoAlignEnabled = effectiveConfig.powerline.enabled && effectiveConfig.powerline.autoAlign;
   const line = allLines[lineIndex] ?? [];
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [subMode, setSubMode] = useState<'list' | 'picker' | 'config'>('list');
@@ -186,6 +330,17 @@ export function ItemsEditor({
   const safeSelected = line.length === 0 ? 0 : Math.min(selectedIndex, line.length - 1);
   const moving = isMoving && subMode === 'list' && line.length > 1;
   const scopeBadge = getScopeBadgeInfo(scope);
+  const selectedWidget = line[safeSelected];
+  const selectedMergedFromPrev =
+    safeSelected > 0 && normalizeMergeMode(line[safeSelected - 1]?.merge) !== 'off';
+  const canToggleAutoAlign =
+    Boolean(selectedWidget) &&
+    !selectedMergedFromPrev &&
+    selectedWidget.type !== 'separator' &&
+    selectedWidget.type !== 'flex-separator';
+  const selectedIsNumeric = Boolean(
+    selectedWidget && NUMERIC_WIDGET_TYPES.has(selectedWidget.type),
+  );
 
   useEffect(() => {
     if (subMode !== 'list' || line.length <= 1) {
@@ -358,6 +513,48 @@ export function ItemsEditor({
         return;
       }
 
+      // Toggle excludeFromAutoAlign (ignored for merged-from-prev and separator spacers)
+      if (input === 'x' && line.length > 0 && canToggleAutoAlign) {
+        const current = line[safeSelected];
+        const nextWidget = { ...current };
+        if (nextWidget.excludeFromAutoAlign) {
+          delete nextWidget.excludeFromAutoAlign;
+        } else {
+          nextWidget.excludeFromAutoAlign = true;
+        }
+        const next = [...line];
+        next[safeSelected] = nextWidget;
+        commitLine(next);
+        return;
+      }
+
+      // Cycle per-widget numberFormat.style (default -> precise -> compact -> whole -> default)
+      if (input === '.' && line.length > 0 && selectedIsNumeric) {
+        const current = line[safeSelected];
+        const curStyle = current.numberFormat?.style;
+        const curIdx = WIDGET_NUMBER_STYLE_CYCLE.indexOf(curStyle);
+        const nextStyle =
+          WIDGET_NUMBER_STYLE_CYCLE[
+            ((curIdx >= 0 ? curIdx : 0) + 1) % WIDGET_NUMBER_STYLE_CYCLE.length
+          ];
+        const nextWidget = { ...current };
+        const nextNumFmt = { ...(current.numberFormat ?? {}) };
+        if (nextStyle === undefined) {
+          delete nextNumFmt.style;
+        } else {
+          nextNumFmt.style = nextStyle;
+        }
+        if (nextNumFmt.style === undefined && nextNumFmt.decimals === undefined) {
+          delete nextWidget.numberFormat;
+        } else {
+          nextWidget.numberFormat = nextNumFmt;
+        }
+        const next = [...line];
+        next[safeSelected] = nextWidget;
+        commitLine(next);
+        return;
+      }
+
       // Edit widget-specific config modal
       if (input === 'e' && line.length > 0) {
         setIsMoving(false);
@@ -477,6 +674,8 @@ export function ItemsEditor({
             const isSelected = actualIndex === safeSelected;
             const isGrabbed = isSelected && moving;
             const def = WIDGET_REGISTRY[widget.type];
+            const mergedFromPrev =
+              actualIndex > 0 && normalizeMergeMode(line[actualIndex - 1]?.merge) !== 'off';
             const rowColor = isGrabbed
               ? TUI_COLORS.warn
               : isSelected
@@ -506,7 +705,10 @@ export function ItemsEditor({
                     bold: isSelected,
                   },
                   {
-                    text: formatWidgetOptionsSummary(widget),
+                    text: formatWidgetOptionsSummary(widget, {
+                      autoAlignEnabled,
+                      mergedFromPrev,
+                    }),
                     width: optionsColWidth,
                     gap: 2,
                     color: isSelected ? undefined : TUI_COLORS.muted,
@@ -537,7 +739,12 @@ export function ItemsEditor({
         hints={
           moving
             ? '⇅ Moving widget · ↑↓/jk Reorder · Enter/Esc Drop'
-            : '↑↓/jk Select · Enter Move · ←→ Type · a Add · c Copy · d Del · m Merge · r Raw · e Edit · Esc Back'
+            : [
+                '↑↓/jk Select · Enter Move · ←→ Type · a Add · c Copy · d Del · m Merge · r Raw',
+                ...(autoAlignEnabled && canToggleAutoAlign ? ['x Align'] : []),
+                ...(selectedIsNumeric ? ['. Num'] : []),
+                'e Edit · Esc Back',
+              ].join(' · ')
         }
         width={width}
         compact={tokens.compact}

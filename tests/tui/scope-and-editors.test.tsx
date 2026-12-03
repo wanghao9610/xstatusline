@@ -12,10 +12,13 @@ import { InputLockProvider, useSafeInput } from '../../src/tui/hooks/useSafeInpu
 import {
   getEffectiveConfigForScope,
   resetHarnessOverride,
+  resetNestedScopeField,
   resetScopeField,
   summarizeHarnessOverride,
+  updateCacheSettingsForScope,
   updateFieldForScope,
   updateLinesForScope,
+  updateNumberFormatForScope,
   updatePowerlineForScope,
   type ConfigScope,
 } from '../../src/tui/state/scope-helpers.js';
@@ -855,5 +858,141 @@ describe('PowerlineSetup & HarnessOverridesMenu (ink-testing-library)', () => {
       expect.objectContaining({ id: 'cr1', type: 'cache-rate', showIcon: false }),
     );
     rateModal.unmount();
+  });
+
+  it('propagates v4 fields (minimalistMode, defaultPaddingSide, inheritSeparatorColors, numberFormat, cache) in scope helpers and prunes empty overrides', () => {
+    let cfg = createDefaultConfig();
+    cfg = updateFieldForScope(cfg, 'global', 'minimalistMode', true);
+    cfg = updateFieldForScope(cfg, 'global', 'defaultPaddingSide', 'left');
+    cfg = updateFieldForScope(cfg, 'global', 'inheritSeparatorColors', true);
+    cfg = updateCacheSettingsForScope(cfg, 'global', { gitTtlSeconds: 15 });
+    cfg = updateNumberFormatForScope(cfg, 'global', { token: { style: 'compact', decimals: 1 } });
+
+    const globalEff = getEffectiveConfigForScope(cfg, 'global');
+    expect(globalEff.minimalistMode).toBe(true);
+    expect(globalEff.defaultPaddingSide).toBe('left');
+    expect(globalEff.inheritSeparatorColors).toBe(true);
+    expect(globalEff.cache?.gitTtlSeconds).toBe(15);
+    expect(globalEff.numberFormat?.token).toEqual({ style: 'compact', decimals: 1 });
+
+    // Override per-harness without mutating global
+    cfg = updateCacheSettingsForScope(cfg, 'claude', { customCommandTtlSeconds: 30 });
+    cfg = updateNumberFormatForScope(cfg, 'claude', { cost: { style: 'whole' } });
+    cfg = updateFieldForScope(cfg, 'claude', 'defaultPaddingSide', 'right');
+
+    const claudeEff = getEffectiveConfigForScope(cfg, 'claude');
+    expect(claudeEff.defaultPaddingSide).toBe('right');
+    expect(claudeEff.cache?.gitTtlSeconds).toBe(15);
+    expect(claudeEff.cache?.customCommandTtlSeconds).toBe(30);
+    expect(claudeEff.numberFormat?.token).toEqual({ style: 'compact', decimals: 1 });
+    expect(claudeEff.numberFormat?.cost).toEqual({ style: 'whole' });
+
+    const summary = summarizeHarnessOverride(cfg, 'claude');
+    expect(summary.summary).toContain('Pad side: right');
+    expect(summary.summary).toContain('Number fmt');
+    expect(summary.summary).toContain('Cache TTL');
+
+    // Resetting all nested override fields prunes overrides.claude completely
+    cfg = resetNestedScopeField(cfg, 'claude', 'cache', 'customCommandTtlSeconds');
+    cfg = resetNestedScopeField(cfg, 'claude', 'numberFormat', 'cost');
+    cfg = resetScopeField(cfg, 'claude', 'defaultPaddingSide');
+    expect(cfg.overrides.claude).toBeUndefined();
+  });
+
+  it('toggles excludeFromAutoAlign (x) with [no-align] badge and cycles per-widget numberFormat (.) on numeric widgets in ItemsEditor', async () => {
+    const initialConfig: StatuslineConfig = {
+      ...createDefaultConfig(),
+      powerline: {
+        ...createDefaultConfig().powerline,
+        enabled: true,
+        autoAlign: true,
+      },
+      lines: [
+        [
+          { id: '1', type: 'session-cost', merge: 'merge' },
+          { id: '2', type: 'tokens-total' },
+          { id: '3', type: 'cwd' },
+        ],
+      ],
+    };
+    let latestConfig = structuredClone(initialConfig);
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => structuredClone(initialConfig));
+      return (
+        <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+          <ItemsEditor
+            config={cfg}
+            scope="global"
+            lineIndex={0}
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+
+    // Index 0 (`session-cost`): not merged from prev, numeric -> hints show both `x Align` and `. Num`
+    const initFrame = lastFrame() ?? '';
+    expect(initFrame).toContain('x Align');
+    expect(initFrame).toContain('. Num');
+
+    // Press 'x' -> toggles excludeFromAutoAlign ON and shows [no-align] badge
+    stdin.write('x');
+    await tick();
+    expect(latestConfig.lines[0][0].excludeFromAutoAlign).toBe(true);
+    expect(lastFrame() ?? '').toContain('[no-align]');
+
+    // Press '.' cycles numberFormat.style: undefined -> precise -> compact -> whole -> undefined
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][0].numberFormat?.style).toBe('precise');
+    expect(lastFrame() ?? '').toContain('num:precise');
+
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][0].numberFormat?.style).toBe('compact');
+
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][0].numberFormat?.style).toBe('whole');
+
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][0].numberFormat).toBeUndefined();
+
+    // Move to index 1 (`tokens-total`), which IS merged from previous (`session-cost` has merge:'merge'):
+    // pressing 'x' is blocked (cannot exclude merged widget from autoAlign), but '.' still works!
+    stdin.write('j');
+    await tick();
+    expect(lastFrame() ?? '').not.toContain('x Align');
+    stdin.write('x');
+    await tick();
+    expect(latestConfig.lines[0][1].excludeFromAutoAlign).toBeUndefined();
+
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][1].numberFormat?.style).toBe('precise');
+
+    // Move to index 2 (`cwd` — non-numeric, not merged from prev): '.' is a no-op, 'x' works!
+    stdin.write('j');
+    await tick();
+    expect(lastFrame() ?? '').not.toContain('. Num');
+    stdin.write('.');
+    await tick();
+    expect(latestConfig.lines[0][2].numberFormat).toBeUndefined();
+
+    stdin.write('x');
+    await tick();
+    expect(latestConfig.lines[0][2].excludeFromAutoAlign).toBe(true);
+
+    unmount();
   });
 });

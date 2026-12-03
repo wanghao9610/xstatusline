@@ -1,19 +1,39 @@
 import React, { useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
-import type { StatuslineConfig } from '../../config/schema.js';
+import {
+  NUMBER_FORMAT_KINDS,
+  NUMBER_STYLES,
+  PADDING_SIDES,
+  type GlobalNumberFormat,
+  type NumberFormat,
+  type NumberFormatKind,
+  type NumberStyle,
+  type StatuslineConfig,
+} from '../../config/schema.js';
+import { parseGradientSpec } from '../../render/gradient.js';
 import { ICON_STYLES, getTheme, type ThemePalette } from '../../render/themes.js';
 import { padRight } from '../../render/width.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
 import {
   getEffectiveConfigForScope,
   getScopeBadgeInfo,
+  resetNestedScopeField,
   resetScopeField,
   updateFieldForScope,
+  updateNumberFormatForScope,
   type ConfigScope,
 } from '../state/scope-helpers.js';
-import { TUI_COLORS, resolveLayoutTokens, type LayoutTokens } from '../style/layout.js';
+import {
+  TUI_COLORS,
+  computeVirtualWindow,
+  estimatePreviewCardRows,
+  resolveLayoutTokens,
+  type LayoutTokens,
+} from '../style/layout.js';
 import { AlignedRow, computeColumnWidth, formatCycleValue } from './AlignedRow.js';
 import { Ansi256Picker, resolveDisplaySwatchColor } from './Ansi256Picker.js';
+import { GradientPickerModal } from './GradientPickerModal.js';
+import { GradientText } from './GradientText.js';
 import { HexInputModal } from './HexInputModal.js';
 import { KeyHintBar } from './KeyHintBar.js';
 
@@ -30,6 +50,24 @@ export interface GlobalOverridesMenuProps {
 
 const SEPARATOR_PRESETS = [' │ ', ' | ', ' • ', ' · ', ' / ', ' ', ''];
 const PADDING_PRESETS = [' ', '', '  '];
+const NUMBER_STYLE_CYCLE: ReadonlyArray<NumberStyle | undefined> = [undefined, ...NUMBER_STYLES];
+const NUMBER_DECIMALS_CYCLE: ReadonlyArray<number | undefined> = [undefined, 0, 1, 2, 3];
+
+const NUMBER_KIND_LABELS: Record<NumberFormatKind, string> = {
+  token: 'Tokens (k/M/B)',
+  speed: 'Speed (tok/s)',
+  percent: 'Percentages (%)',
+  memory: 'Memory (GB/MB)',
+  cost: 'Cost ($)',
+};
+
+const NUMBER_KIND_SHORT: Record<NumberFormatKind, string> = {
+  token: 'tok',
+  speed: 'spd',
+  percent: 'pct',
+  memory: 'mem',
+  cost: 'cost',
+};
 
 function buildGlobalColorPresets(theme: ThemePalette): Array<string | undefined> {
   const candidates: Array<string | undefined> = [
@@ -52,7 +90,74 @@ function buildGlobalColorPresets(theme: ThemePalette): Array<string | undefined>
   });
 }
 
-const ROW_COUNT = 6;
+function getUniformNumberStyle(
+  fmt: GlobalNumberFormat | undefined,
+): NumberStyle | 'mixed' | undefined {
+  if (!fmt) {
+    return undefined;
+  }
+  const styles: Array<NumberStyle | undefined> = [];
+  let hasAnyDecimals = false;
+  for (const kind of NUMBER_FORMAT_KINDS) {
+    const entry = fmt[kind];
+    if (entry?.decimals !== undefined) {
+      hasAnyDecimals = true;
+    }
+    styles.push(entry?.style);
+  }
+  if (hasAnyDecimals) {
+    return 'mixed';
+  }
+  const first = styles[0];
+  if (styles.every((s) => s === first)) {
+    return first;
+  }
+  return 'mixed';
+}
+
+function formatNumberFormatSummary(fmt: GlobalNumberFormat | undefined): string {
+  if (!fmt) {
+    return 'default';
+  }
+  const uniform = getUniformNumberStyle(fmt);
+  if (uniform === undefined) {
+    return 'default';
+  }
+  if (uniform !== 'mixed') {
+    return `all: ${uniform}`;
+  }
+  const parts: string[] = [];
+  for (const kind of NUMBER_FORMAT_KINDS) {
+    const entry = fmt[kind];
+    if (!entry) continue;
+    const labelParts: string[] = [];
+    if (entry.style) labelParts.push(entry.style);
+    if (entry.decimals !== undefined) labelParts.push(`.${entry.decimals}`);
+    if (labelParts.length > 0) {
+      parts.push(`${NUMBER_KIND_SHORT[kind]}:${labelParts.join('')}`);
+    }
+  }
+  return parts.length > 0
+    ? parts.slice(0, 3).join(' · ') + (parts.length > 3 ? '…' : '')
+    : 'default';
+}
+
+function formatKindEntry(entry: NumberFormat | undefined): string {
+  if (!entry || (entry.style === undefined && entry.decimals === undefined)) {
+    return 'default (auto)';
+  }
+  const styleStr = entry.style ?? 'auto';
+  const decStr = entry.decimals !== undefined ? `, ${entry.decimals} dec` : '';
+  return `${styleStr}${decStr}`;
+}
+
+const ROW_COUNT = 10;
+
+type ActiveModal =
+  | null
+  | { kind: 'hex' | 'ansi256'; target: 'fg' | 'bg' }
+  | { kind: 'gradient' }
+  | { kind: 'number-format' };
 
 export function GlobalOverridesMenu({
   config,
@@ -65,7 +170,8 @@ export function GlobalOverridesMenu({
   onBack,
 }: GlobalOverridesMenuProps): React.ReactElement {
   const [selectedRow, setSelectedRow] = useState(0);
-  const [modal, setModal] = useState<{ kind: 'hex' | 'ansi256'; target: 'fg' | 'bg' } | null>(null);
+  const [numFmtRow, setNumFmtRow] = useState(0);
+  const [modal, setModal] = useState<ActiveModal>(null);
   const tokens = resolveLayoutTokens(layout, width, compact);
   const effective = getEffectiveConfigForScope(config, scope);
   const theme = getTheme(effective.theme);
@@ -120,9 +226,56 @@ export function GlobalOverridesMenu({
       const base = idx >= 0 ? idx : 0;
       const next = pool[(base + dir + pool.length) % pool.length];
       onChangeConfig(updateFieldForScope(config, scope, 'globalBg', next));
+      return;
+    }
+    if (row === 6) {
+      onChangeConfig(
+        updateFieldForScope(config, scope, 'minimalistMode', !(effective.minimalistMode ?? false)),
+      );
+      return;
+    }
+    if (row === 7) {
+      const curSide = effective.defaultPaddingSide ?? 'both';
+      const idx = PADDING_SIDES.indexOf(curSide);
+      const base = idx >= 0 ? idx : 0;
+      const next = PADDING_SIDES[(base + dir + PADDING_SIDES.length) % PADDING_SIDES.length];
+      onChangeConfig(updateFieldForScope(config, scope, 'defaultPaddingSide', next));
+      return;
+    }
+    if (row === 8) {
+      onChangeConfig(
+        updateFieldForScope(
+          config,
+          scope,
+          'inheritSeparatorColors',
+          !(effective.inheritSeparatorColors ?? false),
+        ),
+      );
+      return;
+    }
+    if (row === 9) {
+      const pool: ReadonlyArray<NumberStyle | undefined> =
+        scope !== 'global' && config.numberFormat !== undefined
+          ? NUMBER_STYLES
+          : NUMBER_STYLE_CYCLE;
+      const uniform = getUniformNumberStyle(effective.numberFormat);
+      const curVal = uniform === 'mixed' ? undefined : uniform;
+      const idx = pool.indexOf(curVal);
+      const base = idx >= 0 ? idx : 0;
+      const nextStyle = pool[(base + dir + pool.length) % pool.length];
+      if (nextStyle === undefined) {
+        onChangeConfig(updateNumberFormatForScope(config, scope, undefined));
+      } else {
+        const patch: GlobalNumberFormat = {};
+        for (const kind of NUMBER_FORMAT_KINDS) {
+          patch[kind] = { style: nextStyle };
+        }
+        onChangeConfig(updateNumberFormatForScope(config, scope, patch));
+      }
     }
   };
 
+  // Main GlobalOverridesMenu input listener
   useSafeInput(
     (input, key) => {
       if (key.escape) {
@@ -141,8 +294,20 @@ export function GlobalOverridesMenu({
         cycleRow(selectedRow, -1);
         return;
       }
+      if (key.return && selectedRow === 9) {
+        setModal({ kind: 'number-format' });
+        return;
+      }
       if (key.rightArrow || key.return || input === ' ') {
         cycleRow(selectedRow, 1);
+        return;
+      }
+      if (input === 'e' && selectedRow === 9) {
+        setModal({ kind: 'number-format' });
+        return;
+      }
+      if (input === 'g' && selectedRow === 4) {
+        setModal({ kind: 'gradient' });
         return;
       }
       if (input === 'h' && (selectedRow === 4 || selectedRow === 5)) {
@@ -162,16 +327,89 @@ export function GlobalOverridesMenu({
             'iconStyle',
             'globalFg',
             'globalBg',
+            'minimalistMode',
+            'defaultPaddingSide',
+            'inheritSeparatorColors',
+            'numberFormat',
           ] as const;
           onChangeConfig(resetScopeField(config, scope, scopeKeys[selectedRow]));
         } else if (selectedRow === 4) {
           onChangeConfig(updateFieldForScope(config, scope, 'globalFg', undefined));
         } else if (selectedRow === 5) {
           onChangeConfig(updateFieldForScope(config, scope, 'globalBg', undefined));
+        } else if (selectedRow === 6) {
+          onChangeConfig(updateFieldForScope(config, scope, 'minimalistMode', undefined));
+        } else if (selectedRow === 7) {
+          onChangeConfig(updateFieldForScope(config, scope, 'defaultPaddingSide', undefined));
+        } else if (selectedRow === 8) {
+          onChangeConfig(updateFieldForScope(config, scope, 'inheritSeparatorColors', undefined));
+        } else if (selectedRow === 9) {
+          onChangeConfig(updateNumberFormatForScope(config, scope, undefined));
         }
       }
     },
     { isActive: isActive && modal === null },
+  );
+
+  // Per-kind Number Format sub-view input listener
+  useSafeInput(
+    (input, key) => {
+      if (key.escape) {
+        setModal(null);
+        return;
+      }
+      if (key.upArrow || input === 'k') {
+        setNumFmtRow((prev) => (prev > 0 ? prev - 1 : NUMBER_FORMAT_KINDS.length - 1));
+        return;
+      }
+      if (key.downArrow || input === 'j') {
+        setNumFmtRow((prev) => (prev + 1) % NUMBER_FORMAT_KINDS.length);
+        return;
+      }
+      const kind = NUMBER_FORMAT_KINDS[numFmtRow]!;
+      const currentEntry = effective.numberFormat?.[kind];
+
+      if (key.leftArrow || key.rightArrow || key.return || input === ' ') {
+        const dir = key.leftArrow ? -1 : 1;
+        const pool: ReadonlyArray<NumberStyle | undefined> =
+          scope !== 'global' && config.numberFormat?.[kind]?.style !== undefined
+            ? NUMBER_STYLES
+            : NUMBER_STYLE_CYCLE;
+        const idx = pool.indexOf(currentEntry?.style);
+        const base = idx >= 0 ? idx : 0;
+        const nextStyle = pool[(base + dir + pool.length) % pool.length];
+        const nextEntry: NumberFormat = {
+          ...(currentEntry ?? {}),
+          style: nextStyle,
+        };
+        if (nextStyle === 'whole') {
+          delete nextEntry.decimals;
+        }
+        onChangeConfig(updateNumberFormatForScope(config, scope, { [kind]: nextEntry }));
+        return;
+      }
+
+      if (input === 'd') {
+        const idx = NUMBER_DECIMALS_CYCLE.indexOf(currentEntry?.decimals);
+        const base = idx >= 0 ? idx : 0;
+        const nextDec = NUMBER_DECIMALS_CYCLE[(base + 1) % NUMBER_DECIMALS_CYCLE.length];
+        const nextEntry: NumberFormat = {
+          ...(currentEntry ?? {}),
+          decimals: nextDec,
+        };
+        onChangeConfig(updateNumberFormatForScope(config, scope, { [kind]: nextEntry }));
+        return;
+      }
+
+      if (input === 'r') {
+        if (scope !== 'global') {
+          onChangeConfig(resetNestedScopeField(config, scope, 'numberFormat', kind));
+        } else {
+          onChangeConfig(updateNumberFormatForScope(config, scope, { [kind]: undefined }));
+        }
+      }
+    },
+    { isActive: isActive && modal?.kind === 'number-format' },
   );
 
   const scopeTitlePrefix = scopeBadge.isOverride ? `${scopeBadge.shortName} Scope` : 'Global';
@@ -220,10 +458,105 @@ export function GlobalOverridesMenu({
     );
   }
 
-  const fgSwatch = resolveDisplaySwatchColor(effective.globalFg, theme);
-  const bgSwatch = resolveDisplaySwatchColor(effective.globalBg, theme);
+  if (modal?.kind === 'gradient') {
+    return (
+      <Box flexDirection="column" marginTop={tokens.sectionGap}>
+        <GradientPickerModal
+          title={`🌈 ${scopeTitlePrefix} Foreground Gradient`}
+          initialValue={effective.globalFg}
+          width={width}
+          compact={tokens.compact}
+          layout={tokens}
+          isActive={isActive}
+          onSelect={(spec) => {
+            onChangeConfig(updateFieldForScope(config, scope, 'globalFg', spec));
+            setModal(null);
+          }}
+          onCancel={() => setModal(null)}
+        />
+      </Box>
+    );
+  }
 
-  const rows: Array<{ label: string; value: string; swatch?: string; on?: boolean }> = [
+  if (modal?.kind === 'number-format') {
+    const nfLabelTextWidth = computeColumnWidth(
+      NUMBER_FORMAT_KINDS.map((k) => NUMBER_KIND_LABELS[k]),
+      18,
+      1,
+    );
+    const nfLabelColWidth = nfLabelTextWidth + 1;
+
+    return (
+      <Box flexDirection="column" marginTop={tokens.sectionGap}>
+        <Box justifyContent="space-between" marginBottom={tokens.headerMarginBottom}>
+          <Text bold color={TUI_COLORS.accent}>
+            🔢 {scopeTitlePrefix} Number Formatting (Per-Kind)
+          </Text>
+          <Text
+            color={scopeBadge.isOverride ? TUI_COLORS.scopeOverride : TUI_COLORS.scopeGlobal}
+            bold
+          >
+            [{scopeBadge.emoji} {scopeBadge.label}]
+          </Text>
+        </Box>
+
+        <Box flexDirection="column">
+          {NUMBER_FORMAT_KINDS.map((kind, idx) => {
+            const isSelected = idx === numFmtRow;
+            const entry = effective.numberFormat?.[kind];
+            return (
+              <AlignedRow
+                key={kind}
+                prefix={isSelected ? '❯ ' : '  '}
+                prefixColor={isSelected ? TUI_COLORS.selected : undefined}
+                prefixBold={isSelected}
+                marginTop={idx === 0 ? 0 : tokens.rowGap}
+                columnGap={2}
+                columns={[
+                  {
+                    text: `${padRight(NUMBER_KIND_LABELS[kind], nfLabelTextWidth)}:`,
+                    width: nfLabelColWidth,
+                    color: isSelected ? TUI_COLORS.selected : undefined,
+                    bold: isSelected,
+                  },
+                  {
+                    text: formatCycleValue(formatKindEntry(entry)),
+                    color: isSelected ? TUI_COLORS.selected : undefined,
+                    bold: isSelected,
+                  },
+                ]}
+              />
+            );
+          })}
+        </Box>
+
+        <KeyHintBar
+          hints="↑↓/jk Kind · ←→/Space Style (precise/compact/whole) · d Decimals · r Reset · Esc Done"
+          width={width}
+          compact={tokens.compact}
+          layout={tokens}
+        />
+      </Box>
+    );
+  }
+
+  const fgGradientStops = effective.globalFg ? parseGradientSpec(effective.globalFg) : null;
+  const fgSwatch = fgGradientStops
+    ? undefined
+    : resolveDisplaySwatchColor(effective.globalFg, theme);
+  const bgSwatch = resolveDisplaySwatchColor(effective.globalBg, theme);
+  const minimalistOn = effective.minimalistMode ?? false;
+  const inheritSepOn = effective.inheritSeparatorColors ?? false;
+  const paddingSide = effective.defaultPaddingSide ?? 'both';
+
+  const rows: Array<{
+    label: string;
+    value: string;
+    swatch?: string;
+    gradientStops?: readonly string[];
+    hint?: string;
+    on?: boolean;
+  }> = [
     {
       label: 'Default Separator',
       value: formatCycleValue(JSON.stringify(effective.defaultSeparator)),
@@ -245,11 +578,31 @@ export function GlobalOverridesMenu({
       label: 'Override Foreground',
       value: formatCycleValue(effective.globalFg ?? '(theme default)'),
       swatch: fgSwatch,
+      gradientStops: fgGradientStops ?? undefined,
     },
     {
       label: 'Override Background',
       value: formatCycleValue(effective.globalBg ?? '(theme default)'),
       swatch: bgSwatch,
+    },
+    {
+      label: 'Minimalist Mode',
+      value: minimalistOn ? '[ON]' : '[OFF]',
+      on: minimalistOn,
+    },
+    {
+      label: 'Padding Side',
+      value: formatCycleValue(paddingSide),
+    },
+    {
+      label: 'Inherit Sep Colors',
+      value: inheritSepOn ? '[ON]' : '[OFF]',
+      on: inheritSepOn,
+    },
+    {
+      label: 'Number Format',
+      value: formatCycleValue(formatNumberFormatSummary(effective.numberFormat)),
+      hint: '(←→ preset · Enter per-kind)',
     },
   ];
 
@@ -264,6 +617,30 @@ export function GlobalOverridesMenu({
     20,
     0,
   );
+
+  // Adaptive rowGap + virtual scroll to stay safe on 24-row terminals while displaying all 10 rows at >= 30 rows.
+  const previewCardRows = estimatePreviewCardRows(tokens);
+  const chromeRows =
+    2 * tokens.pagePaddingY +
+    previewCardRows +
+    tokens.sectionGap +
+    (1 + tokens.headerMarginBottom) +
+    (2 + tokens.sectionGap);
+  const availRows = Math.max(4, tokens.terminalRows - chromeRows);
+  const heightWithGap = rows.length + Math.max(0, rows.length - 1) * tokens.rowGap;
+  const effectiveRowGap = tokens.rowGap > 0 && heightWithGap <= availRows ? tokens.rowGap : 0;
+
+  let startRowIdx = 0;
+  let visibleRows = rows;
+  let aboveCount = 0;
+  let belowCount = 0;
+  if (effectiveRowGap === 0 && rows.length > availRows) {
+    const win = computeVirtualWindow(rows.length, selectedRow, Math.max(4, availRows - 2));
+    startRowIdx = win.startIdx;
+    visibleRows = rows.slice(win.startIdx, win.endIdx);
+    aboveCount = win.aboveCount;
+    belowCount = win.belowCount;
+  }
 
   return (
     <Box flexDirection="column" marginTop={tokens.sectionGap}>
@@ -280,7 +657,10 @@ export function GlobalOverridesMenu({
       </Box>
 
       <Box flexDirection="column">
-        {rows.map((row, idx) => {
+        {aboveCount > 0 ? <Text color={TUI_COLORS.muted}> ▲ {aboveCount} more above</Text> : null}
+
+        {visibleRows.map((row, offset) => {
+          const idx = startRowIdx + offset;
           const isSelected = idx === selectedRow;
           const valueColor =
             row.on !== undefined
@@ -291,6 +671,9 @@ export function GlobalOverridesMenu({
                 ? TUI_COLORS.selected
                 : undefined;
 
+          const hasAccessory = Boolean(
+            row.swatch || row.gradientStops || (row.hint && !tokens.compact),
+          );
           const columns = [
             {
               text: `${padRight(row.label, labelTextWidth)}:`,
@@ -300,18 +683,33 @@ export function GlobalOverridesMenu({
             },
             {
               text: row.value,
-              width: row.swatch ? valueColWidth : undefined,
+              width: hasAccessory ? valueColWidth : undefined,
               color: valueColor,
               bold: isSelected,
             },
-            ...(row.swatch
+            ...(row.gradientStops
               ? [
                   {
-                    text: '■■',
-                    color: row.swatch,
+                    node: <GradientText text="■■" palette={row.gradientStops} />,
+                    contentWidth: 2,
+                    width: 2,
                   },
                 ]
-              : []),
+              : row.swatch
+                ? [
+                    {
+                      text: '■■',
+                      color: row.swatch,
+                    },
+                  ]
+                : row.hint && !tokens.compact
+                  ? [
+                      {
+                        text: row.hint,
+                        color: TUI_COLORS.muted,
+                      },
+                    ]
+                  : []),
           ];
 
           return (
@@ -320,19 +718,21 @@ export function GlobalOverridesMenu({
               prefix={isSelected ? '❯ ' : '  '}
               prefixColor={isSelected ? TUI_COLORS.selected : undefined}
               prefixBold={isSelected}
-              marginTop={idx === 0 ? 0 : tokens.rowGap}
+              marginTop={offset === 0 ? 0 : effectiveRowGap}
               columnGap={2}
               columns={columns}
             />
           );
         })}
+
+        {belowCount > 0 ? <Text color={TUI_COLORS.muted}> ▼ {belowCount} more below</Text> : null}
       </Box>
 
       <KeyHintBar
         hints={
           scope !== 'global'
-            ? '↑↓/jk Select · ←→/Space/Enter Change · a 256 / h Hex (FG/BG) · r Reset Field · Esc Back'
-            : '↑↓/jk Select · ←→/Space/Enter Change · a 256 / h Hex (FG/BG) · r Clear Color · Esc Back'
+            ? '↑↓/jk Select · ←→/Space Change · g Grad (FG) · a 256 / h Hex · r Reset Field · Esc Back'
+            : '↑↓/jk Select · ←→/Space Change · g Grad (FG) · a 256 / h Hex · r Clear · Esc Back'
         }
         width={width}
         compact={tokens.compact}

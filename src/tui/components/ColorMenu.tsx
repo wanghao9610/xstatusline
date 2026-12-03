@@ -2,9 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
   normalizeMergeMode,
+  type DimMode,
   type StatuslineConfig,
   type WidgetConfig,
 } from '../../config/schema.js';
+import { parseGradientSpec, sampleGradientStopColor } from '../../render/gradient.js';
 import { getTheme, type ThemePalette } from '../../render/themes.js';
 import { padRight, truncateAnsi } from '../../render/width.js';
 import { WIDGET_REGISTRY } from '../../widgets/registry.js';
@@ -25,6 +27,8 @@ import {
 } from '../style/layout.js';
 import { AlignedRow, formatIconLabel } from './AlignedRow.js';
 import { Ansi256Picker, resolveDisplaySwatchColor } from './Ansi256Picker.js';
+import { GradientPickerModal } from './GradientPickerModal.js';
+import { GradientText } from './GradientText.js';
 import { HexInputModal } from './HexInputModal.js';
 import { KeyHintBar } from './KeyHintBar.js';
 
@@ -81,7 +85,28 @@ function buildPresetColors(theme: ThemePalette): Array<string | undefined> {
   });
 }
 
-function resolveDefaultWidgetThemeColor(
+export function formatWidgetStyleLabel(bold?: boolean, dim?: DimMode): string {
+  const dimLabel = dim === 'parens' ? 'Dim()' : dim === true ? 'Dim' : '';
+  if (bold && dimLabel) {
+    return `Bold+${dimLabel}`;
+  }
+  if (bold) {
+    return 'Bold';
+  }
+  return dimLabel || 'Normal';
+}
+
+export function cycleDimMode(current: DimMode | undefined): DimMode | undefined {
+  if (current === undefined || current === false) {
+    return true;
+  }
+  if (current === true) {
+    return 'parens';
+  }
+  return undefined;
+}
+
+export function resolveDefaultWidgetThemeColor(
   widget: WidgetConfig,
   theme: ThemePalette,
   scope: ConfigScope,
@@ -101,18 +126,33 @@ function resolveDefaultWidgetThemeColor(
     case 'context-percentage':
     case 'context-usable':
     case 'context-length':
+    case 'context-window':
+    case 'compaction-count':
       return { fg: theme.widgets.context };
+    case 'exceeds-200k':
+      return { fg: theme.danger };
     case 'tokens-input':
     case 'tokens-output':
     case 'tokens-cached':
     case 'tokens-total':
     case 'token-speed':
+    case 'cache-io':
       return { fg: theme.widgets.tokens };
     case 'turn-timer':
+    case 'background-tasks':
+    case 'remote-control':
+    case 'link':
       return { fg: theme.info };
     case 'cache-rate':
     case 'cache-timer':
+    case 'voice-status':
+    case 'claude-status':
+    case 'git-ci-status':
       return { fg: theme.success };
+    case 'cache-misses':
+    case 'last-cache-miss':
+    case 'pending-input':
+      return { fg: theme.warn };
     case 'session-cost':
     case 'cost-rate':
       return { fg: theme.widgets.cost };
@@ -120,6 +160,10 @@ function resolveDefaultWidgetThemeColor(
       return { fg: theme.widgets.gitAdded };
     case 'rate-limit-5h':
     case 'rate-limit-weekly':
+    case 'spend-limit':
+    case 'extra-usage':
+    case 'model-quota':
+    case 'quota-timer':
     case 'banked-resets':
     case 'ai-credits':
       return { fg: theme.widgets.quota };
@@ -127,17 +171,25 @@ function resolveDefaultWidgetThemeColor(
     case 'api-duration':
     case 'turn-count':
     case 'session-name':
+    case 'artifacts':
+    case 'free-memory':
       return { fg: theme.widgets.session };
     case 'cwd':
+    case 'added-dirs':
+    case 'git-root-dir':
       return { fg: theme.widgets.cwd };
     case 'git-branch':
+    case 'git-sha':
     case 'git-worktree':
     case 'git-remote':
     case 'pr-status':
+    case 'git-fork':
+    case 'vcs-revision':
       return { fg: theme.widgets.git };
     case 'git-changes':
       return { fg: theme.widgets.gitDirty };
     case 'agent-state':
+    case 'active-agent':
     case 'subagents':
       return { fg: theme.widgets.agentState };
     case 'sandbox':
@@ -145,9 +197,11 @@ function resolveDefaultWidgetThemeColor(
     case 'cycle-mode':
       return { fg: theme.info };
     case 'output-style':
+    case 'profile':
       return { fg: theme.secondary };
     case 'thinking':
     case 'effort':
+    case 'skills':
       return { fg: theme.accent };
     case 'tool-confirmation':
       return { fg: theme.danger };
@@ -157,6 +211,8 @@ function resolveDefaultWidgetThemeColor(
       return { fg: theme.widgets.vimNormal };
     case 'version':
     case 'account':
+    case 'session-id':
+    case 'terminal-width':
       return { fg: theme.muted };
     case 'separator':
       return { fg: theme.separator };
@@ -190,7 +246,7 @@ export function ColorMenu({
   );
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [editTarget, setEditTarget] = useState<'fg' | 'bg'>('fg');
-  const [modal, setModal] = useState<'none' | 'ansi256' | 'hex'>('none');
+  const [modal, setModal] = useState<'none' | 'ansi256' | 'hex' | 'gradient'>('none');
 
   const safeLineIndex = allLines.length === 0 ? 0 : Math.min(lineIndex, allLines.length - 1);
   const line = allLines[safeLineIndex] ?? [];
@@ -281,6 +337,27 @@ export function ColorMenu({
         return;
       }
 
+      // Cycle dim mode: off -> true (Dim) -> 'parens' (Dim()) -> off
+      if (input === 'd') {
+        const next = [...line];
+        const current = { ...next[safeSelected] };
+        const nextDim = cycleDimMode(current.dim);
+        if (nextDim === undefined) {
+          delete current.dim;
+        } else {
+          current.dim = nextDim;
+        }
+        next[safeSelected] = current;
+        commitLine(next);
+        return;
+      }
+
+      // Open OKLab Gradient picker (Foreground only)
+      if (input === 'g' && editTarget === 'fg') {
+        setModal('gradient');
+        return;
+      }
+
       // Open ANSI 256 grid picker
       if (input === 'a') {
         setModal('ansi256');
@@ -335,13 +412,14 @@ export function ColorMenu({
         return;
       }
 
-      // Reset selected widget colors & bold back to theme defaults
+      // Reset selected widget colors, bold, and dim back to theme defaults
       if (input === 'r') {
         const next = [...line];
         const current = { ...next[safeSelected] };
         delete current.fg;
         delete current.bg;
         delete current.bold;
+        delete current.dim;
         next[safeSelected] = current;
         commitLine(next);
       }
@@ -396,6 +474,26 @@ export function ColorMenu({
           isActive={isActive}
           onConfirm={(hex) => {
             applyColorToSelected(hex);
+            setModal('none');
+          }}
+          onCancel={() => setModal('none')}
+        />
+      </Box>
+    );
+  }
+
+  if (modal === 'gradient') {
+    return (
+      <Box flexDirection="column" marginTop={tokens.sectionGap}>
+        <GradientPickerModal
+          title={`🌈 Set Foreground Gradient (${selectedWidget?.type ?? ''})`}
+          initialValue={selectedWidget?.fg}
+          width={width}
+          compact={tokens.compact}
+          layout={tokens}
+          isActive={isActive}
+          onSelect={(spec) => {
+            applyColorToSelected(spec);
             setModal('none');
           }}
           onCancel={() => setModal('none')}
@@ -469,7 +567,10 @@ export function ColorMenu({
             const isSelected = actualIndex === safeSelected;
             const def = WIDGET_REGISTRY[widget.type];
 
-            const fgSwatch = resolveDisplaySwatchColor(widget.fg, theme);
+            const fgGradientStops = widget.fg ? parseGradientSpec(widget.fg) : null;
+            const fgSwatch = fgGradientStops
+              ? (sampleGradientStopColor(widget.fg!, 0) ?? fgGradientStops[0])
+              : resolveDisplaySwatchColor(widget.fg, theme);
             const bgSwatch = resolveDisplaySwatchColor(widget.bg, theme);
             const fgText = padRight(
               truncateAnsi(widget.fg ?? '(theme)', colorLabelWidth),
@@ -479,6 +580,12 @@ export function ColorMenu({
               truncateAnsi(widget.bg ?? '(theme)', colorLabelWidth),
               colorLabelWidth,
             );
+            const styleLabel = formatWidgetStyleLabel(widget.bold, widget.dim);
+            const styleColor = widget.bold
+              ? TUI_COLORS.accent
+              : widget.dim
+                ? TUI_COLORS.brand
+                : TUI_COLORS.muted;
 
             return (
               <AlignedRow
@@ -506,14 +613,22 @@ export function ColorMenu({
                     node: (
                       <>
                         <Text color={fgSwatch ?? TUI_COLORS.muted}>{fgSwatch ? '■ ' : '· '}</Text>
-                        <Text
-                          color={
-                            isSelected && editTarget === 'fg' ? TUI_COLORS.selected : undefined
-                          }
-                          bold={isSelected && editTarget === 'fg'}
-                        >
-                          {fgText}
-                        </Text>
+                        {fgGradientStops ? (
+                          <GradientText
+                            text={fgText}
+                            palette={fgGradientStops}
+                            bold={isSelected && editTarget === 'fg'}
+                          />
+                        ) : (
+                          <Text
+                            color={
+                              isSelected && editTarget === 'fg' ? TUI_COLORS.selected : undefined
+                            }
+                            bold={isSelected && editTarget === 'fg'}
+                          >
+                            {fgText}
+                          </Text>
+                        )}
                       </>
                     ),
                     contentWidth: colorColWidth,
@@ -539,8 +654,8 @@ export function ColorMenu({
                     gap: 2,
                   },
                   {
-                    text: widget.bold ? 'Bold' : 'Normal',
-                    color: widget.bold ? TUI_COLORS.accent : TUI_COLORS.muted,
+                    text: styleLabel,
+                    color: styleColor,
                     bold: widget.bold,
                   },
                 ]}
@@ -553,7 +668,11 @@ export function ColorMenu({
       </Box>
 
       <KeyHintBar
-        hints="↑↓/jk Widget · ←→ Color · f FG/BG · b Bold · a 256-Grid · h Hex · c Clone · r Reset · [] Line · Esc Back"
+        hints={
+          editTarget === 'fg'
+            ? '↑↓/jk Widget · ←→ Color · f FG/BG · b Bold · d Dim · g Grad · a 256 · h Hex · c Clone · r Reset · [] Line · Esc Back'
+            : '↑↓/jk Widget · ←→ Color · f FG/BG · b Bold · d Dim · a 256 · h Hex · c Clone · r Reset · [] Line · Esc Back'
+        }
         width={width}
         compact={tokens.compact}
         layout={tokens}

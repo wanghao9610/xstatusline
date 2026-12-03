@@ -1,9 +1,13 @@
-import type {
-  CodexRenderOptions,
-  HarnessOverrideConfig,
-  LineConfig,
-  PowerlineConfig,
-  StatuslineConfig,
+import {
+  NUMBER_FORMAT_KINDS,
+  type CacheSettings,
+  type CodexRenderOptions,
+  type GlobalNumberFormat,
+  type HarnessOverrideConfig,
+  type LineConfig,
+  type NumberFormat,
+  type PowerlineConfig,
+  type StatuslineConfig,
 } from '../../config/schema.js';
 import { resolveConfigForHarness } from '../../config/store.js';
 import type { PrimaryHarnessId, ResolvedStatuslineConfig } from '../../core/types.js';
@@ -91,11 +95,16 @@ export function getEffectiveConfigForScope(
       iconStyle: config.iconStyle,
       defaultSeparator: config.defaultSeparator,
       defaultPadding: config.defaultPadding,
+      defaultPaddingSide: config.defaultPaddingSide,
       flexMode: config.flexMode,
       truncateMode: config.truncateMode,
       globalBold: config.globalBold,
       globalFg: config.globalFg,
       globalBg: config.globalBg,
+      minimalistMode: config.minimalistMode,
+      inheritSeparatorColors: config.inheritSeparatorColors,
+      numberFormat: config.numberFormat ? structuredClone(config.numberFormat) : undefined,
+      cache: config.cache ? { ...config.cache } : undefined,
       maxLines: config.maxLines,
       powerline: { ...config.powerline },
       codex: config.codex ? { ...config.codex } : undefined,
@@ -121,18 +130,22 @@ export function getEditableLinesForScope(
   return structuredClone(overrideLines ?? config.lines);
 }
 
+function hasDefinedValue(value: unknown): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return Object.values(value).some((v) => hasDefinedValue(v));
+  }
+  return true;
+}
+
 function pruneEmptyOverride(
   config: StatuslineConfig,
   harnessId: PrimaryHarnessId,
   nextOverride: HarnessOverrideConfig,
 ): StatuslineConfig {
-  const cleanedEntries = Object.entries(nextOverride).filter(([, value]) => {
-    if (value === undefined) return false;
-    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-      return Object.values(value).some((v) => v !== undefined);
-    }
-    return true;
-  });
+  const cleanedEntries = Object.entries(nextOverride).filter(([, value]) => hasDefinedValue(value));
 
   const nextOverrides = { ...(config.overrides ?? {}) };
   if (cleanedEntries.length === 0) {
@@ -261,17 +274,94 @@ export function updateCodexOptionsForScope(
   });
 }
 
+/**
+ * Patch `cache` TTL settings in Global or Harness Override scope.
+ */
+export function updateCacheSettingsForScope(
+  config: StatuslineConfig,
+  scope: ConfigScope,
+  patch: Partial<CacheSettings>,
+): StatuslineConfig {
+  if (scope === 'global') {
+    const nextCache = stripUndefinedEntries({
+      ...(config.cache ?? {}),
+      ...patch,
+    }) as CacheSettings;
+    return {
+      ...config,
+      cache: Object.keys(nextCache).length > 0 ? nextCache : undefined,
+    };
+  }
+  const existing = config.overrides?.[scope] ?? {};
+  const nextCache = stripUndefinedEntries({
+    ...(existing.cache ?? {}),
+    ...patch,
+  }) as CacheSettings;
+  return pruneEmptyOverride(config, scope, {
+    ...existing,
+    cache: Object.keys(nextCache).length > 0 ? nextCache : undefined,
+  });
+}
+
+function normalizeGlobalNumberFormat(
+  base: GlobalNumberFormat | undefined,
+  patch: Partial<Record<keyof GlobalNumberFormat, NumberFormat | undefined>>,
+): GlobalNumberFormat | undefined {
+  const next: GlobalNumberFormat = {};
+  for (const kind of NUMBER_FORMAT_KINDS) {
+    const hasPatch = Object.prototype.hasOwnProperty.call(patch, kind);
+    const candidate = hasPatch ? patch[kind] : base?.[kind];
+    if (!candidate) {
+      continue;
+    }
+    const cleaned = stripUndefinedEntries(candidate as Record<string, unknown>) as NumberFormat;
+    if (Object.keys(cleaned).length > 0) {
+      next[kind] = cleaned;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/**
+ * Patch or clear `numberFormat` per-kind settings in Global or Harness Override scope.
+ * Pass `undefined` as `patch` to clear all `numberFormat` settings in the active scope.
+ */
+export function updateNumberFormatForScope(
+  config: StatuslineConfig,
+  scope: ConfigScope,
+  patch: Partial<Record<keyof GlobalNumberFormat, NumberFormat | undefined>> | undefined,
+): StatuslineConfig {
+  if (scope === 'global') {
+    const nextFormat =
+      patch === undefined ? undefined : normalizeGlobalNumberFormat(config.numberFormat, patch);
+    return {
+      ...config,
+      numberFormat: nextFormat,
+    };
+  }
+  const existing = config.overrides?.[scope] ?? {};
+  const nextFormat =
+    patch === undefined ? undefined : normalizeGlobalNumberFormat(existing.numberFormat, patch);
+  return pruneEmptyOverride(config, scope, {
+    ...existing,
+    numberFormat: nextFormat,
+  });
+}
+
 type ScalarScopeField =
   | 'theme'
   | 'colorLevel'
   | 'iconStyle'
   | 'defaultSeparator'
   | 'defaultPadding'
+  | 'defaultPaddingSide'
   | 'flexMode'
   | 'truncateMode'
   | 'globalBold'
   | 'globalFg'
   | 'globalBg'
+  | 'minimalistMode'
+  | 'inheritSeparatorColors'
   | 'maxLines';
 
 /**
@@ -314,9 +404,10 @@ export function resetScopeField(
 }
 
 /**
- * Remove a nested field inside `overrides[harnessId].powerline` or `.codex` so it inherits from Global.
+ * Remove a nested field inside `overrides[harnessId].powerline`, `.codex`, `.cache`, or `.numberFormat`
+ * so it inherits from Global.
  */
-export function resetNestedScopeField<K extends 'powerline' | 'codex'>(
+export function resetNestedScopeField<K extends 'powerline' | 'codex' | 'cache' | 'numberFormat'>(
   config: StatuslineConfig,
   harnessId: PrimaryHarnessId,
   group: K,
@@ -347,14 +438,7 @@ export function isFieldOverriddenInScope(
   if (scope === 'global') {
     return false;
   }
-  const val = config.overrides?.[scope]?.[key];
-  if (val === undefined) {
-    return false;
-  }
-  if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
-    return Object.values(val).some((v) => v !== undefined);
-  }
-  return true;
+  return hasDefinedValue(config.overrides?.[scope]?.[key]);
 }
 
 /**
@@ -404,6 +488,15 @@ export function summarizeHarnessOverride(
   if (ov.globalFg !== undefined || ov.globalBg !== undefined) parts.push('Global colors');
   if (ov.defaultSeparator !== undefined) parts.push('Custom sep');
   if (ov.defaultPadding !== undefined) parts.push('Custom pad');
+  if (ov.defaultPaddingSide !== undefined) parts.push(`Pad side: ${ov.defaultPaddingSide}`);
+  if (ov.minimalistMode !== undefined) {
+    parts.push(`Minimalist: ${ov.minimalistMode ? 'ON' : 'OFF'}`);
+  }
+  if (ov.inheritSeparatorColors !== undefined) {
+    parts.push(`Inherit sep: ${ov.inheritSeparatorColors ? 'ON' : 'OFF'}`);
+  }
+  if (hasDefinedValue(ov.numberFormat)) parts.push('Number fmt');
+  if (hasDefinedValue(ov.cache)) parts.push('Cache TTL');
   if (ov.codex && Object.values(ov.codex).some((v) => v !== undefined)) parts.push('Codex opts');
 
   if (parts.length === 0) {

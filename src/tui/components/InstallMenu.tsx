@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
+import { createDefaultConfig } from '../../config/defaults.js';
 import { importCcstatuslineFromFile } from '../../config/import-ccstatusline.js';
 import type { StatuslineConfig } from '../../config/schema.js';
 import {
@@ -13,13 +14,21 @@ import type {
   HarnessCommandMode,
   HarnessInstallStatus,
   InstallActionResult,
+  PrimaryHarnessId,
 } from '../../core/types.js';
 import {
   applyInstall,
   applyUninstall,
+  configUsesSkillsWidget,
   detectAllHarnesses,
+  inspectClaudeSkillsHooks,
+  inspectHostParams,
   planInstall,
   planUninstall,
+  syncClaudeWidgetHooks,
+  updateHostParams,
+  type ClaudeSkillsHooksStatus,
+  type HostStatuslineParams,
 } from '../../installers/manager.js';
 import { displayWidth, padRight, truncateAnsi } from '../../render/width.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
@@ -32,7 +41,7 @@ import {
   resolveLayoutTokens,
   type LayoutTokens,
 } from '../style/layout.js';
-import { AlignedRow, formatCycleValue } from './AlignedRow.js';
+import { AlignedRow, computeColumnWidth, formatCycleValue } from './AlignedRow.js';
 import { DoctorModal } from './DoctorModal.js';
 import { ImportSecurityModal } from './ImportSecurityModal.js';
 import { InstallDiffModal } from './InstallDiffModal.js';
@@ -60,10 +69,78 @@ const COMMAND_MODE_LABELS: Record<HarnessCommandMode, string> = {
   local: 'local build (node dist/cli.js)',
 };
 
+const CLAUDE_REFRESH_OPTIONS: ReadonlyArray<number | null> = [null, 5, 10, 30, 60];
+const GROK_REFRESH_OPTIONS: readonly number[] = [60, 300, 600];
+
 const HARNESS_COL_WIDTH = 22;
 const VERSION_COL_WIDTH = 15;
 const STATUS_COL_WIDTH = 18;
 const TABLE_COL_GAP = 2;
+
+type PendingDiffAction =
+  | { kind: 'install'; plans: InstallActionResult[] }
+  | {
+      kind: 'host-params';
+      harnessId: 'claude' | 'agy' | 'grok';
+      patch: HostStatuslineParams;
+      plans: InstallActionResult[];
+    }
+  | { kind: 'claude-hooks'; plans: InstallActionResult[] };
+
+interface HostParamsViewState {
+  harnessId: 'claude' | 'agy' | 'grok';
+  initialParams: HostStatuslineParams;
+  draftParams: HostStatuslineParams;
+  hooksStatus?: ClaudeSkillsHooksStatus;
+  selectedRow: number;
+}
+
+function buildInitialDraftParams(
+  harnessId: 'claude' | 'agy' | 'grok',
+  inspected: HostStatuslineParams,
+): HostStatuslineParams {
+  if (harnessId === 'claude') {
+    return {
+      claudeRefreshInterval: inspected.claudeRefreshInterval ?? null,
+      claudeHideVimModeIndicator: inspected.claudeHideVimModeIndicator ?? false,
+    };
+  }
+  if (harnessId === 'agy') {
+    return {
+      agyStackWithDefault: inspected.agyStackWithDefault ?? false,
+    };
+  }
+  return {
+    grokRefreshInterval: inspected.grokRefreshInterval ?? 60,
+  };
+}
+
+function buildHostParamsPatch(view: HostParamsViewState): HostStatuslineParams {
+  if (view.harnessId === 'claude') {
+    const patch: HostStatuslineParams = {};
+    const initRefresh = view.initialParams.claudeRefreshInterval ?? null;
+    const draftRefresh = view.draftParams.claudeRefreshInterval ?? null;
+    if (draftRefresh !== initRefresh) {
+      patch.claudeRefreshInterval = draftRefresh;
+    }
+    const initHideVim = view.initialParams.claudeHideVimModeIndicator ?? false;
+    const draftHideVim = view.draftParams.claudeHideVimModeIndicator ?? false;
+    if (draftHideVim !== initHideVim) {
+      patch.claudeHideVimModeIndicator = draftHideVim;
+    }
+    if (Object.keys(patch).length === 0) {
+      return {
+        claudeRefreshInterval: draftRefresh,
+        claudeHideVimModeIndicator: draftHideVim,
+      };
+    }
+    return patch;
+  }
+  if (view.harnessId === 'agy') {
+    return { agyStackWithDefault: view.draftParams.agyStackWithDefault ?? false };
+  }
+  return { grokRefreshInterval: view.draftParams.grokRefreshInterval ?? 60 };
+}
 
 export function InstallMenu({
   config,
@@ -83,7 +160,8 @@ export function InstallMenu({
   const [loading, setLoading] = useState(true);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [commandMode, setCommandMode] = useState<HarnessCommandMode>('global');
-  const [pendingPlans, setPendingPlans] = useState<InstallActionResult[] | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingDiffAction | null>(null);
+  const [hostParamsView, setHostParamsView] = useState<HostParamsViewState | null>(null);
   const [pendingCcImport, setPendingCcImport] = useState<UnifiedImportResult | null>(null);
   const [doctorOpen, setDoctorOpen] = useState(false);
 
@@ -131,6 +209,64 @@ export function InstallMenu({
   }, [refreshStatuses]);
 
   const safeSelected = statuses.length === 0 ? 0 : Math.min(selectedIndex, statuses.length - 1);
+  const selectedStatus = statuses[safeSelected];
+  const selectedIsInstalledClaude =
+    selectedStatus?.harnessId === 'claude' && selectedStatus.state === 'installed';
+
+  const openHostParamsFor = (harnessId: PrimaryHarnessId) => {
+    if (harnessId === 'codex') {
+      onNotify({
+        kind: 'info',
+        text: 'Codex CLI has no host parameters (configure Codex mode in Terminal Options).',
+      });
+      return;
+    }
+    const inspected = inspectHostParams(harnessId, { homeDir });
+    const hooksStatus = harnessId === 'claude' ? inspectClaudeSkillsHooks({ homeDir }) : undefined;
+    setHostParamsView({
+      harnessId,
+      initialParams: inspected,
+      draftParams: buildInitialDraftParams(harnessId, inspected),
+      hooksStatus,
+      selectedRow: 0,
+    });
+  };
+
+  const openClaudeHooksSyncPlan = () => {
+    const effectiveConfig = config ?? createDefaultConfig();
+    const plan = syncClaudeWidgetHooks(effectiveConfig, { homeDir, dryRun: true });
+    if (!plan.success) {
+      onNotify({ kind: 'error', text: plan.message });
+      return;
+    }
+    if (!plan.changed) {
+      onNotify({
+        kind: plan.warnings && plan.warnings.length > 0 ? 'warn' : 'info',
+        text: plan.warnings?.[0] ?? plan.message,
+      });
+      return;
+    }
+    setPendingAction({ kind: 'claude-hooks', plans: [plan] });
+  };
+
+  const openHostParamsPlan = (view: HostParamsViewState) => {
+    const patch = buildHostParamsPatch(view);
+    const plan = updateHostParams(view.harnessId, patch, { homeDir, dryRun: true });
+    if (!plan.success) {
+      onNotify({ kind: 'error', text: plan.message });
+      return;
+    }
+    if (!plan.changed) {
+      onNotify({ kind: 'info', text: plan.message });
+      return;
+    }
+    setPendingAction({
+      kind: 'host-params',
+      harnessId: view.harnessId,
+      patch,
+      plans: [plan],
+    });
+  };
 
   // Two-phase safe installer flow: first generate a dry-run diff (`planInstall`/`planUninstall`),
   // surface any parse/validation errors immediately, and only write on explicit DiffModal confirmation.
@@ -151,6 +287,7 @@ export function InstallMenu({
               homeDir,
               commandMode,
               codexMode,
+              config,
               force: status.state === 'custom-hook',
             });
       if (!mountedRef.current) return;
@@ -158,7 +295,7 @@ export function InstallMenu({
         onNotify({ kind: 'error', text: plan.message });
         return;
       }
-      setPendingPlans([plan]);
+      setPendingAction({ kind: 'install', plans: [plan] });
     } catch (err) {
       if (mountedRef.current) {
         onNotify({
@@ -192,6 +329,7 @@ export function InstallMenu({
             homeDir,
             commandMode,
             codexMode: s.harnessId === 'codex' ? configuredCodexMode : undefined,
+            config,
             force: s.state === 'custom-hook',
           }),
         ),
@@ -206,7 +344,7 @@ export function InstallMenu({
         });
       }
       if (validPlans.length > 0) {
-        setPendingPlans(validPlans);
+        setPendingAction({ kind: 'install', plans: validPlans });
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -220,16 +358,70 @@ export function InstallMenu({
     }
   };
 
-  const handleConfirmPlans = async () => {
-    if (!pendingPlans || busyRef.current) return;
+  const handleConfirmAction = async () => {
+    if (!pendingAction || busyRef.current) return;
     busyRef.current = true;
-    const plansToApply = pendingPlans;
-    setPendingPlans(null);
+    const actionToApply = pendingAction;
+    setPendingAction(null);
 
-    const results: InstallActionResult[] = [];
-    const thrownErrors: string[] = [];
     try {
-      for (const plan of plansToApply) {
+      if (actionToApply.kind === 'host-params') {
+        const res = updateHostParams(actionToApply.harnessId, actionToApply.patch, {
+          homeDir,
+          dryRun: false,
+        });
+        await refreshStatuses();
+        if (!mountedRef.current) return;
+        if (!res.success) {
+          onNotify({ kind: 'error', text: res.message });
+          return;
+        }
+        const inspected = inspectHostParams(actionToApply.harnessId, { homeDir });
+        const hooksStatus =
+          actionToApply.harnessId === 'claude' ? inspectClaudeSkillsHooks({ homeDir }) : undefined;
+        setHostParamsView((prev) =>
+          prev && prev.harnessId === actionToApply.harnessId
+            ? {
+                ...prev,
+                initialParams: inspected,
+                draftParams: buildInitialDraftParams(actionToApply.harnessId, inspected),
+                hooksStatus,
+              }
+            : prev,
+        );
+        const backupNote = res.backupPath ? ' (.bak saved)' : '';
+        onNotify({
+          kind: 'success',
+          text: `Updated ${actionToApply.harnessId} host params${backupNote}`,
+        });
+        return;
+      }
+
+      if (actionToApply.kind === 'claude-hooks') {
+        const effectiveConfig = config ?? createDefaultConfig();
+        const res = syncClaudeWidgetHooks(effectiveConfig, { homeDir, dryRun: false });
+        await refreshStatuses();
+        if (!mountedRef.current) return;
+        if (!res.success) {
+          onNotify({ kind: 'error', text: res.message });
+          return;
+        }
+        const hooksStatus = inspectClaudeSkillsHooks({ homeDir });
+        setHostParamsView((prev) =>
+          prev && prev.harnessId === 'claude' ? { ...prev, hooksStatus } : prev,
+        );
+        const backupNote = res.backupPath ? ' (.bak saved)' : '';
+        const verb = res.action === 'uninstall' ? 'Removed' : 'Synced';
+        onNotify({
+          kind: 'success',
+          text: `${verb} Claude skills hooks${backupNote}`,
+        });
+        return;
+      }
+
+      const results: InstallActionResult[] = [];
+      const thrownErrors: string[] = [];
+      for (const plan of actionToApply.plans) {
         const currentStatus = statuses.find((s) => s.harnessId === plan.harnessId);
         const codexMode =
           plan.harnessId === 'codex'
@@ -250,6 +442,7 @@ export function InstallMenu({
                   homeDir,
                   commandMode,
                   codexMode,
+                  config,
                   force: true,
                 });
           results.push(res);
@@ -325,6 +518,7 @@ export function InstallMenu({
     }
   };
 
+  // Main InstallMenu input handler
   useSafeInput(
     (input, key) => {
       if (key.escape) {
@@ -353,6 +547,14 @@ export function InstallMenu({
         void openSinglePlan(statuses[safeSelected]);
         return;
       }
+      if ((input === 'p' || input === 'P') && statuses[safeSelected]) {
+        openHostParamsFor(statuses[safeSelected].harnessId);
+        return;
+      }
+      if ((input === 'h' || input === 'H') && selectedIsInstalledClaude) {
+        openClaudeHooksSyncPlan();
+        return;
+      }
       if (input === 'a' || input === 'A') {
         void openInstallAllPlan();
         return;
@@ -365,7 +567,129 @@ export function InstallMenu({
         setDoctorOpen(true);
       }
     },
-    { isActive: isActive && pendingPlans === null && !doctorOpen && pendingCcImport === null },
+    {
+      isActive:
+        isActive &&
+        pendingAction === null &&
+        hostParamsView === null &&
+        !doctorOpen &&
+        pendingCcImport === null,
+    },
+  );
+
+  // Host Parameters sub-view input handler
+  useSafeInput(
+    (input, key) => {
+      if (!hostParamsView) return;
+      const claudeInstalled = Boolean(hostParamsView.hooksStatus?.statusLineManaged);
+      const rowCount = hostParamsView.harnessId === 'claude' ? (claudeInstalled ? 3 : 2) : 1;
+
+      if (key.escape) {
+        setHostParamsView(null);
+        return;
+      }
+      if (key.upArrow || input === 'k') {
+        setHostParamsView((prev) =>
+          prev
+            ? { ...prev, selectedRow: prev.selectedRow > 0 ? prev.selectedRow - 1 : rowCount - 1 }
+            : null,
+        );
+        return;
+      }
+      if (key.downArrow || input === 'j') {
+        setHostParamsView((prev) =>
+          prev ? { ...prev, selectedRow: (prev.selectedRow + 1) % rowCount } : null,
+        );
+        return;
+      }
+      if ((input === 'h' || input === 'H') && hostParamsView.harnessId === 'claude') {
+        if (claudeInstalled) {
+          openClaudeHooksSyncPlan();
+        } else {
+          onNotify({
+            kind: 'warn',
+            text: 'Install xstatusline for Claude Code first before syncing skills hooks.',
+          });
+        }
+        return;
+      }
+
+      const row = Math.min(hostParamsView.selectedRow, rowCount - 1);
+
+      if (key.leftArrow || key.rightArrow || input === ' ') {
+        const dir = key.leftArrow ? -1 : 1;
+        if (hostParamsView.harnessId === 'claude') {
+          if (row === 0) {
+            const cur = hostParamsView.draftParams.claudeRefreshInterval ?? null;
+            const idx = CLAUDE_REFRESH_OPTIONS.indexOf(cur);
+            const base = idx >= 0 ? idx : 0;
+            const next =
+              CLAUDE_REFRESH_OPTIONS[
+                (base + dir + CLAUDE_REFRESH_OPTIONS.length) % CLAUDE_REFRESH_OPTIONS.length
+              ];
+            setHostParamsView((prev) =>
+              prev
+                ? { ...prev, draftParams: { ...prev.draftParams, claudeRefreshInterval: next } }
+                : null,
+            );
+          } else if (row === 1) {
+            setHostParamsView((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    draftParams: {
+                      ...prev.draftParams,
+                      claudeHideVimModeIndicator: !prev.draftParams.claudeHideVimModeIndicator,
+                    },
+                  }
+                : null,
+            );
+          }
+        } else if (hostParamsView.harnessId === 'agy') {
+          setHostParamsView((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  draftParams: {
+                    ...prev.draftParams,
+                    agyStackWithDefault: !prev.draftParams.agyStackWithDefault,
+                  },
+                }
+              : null,
+          );
+        } else if (hostParamsView.harnessId === 'grok') {
+          const cur = hostParamsView.draftParams.grokRefreshInterval ?? 60;
+          const idx = GROK_REFRESH_OPTIONS.indexOf(cur);
+          const base = idx >= 0 ? idx : 0;
+          const next =
+            GROK_REFRESH_OPTIONS[
+              (base + dir + GROK_REFRESH_OPTIONS.length) % GROK_REFRESH_OPTIONS.length
+            ];
+          setHostParamsView((prev) =>
+            prev
+              ? { ...prev, draftParams: { ...prev.draftParams, grokRefreshInterval: next } }
+              : null,
+          );
+        }
+        return;
+      }
+
+      if (key.return) {
+        if (hostParamsView.harnessId === 'claude' && claudeInstalled && row === 2) {
+          openClaudeHooksSyncPlan();
+          return;
+        }
+        openHostParamsPlan(hostParamsView);
+      }
+    },
+    {
+      isActive:
+        isActive &&
+        hostParamsView !== null &&
+        pendingAction === null &&
+        !doctorOpen &&
+        pendingCcImport === null,
+    },
   );
 
   if (pendingCcImport) {
@@ -419,18 +743,152 @@ export function InstallMenu({
     );
   }
 
-  if (pendingPlans) {
+  if (pendingAction) {
+    const modalTitle =
+      pendingAction.kind === 'host-params'
+        ? `🔒 Confirm Host Parameters: ${HARNESS_META[pendingAction.harnessId].displayName}`
+        : pendingAction.kind === 'claude-hooks'
+          ? '🔒 Confirm Claude Skills Hooks Sync'
+          : undefined;
     return (
       <InstallDiffModal
-        plans={pendingPlans}
+        plans={pendingAction.plans}
+        title={modalTitle}
         compact={tokens.compact}
         layout={tokens}
         isActive={isActive}
         onConfirm={() => {
-          void handleConfirmPlans();
+          void handleConfirmAction();
         }}
-        onCancel={() => setPendingPlans(null)}
+        onCancel={() => setPendingAction(null)}
       />
+    );
+  }
+
+  if (hostParamsView) {
+    const meta = HARNESS_META[hostParamsView.harnessId];
+    const claudeInstalled = Boolean(hostParamsView.hooksStatus?.statusLineManaged);
+    const usesSkills = config ? configUsesSkillsWidget(config) : false;
+
+    const paramRows: Array<{ label: string; value: string; hint?: string; on?: boolean }> = [];
+    if (hostParamsView.harnessId === 'claude') {
+      const refreshVal = hostParamsView.draftParams.claudeRefreshInterval ?? null;
+      const hideVim = hostParamsView.draftParams.claudeHideVimModeIndicator ?? false;
+      paramRows.push(
+        {
+          label: 'Refresh Interval',
+          value: formatCycleValue(refreshVal === null ? 'off' : `${refreshVal}s`),
+          hint: '(off · 5s · 10s · 30s · 60s)',
+        },
+        {
+          label: 'Hide Vim Indicator',
+          value: hideVim ? '[ON]' : '[OFF]',
+          on: hideVim,
+          hint: '(statusLine.hideVimModeIndicator)',
+        },
+      );
+      if (claudeInstalled) {
+        const synced = Boolean(hostParamsView.hooksStatus?.installed);
+        paramRows.push({
+          label: 'Sync Skills Hooks',
+          value: synced ? '🟢 Synced' : '⚪ Not synced',
+          hint: usesSkills
+            ? '(skills widget active · press H or Enter)'
+            : '(no skills widget in config · press H to clean)',
+        });
+      }
+    } else if (hostParamsView.harnessId === 'agy') {
+      const stack = hostParamsView.draftParams.agyStackWithDefault ?? false;
+      paramRows.push({
+        label: 'Stack With Default',
+        value: stack ? '[ON]' : '[OFF]',
+        on: stack,
+        hint: '(statusLine.stack_with_default)',
+      });
+    } else {
+      const grokRefresh = hostParamsView.draftParams.grokRefreshInterval ?? 60;
+      paramRows.push({
+        label: 'Refresh Interval',
+        value: formatCycleValue(`${grokRefresh}s`),
+        hint: '(60s · 300s · 600s)',
+      });
+    }
+
+    const pLabelWidth = computeColumnWidth(
+      paramRows.map((r) => r.label),
+      20,
+      1,
+    );
+    const pLabelColWidth = pLabelWidth + 1;
+    const pValueColWidth = computeColumnWidth(
+      paramRows.map((r) => r.value),
+      16,
+      0,
+    );
+
+    return (
+      <Box flexDirection="column" marginTop={tokens.sectionGap}>
+        <Box justifyContent="space-between" marginBottom={tokens.headerMarginBottom}>
+          <Text bold color={TUI_COLORS.accent}>
+            🔧 Host Parameters › <Text color={meta.accentColor}>{meta.emoji}</Text>{' '}
+            {meta.displayName}
+          </Text>
+          <Text color={TUI_COLORS.muted}>Preview diff on Enter</Text>
+        </Box>
+
+        <Box flexDirection="column">
+          {paramRows.map((row, idx) => {
+            const isSelected = idx === hostParamsView.selectedRow;
+            const valueColor =
+              row.on !== undefined
+                ? row.on
+                  ? TUI_COLORS.success
+                  : TUI_COLORS.muted
+                : isSelected
+                  ? TUI_COLORS.selected
+                  : undefined;
+
+            return (
+              <AlignedRow
+                key={row.label}
+                prefix={isSelected ? '❯ ' : '  '}
+                prefixColor={isSelected ? TUI_COLORS.selected : undefined}
+                prefixBold={isSelected}
+                marginTop={idx === 0 ? 0 : tokens.rowGap}
+                columnGap={2}
+                columns={[
+                  {
+                    text: `${padRight(row.label, pLabelWidth)}:`,
+                    width: pLabelColWidth,
+                    color: isSelected ? TUI_COLORS.selected : undefined,
+                    bold: isSelected,
+                  },
+                  {
+                    text: row.value,
+                    width: row.hint && !tokens.compact ? pValueColWidth : undefined,
+                    color: valueColor,
+                    bold: isSelected,
+                  },
+                  ...(row.hint && !tokens.compact
+                    ? [{ text: row.hint, color: TUI_COLORS.muted }]
+                    : []),
+                ]}
+              />
+            );
+          })}
+        </Box>
+
+        <KeyHintBar
+          hints={
+            hostParamsView.harnessId === 'claude' && claudeInstalled
+              ? '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · H Sync Skills Hooks · Esc Back'
+              : '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · Esc Back'
+          }
+          width={width}
+          compact={tokens.compact}
+          layout={tokens}
+        />
+      </Box>
     );
   }
 
@@ -546,17 +1004,23 @@ export function InstallMenu({
 
       <AlignedRow
         marginTop={tokens.sectionGap}
-        columnGap={3}
+        columnGap={2}
         columns={[
-          { text: '✨ Quick Actions:', color: TUI_COLORS.accent },
-          { text: '[A] 🚀 Install All Detected' },
-          { text: '[I] 📥 Import ccstatusline' },
+          { text: '✨ Actions:', color: TUI_COLORS.accent },
+          { text: '[P] 🔧 Host Params' },
+          ...(selectedIsInstalledClaude ? [{ text: '[H] 🪝 Sync Hooks' }] : []),
+          { text: '[A] 🚀 Install All' },
+          { text: '[I] 📥 Import' },
           { text: '[D] 🩺 Doctor' },
         ]}
       />
 
       <KeyHintBar
-        hints="↑↓/jk Select · ←→ Command Mode · Enter Install/Uninstall · A All · I Import · D Doctor · Esc Back"
+        hints={
+          selectedIsInstalledClaude
+            ? '↑↓/jk Select · ←→ Mode · Enter Install/Uninstall · P Params · H Hooks · A All · I Import · D Doctor · Esc Back'
+            : '↑↓/jk Select · ←→ Mode · Enter Install/Uninstall · P Params · A All · I Import · D Doctor · Esc Back'
+        }
         width={width}
         compact={tokens.compact}
         layout={tokens}
