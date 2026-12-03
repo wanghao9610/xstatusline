@@ -534,6 +534,7 @@ function parseGrokBillingResponse(billing: unknown, nowMs: number): GrokUsageCac
   const nowSec = nowMs / 1_000;
   const usedPct = asNumber(cfg.creditUsagePercent);
   const cycleEnd = asString(period?.end) ?? asString(cfg.billingPeriodEnd);
+  const plan = asString(cfg.plan) ?? asString(cfg.planName) ?? asString(root.plan);
   const odUsed = asNumber(odUsedObj?.val) ?? asNumber(cfg.onDemandUsed);
   const odLimit = asNumber(odCapObj?.val) ?? asNumber(cfg.onDemandCap);
 
@@ -542,6 +543,7 @@ function parseGrokBillingResponse(billing: unknown, nowMs: number): GrokUsageCac
     attempted_at: nowSec,
     ...(usedPct !== undefined ? { used_pct: usedPct } : {}),
     ...(cycleEnd !== undefined ? { cycle_end: cycleEnd } : {}),
+    ...(plan !== undefined ? { plan } : {}),
     ...(odUsed !== undefined ? { od_used: odUsed } : {}),
     ...(odLimit !== undefined ? { od_limit: odLimit } : {}),
     source: 'billing-api',
@@ -757,21 +759,32 @@ function buildGrokQuotasFromCache(
 
   const odUsed = asNumber(cache.od_used);
   const odLimit = asNumber(cache.od_limit);
-  if (odUsed !== undefined && odUsed > 0) {
+  const hasOdUsed = odUsed !== undefined && odUsed > 0;
+  const hasOdLimit = odLimit !== undefined && odLimit > 0;
+  if (hasOdUsed || hasOdLimit) {
+    const effectiveOdUsed = round2(Math.max(0, odUsed ?? 0));
     let odBucket: QuotaBucket;
-    if (odLimit !== undefined && odLimit > 0) {
-      const odUsedPercent = Math.max(0, round1((odUsed / odLimit) * 100));
+    if (hasOdLimit) {
+      const normalizedLimit = round2(odLimit);
+      const odUsedPercent = Math.max(0, round1((effectiveOdUsed / normalizedLimit) * 100));
       odBucket = {
         label: 'on-demand',
         usedPercent: odUsedPercent,
         remainingPercent: clamp(round1(100 - odUsedPercent), 0, 100),
-        remainingAmount: Math.max(0, odLimit - odUsed),
+        remainingAmount: round2(Math.max(0, normalizedLimit - effectiveOdUsed)),
+        usedUsd: effectiveOdUsed,
+        limitUsd: normalizedLimit,
+        currency: 'USD',
+        period: 'on-demand',
         ...(resetsAt !== undefined ? { resetsAt } : {}),
       };
     } else {
       odBucket = {
         label: 'on-demand',
         usedPercent: 0,
+        usedUsd: effectiveOdUsed,
+        currency: 'USD',
+        period: 'on-demand',
         ...(resetsAt !== undefined ? { resetsAt } : {}),
       };
     }
@@ -848,13 +861,17 @@ export async function enrichGrokUsage(
     }
 
     const quotas = buildGrokQuotasFromCache(effectiveCache, nowMs, status.quotas);
-    if (!quotas || quotas === status.quotas) {
+    const quotasChanged = Boolean(quotas && quotas !== status.quotas);
+    const planTier = !status.harness.planTier ? asString(effectiveCache?.plan) : undefined;
+
+    if (!quotasChanged && !planTier) {
       return status;
     }
 
     return {
       ...status,
-      quotas,
+      ...(planTier ? { harness: { ...status.harness, planTier } } : {}),
+      ...(quotasChanged && quotas ? { quotas } : {}),
     };
   } catch {
     return status;

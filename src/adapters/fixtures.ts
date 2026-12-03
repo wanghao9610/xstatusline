@@ -15,6 +15,7 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
     claude: {
       session_id: 'cc-sess-9f3a81b2',
       session_name: 'multi-harness-engine',
+      prompt_id: 'prompt-14',
       transcript_path: '/tmp/claude-transcript-9f3a81b2.jsonl',
       cwd: '/Users/dev/projects/xstatusline',
       version: '2.1.334',
@@ -29,7 +30,7 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
       workspace: {
         current_dir: '/Users/dev/projects/xstatusline',
         project_dir: '/Users/dev/projects/xstatusline',
-        added_dirs: [],
+        added_dirs: ['/Users/dev/projects/shared-kit', '/Users/dev/projects/docs'],
         repo: { host: 'github.com', owner: 'dev', name: 'xstatusline' },
       },
       cost: {
@@ -62,29 +63,59 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
           used_percentage: 24.0,
           resets_at: weeklyResetSec,
         },
+        seven_day_sonnet: {
+          used_percentage: 14.5,
+          resets_at: weeklyResetSec,
+        },
+        seven_day_opus: {
+          used_percentage: 29.0,
+          resets_at: weeklyResetSec,
+        },
+        spend_limit: {
+          used_percentage: 18.2,
+          resets_at: Math.floor((now + 18 * 86400 * 1000) / 1000),
+          used_usd: 18.2,
+          limit_usd: 100,
+          period: 'monthly',
+          currency: 'USD',
+        },
       },
       prompt_cache: {
         warm: true,
         caching_observed: true,
-        ttl: 300,
+        ttl: '5m',
         expires_at: Math.floor((now + 240_000) / 1000),
         requests: 14,
         misses: 1,
-        expected_rebuilds: 0,
+        expected_rebuilds: 1,
         hit_ratio: 0.928,
         cache_write_tokens: 9200,
-        miss_recache_tokens: 0,
-        last_miss_at: null,
-        last_miss_cause: null,
-        miss_causes: {},
+        miss_recache_tokens: 18400,
+        last_miss_at: Math.floor((now - 180_000) / 1000),
+        last_miss_cause: {
+          causes: ['tools_changed'],
+          tools_added: 2,
+          tools_removed: 0,
+          system_char_delta: 0,
+        },
+        miss_causes: { tools_changed: 1 },
         recache_tokens_if_cold: 69200,
       },
       vim: { mode: 'NORMAL' },
       agent: { name: 'architect' },
+      worktree: {
+        name: 'feat-statusline',
+        path: '/Users/dev/projects/xstatusline-wt',
+        branch: 'feat/multi-harness',
+        original_cwd: '/Users/dev/projects/xstatusline',
+        original_branch: 'main',
+      },
       pr: {
         number: 142,
         url: 'https://github.com/dev/xstatusline/pull/142',
         review_state: 'APPROVED',
+        title: 'Expand multi-harness widgets',
+        kind: 'pr',
       },
     },
 
@@ -134,6 +165,18 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
           remaining_fraction: 0.81,
           reset_time: agyWeeklyResetIso,
           reset_in_seconds: 403200,
+          disabled: false,
+        },
+        'claude-5h': {
+          remaining_fraction: 0.86,
+          reset_time: agyFiveHourResetIso,
+          reset_in_seconds: 8100,
+          disabled: false,
+        },
+        'gpt-5h': {
+          remaining_fraction: 0.91,
+          reset_time: agyFiveHourResetIso,
+          reset_in_seconds: 8100,
           disabled: false,
         },
         ai_credits: {
@@ -230,7 +273,7 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
           'weekly-limit',
           'git-branch',
         ],
-        profile: 'default',
+        profile: 'work',
       },
       account: {
         rate_limits: [
@@ -244,6 +287,20 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
             },
             secondary_limit: {
               used_percent: 31,
+              window_minutes: 10080,
+              resets_at: weeklyResetSec,
+            },
+          },
+          {
+            limit_id: 'gpt-6.2-mini',
+            limit_name: 'GPT-6.2-Mini',
+            primary_limit: {
+              used_percent: 16,
+              window_minutes: 300,
+              resets_at: fiveHourResetSec,
+            },
+            secondary_limit: {
+              used_percent: 9,
               window_minutes: 10080,
               resets_at: weeklyResetSec,
             },
@@ -407,6 +464,10 @@ export function getMockStatusContext(
             source: 'mcp-delta' as const,
           }
         : undefined);
+  const mockHarness =
+    harnessId === 'grok' && !parsed.harness.planTier
+      ? { ...parsed.harness, planTier: 'Premium' }
+      : parsed.harness;
   const mockQuotas =
     parsed.quotas ??
     (harnessId === 'grok'
@@ -417,17 +478,38 @@ export function getMockStatusContext(
             remainingPercent: 72,
             resetsAt: now + (7 * 24 + 22) * 3_600_000,
           },
+          extra: {
+            'on-demand': {
+              label: 'on-demand',
+              usedPercent: 24.8,
+              remainingPercent: 75.2,
+              remainingAmount: 37.6,
+              usedUsd: 12.4,
+              limitUsd: 50,
+              currency: 'USD',
+              period: 'on-demand',
+              resetsAt: now + (7 * 24 + 22) * 3_600_000,
+            },
+          },
         }
       : undefined);
 
   return {
     ...parsed,
+    harness: mockHarness,
     session: {
       ...parsed.session,
       ...mockSessionPatch,
     },
     ...(mockSpeed ? { speed: mockSpeed } : {}),
     ...(mockQuotas ? { quotas: mockQuotas } : {}),
+    workspace: {
+      ...parsed.workspace,
+      repoRoot:
+        parsed.workspace.repoRoot ??
+        parsed.workspace.projectDir ??
+        '/Users/dev/projects/xstatusline',
+    },
     vcs: {
       ...gitMock,
       ...parsed.vcs,

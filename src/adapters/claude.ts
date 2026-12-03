@@ -2,6 +2,7 @@ import type {
   AdapterParseOptions,
   HarnessAdapter,
   NormalizedStatusContext,
+  PromptCacheMissCause,
   QuotaBucket,
 } from '../core/types.js';
 import { detectLiveTerminalWidth } from '../render/width.js';
@@ -12,8 +13,12 @@ import {
   clamp,
   deriveContextWindow,
   extractWorktreeBasename,
+  inferModelContextWindow,
   isRecord,
+  parseContextWindowOverride,
+  parseDurationSeconds,
   resolveColorLevel,
+  round1,
   round2,
   unixSecToEpochMs,
 } from './shared.js';
@@ -39,6 +44,8 @@ export function applyClaudeChromeMargin(detectedWidth: number): number {
 
 export type ClaudeParseOptions = AdapterParseOptions;
 
+const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function parseClaudeQuotaWindow(
   raw: unknown,
   label: string,
@@ -58,6 +65,148 @@ function parseClaudeQuotaWindow(
     resetsAt: unixSecToEpochMs(raw.resets_at),
     ...(windowSeconds !== undefined ? { windowSeconds } : {}),
   };
+}
+
+function parseClaudeSpendLimit(raw: unknown): QuotaBucket | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  const usedUsd = asNumber(raw.used_usd);
+  const limitUsd = asNumber(raw.limit_usd);
+  let usedPercent = asNumber(raw.used_percentage);
+
+  if (usedPercent === undefined) {
+    if (usedUsd !== undefined && limitUsd !== undefined && limitUsd > 0) {
+      usedPercent = Math.max(0, round1((usedUsd / limitUsd) * 100));
+    } else if (usedUsd !== undefined || limitUsd !== undefined) {
+      usedPercent = 0;
+    } else {
+      return undefined;
+    }
+  }
+
+  const period = asString(raw.period);
+  const currency =
+    asString(raw.currency) ?? (usedUsd !== undefined || limitUsd !== undefined ? 'USD' : undefined);
+
+  return {
+    label: period ?? 'spend',
+    usedPercent,
+    remainingPercent: clamp(Math.round((100 - usedPercent) * 10) / 10, 0, 100),
+    resetsAt: unixSecToEpochMs(raw.resets_at),
+    ...(usedUsd !== undefined ? { usedUsd } : {}),
+    ...(limitUsd !== undefined ? { limitUsd } : {}),
+    ...(currency !== undefined ? { currency } : {}),
+    ...(period !== undefined ? { period } : {}),
+  };
+}
+
+function formatNumericTtlLabel(seconds: number): string {
+  if (seconds > 0 && seconds % 3_600 === 0) {
+    return `${seconds / 3_600}h`;
+  }
+  if (seconds > 0 && seconds % 60 === 0) {
+    return `${seconds / 60}m`;
+  }
+  return `${seconds}s`;
+}
+
+function parsePromptCacheTtl(raw: unknown): { ttlSeconds?: number; ttlLabel?: string } {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return {};
+    }
+    const ttlSeconds = parseDurationSeconds(trimmed);
+    return {
+      ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+      ttlLabel: trimmed,
+    };
+  }
+  if (typeof raw === 'number') {
+    const ttlSeconds = parseDurationSeconds(raw);
+    if (ttlSeconds === undefined) {
+      return {};
+    }
+    return {
+      ttlSeconds,
+      ttlLabel: formatNumericTtlLabel(ttlSeconds),
+    };
+  }
+  return {};
+}
+
+function parseTimestampToEpochMs(raw: unknown): number | undefined {
+  const fromNum = unixSecToEpochMs(raw);
+  if (fromNum !== undefined) {
+    return fromNum;
+  }
+  const str = asString(raw)?.trim();
+  if (!str) {
+    return undefined;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    return unixSecToEpochMs(Number(str));
+  }
+  const parsedMs = Date.parse(str);
+  return Number.isFinite(parsedMs) && parsedMs > 0 ? Math.round(parsedMs) : undefined;
+}
+
+function parseLastMissCause(raw: unknown): PromptCacheMissCause | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? { causes: [trimmed] } : undefined;
+  }
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  let causes: string[] = [];
+  if (Array.isArray(raw.causes)) {
+    causes = raw.causes
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+  } else {
+    const singleCause = asString(raw.cause)?.trim();
+    if (singleCause) {
+      causes = [singleCause];
+    }
+  }
+  const toolsAdded = asNumber(raw.tools_added);
+  const toolsRemoved = asNumber(raw.tools_removed);
+  const systemCharDelta = asNumber(raw.system_char_delta);
+
+  if (
+    causes.length === 0 &&
+    toolsAdded === undefined &&
+    toolsRemoved === undefined &&
+    systemCharDelta === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    causes,
+    ...(toolsAdded !== undefined ? { toolsAdded } : {}),
+    ...(toolsRemoved !== undefined ? { toolsRemoved } : {}),
+    ...(systemCharDelta !== undefined ? { systemCharDelta } : {}),
+  };
+}
+
+function parseMissCauses(raw: unknown): Record<string, number> | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key || UNSAFE_RECORD_KEYS.has(key)) {
+      continue;
+    }
+    const count = asNumber(value);
+    if (count !== undefined && count >= 0) {
+      result[key] = count;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 export function detectClaudePayload(payload: unknown): number {
@@ -188,11 +337,18 @@ export function parseClaudePayload(
     }
   }
 
+  const cwEnv = parseContextWindowOverride(options?.env);
+  const modelContextHint =
+    inferModelContextWindow(asString(modelRaw?.id)) ??
+    inferModelContextWindow(asString(modelRaw?.display_name));
+
   const contextWindow = deriveContextWindow({
     usedTokens,
     maxTokens,
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
   });
 
   // Cumulative session totals (`total_input_tokens`/`total_output_tokens`) + turn-scoped
@@ -246,28 +402,50 @@ export function parseClaudePayload(
   }
 
   const cacheWarm = asBoolean(promptCacheRaw?.warm);
-  const cacheTtlSeconds = asNumber(promptCacheRaw?.ttl);
+  const { ttlSeconds: cacheTtlSeconds, ttlLabel: cacheTtlLabel } = parsePromptCacheTtl(
+    promptCacheRaw?.ttl,
+  );
   const cacheExpiresAt = unixSecToEpochMs(promptCacheRaw?.expires_at);
   const cacheRequests = asNumber(promptCacheRaw?.requests);
   const cacheMisses = asNumber(promptCacheRaw?.misses);
   const recacheTokensIfCold = asNumber(promptCacheRaw?.recache_tokens_if_cold);
+  const expectedRebuilds = asNumber(promptCacheRaw?.expected_rebuilds);
+  const cacheWriteTokens = asNumber(promptCacheRaw?.cache_write_tokens);
+  const missRecacheTokens = asNumber(promptCacheRaw?.miss_recache_tokens);
+  const lastMissAt = parseTimestampToEpochMs(promptCacheRaw?.last_miss_at);
+  const lastMissCause = parseLastMissCause(promptCacheRaw?.last_miss_cause);
+  const missCauses = parseMissCauses(promptCacheRaw?.miss_causes);
 
   const promptCache =
     cacheHitRatio !== undefined ||
     cacheWarm !== undefined ||
     cacheTtlSeconds !== undefined ||
+    cacheTtlLabel !== undefined ||
     cacheExpiresAt !== undefined ||
     cacheRequests !== undefined ||
     cacheMisses !== undefined ||
-    recacheTokensIfCold !== undefined
+    recacheTokensIfCold !== undefined ||
+    expectedRebuilds !== undefined ||
+    cacheWriteTokens !== undefined ||
+    missRecacheTokens !== undefined ||
+    lastMissAt !== undefined ||
+    lastMissCause !== undefined ||
+    missCauses !== undefined
       ? {
           ...(cacheHitRatio !== undefined ? { hitRatio: cacheHitRatio } : {}),
           ...(cacheWarm !== undefined ? { warm: cacheWarm } : {}),
           ...(cacheTtlSeconds !== undefined ? { ttlSeconds: cacheTtlSeconds } : {}),
+          ...(cacheTtlLabel !== undefined ? { ttlLabel: cacheTtlLabel } : {}),
           ...(cacheExpiresAt !== undefined ? { expiresAt: cacheExpiresAt } : {}),
           ...(cacheRequests !== undefined ? { requests: cacheRequests } : {}),
           ...(cacheMisses !== undefined ? { misses: cacheMisses } : {}),
           ...(recacheTokensIfCold !== undefined ? { recacheTokensIfCold } : {}),
+          ...(expectedRebuilds !== undefined ? { expectedRebuilds } : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+          ...(missRecacheTokens !== undefined ? { missRecacheTokens } : {}),
+          ...(lastMissAt !== undefined ? { lastMissAt } : {}),
+          ...(lastMissCause !== undefined ? { lastMissCause } : {}),
+          ...(missCauses !== undefined ? { missCauses } : {}),
         }
       : undefined;
 
@@ -306,21 +484,29 @@ export function parseClaudePayload(
         }
       : undefined;
 
-  // Rate limits (five_hour, seven_day, optional spend_limit)
+  // Rate limits (five_hour, seven_day, optional spend_limit & per-model seven_day buckets)
   const fiveHour = parseClaudeQuotaWindow(rateLimitsRaw?.five_hour, '5h', 18_000);
   const weekly = parseClaudeQuotaWindow(rateLimitsRaw?.seven_day, '7d', 604_800);
-  const spendLimitRaw =
-    rateLimitsRaw && isRecord(rateLimitsRaw.spend_limit) ? rateLimitsRaw.spend_limit : undefined;
-  const spendLimit = spendLimitRaw
-    ? parseClaudeQuotaWindow(spendLimitRaw, asString(spendLimitRaw.period) ?? 'spend')
-    : undefined;
+  const spendLimit = parseClaudeSpendLimit(rateLimitsRaw?.spend_limit);
+
+  const modelQuotas: Record<string, QuotaBucket> = {};
+  const sevenDaySonnet = parseClaudeQuotaWindow(rateLimitsRaw?.seven_day_sonnet, 'sonnet', 604_800);
+  if (sevenDaySonnet) {
+    modelQuotas.sonnet = sevenDaySonnet;
+  }
+  const sevenDayOpus = parseClaudeQuotaWindow(rateLimitsRaw?.seven_day_opus, 'opus', 604_800);
+  if (sevenDayOpus) {
+    modelQuotas.opus = sevenDayOpus;
+  }
+  const hasModelQuotas = Object.keys(modelQuotas).length > 0;
 
   const quotas =
-    fiveHour || weekly || spendLimit
+    fiveHour || weekly || spendLimit || hasModelQuotas
       ? {
           fiveHour,
           weekly,
           ...(spendLimit ? { extra: { spend_limit: spendLimit } } : {}),
+          ...(hasModelQuotas ? { modelQuotas } : {}),
         }
       : undefined;
 
@@ -329,22 +515,27 @@ export function parseClaudePayload(
   const agents = activeAgentName ? { activeName: activeAgentName } : undefined;
 
   // VCS / worktree / native repo & PR metadata
+  const worktreeMode = worktreeRaw !== undefined ? true : undefined;
   const worktreeName =
     asString(worktreeRaw?.name) ??
     asString(workspaceRaw?.git_worktree) ??
     extractWorktreeBasename(asString(worktreeRaw?.path));
   const worktreeBranch = asString(worktreeRaw?.branch);
+  const originalBranch = asString(worktreeRaw?.original_branch);
   const remoteHost = asString(repoRaw?.host);
   const remoteOwner = asString(repoRaw?.owner);
   const remoteRepo = asString(repoRaw?.name);
 
   const prNumber = asNumber(prRaw?.number);
   const prUrl = asString(prRaw?.url);
+  const prKindRaw = asString(prRaw?.kind)?.toLowerCase();
+  const prKind: 'pr' | 'mr' = prKindRaw === 'mr' ? 'mr' : 'pr';
   const pr =
     prNumber !== undefined && prNumber > 0 && prUrl
       ? {
           number: Math.floor(prNumber),
           url: prUrl,
+          kind: prKind,
           ...(asString(prRaw?.review_state) ? { reviewState: asString(prRaw?.review_state) } : {}),
           ...(asBoolean(prRaw?.is_draft) !== undefined
             ? { isDraft: asBoolean(prRaw?.is_draft) }
@@ -354,11 +545,21 @@ export function parseClaudePayload(
       : undefined;
 
   const vcs =
-    worktreeName || worktreeBranch || remoteHost || remoteOwner || remoteRepo || pr
+    worktreeMode ||
+    worktreeName ||
+    worktreeBranch ||
+    originalBranch ||
+    remoteHost ||
+    remoteOwner ||
+    remoteRepo ||
+    pr
       ? {
           type: 'git' as const,
           ...(worktreeBranch ? { branch: worktreeBranch } : {}),
           ...(worktreeName ? { worktree: worktreeName } : {}),
+          ...(worktreeMode ? { worktreeMode } : {}),
+          ...(worktreeBranch ? { worktreeBranch } : {}),
+          ...(originalBranch ? { originalBranch } : {}),
           ...(remoteHost ? { remoteHost } : {}),
           ...(remoteOwner ? { remoteOwner } : {}),
           ...(remoteRepo ? { remoteRepo } : {}),
@@ -367,8 +568,16 @@ export function parseClaudePayload(
       : undefined;
 
   const cwd = asString(workspaceRaw?.current_dir) ?? asString(root.cwd) ?? '';
-  const projectDir = asString(workspaceRaw?.project_dir);
+  const projectDir = asString(workspaceRaw?.project_dir) ?? asString(worktreeRaw?.original_cwd);
+  const parsedAddedDirs =
+    workspaceRaw && Array.isArray(workspaceRaw.added_dirs)
+      ? workspaceRaw.added_dirs
+          .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+          .map((entry) => entry.trim())
+      : [];
+  const addedDirs = parsedAddedDirs.length > 0 ? parsedAddedDirs : undefined;
 
+  const promptId = asString(root.prompt_id);
   const outputStyle = asString(outputStyleRaw?.name);
   const thinkingEnabled = asBoolean(thinkingRaw?.enabled);
   const exceeds200k = asBoolean(root.exceeds_200k_tokens);
@@ -382,6 +591,7 @@ export function parseClaudePayload(
     session: {
       id: asString(root.session_id),
       name: asString(root.session_name),
+      ...(promptId ? { promptId } : {}),
       effort: effortLevel,
       fastMode: asBoolean(root.fast_mode),
       vimMode: asString(vimRaw?.mode),
@@ -403,6 +613,7 @@ export function parseClaudePayload(
     workspace: {
       cwd,
       projectDir,
+      ...(addedDirs ? { addedDirs } : {}),
     },
     vcs,
     terminal: {

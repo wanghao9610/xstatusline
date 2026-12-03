@@ -112,6 +112,10 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       usedPercent: 25,
       remainingPercent: 75,
       remainingAmount: 37.5,
+      usedUsd: 12.5,
+      limitUsd: 50,
+      currency: 'USD',
+      period: 'on-demand',
       resetsAt: cycleEndMs,
     });
   });
@@ -231,6 +235,17 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       label: 'plan',
       usedPercent: 28,
       remainingPercent: 72,
+      resetsAt: Date.parse(cycleEndIso),
+    });
+    expect(enriched.quotas?.extra?.['on-demand']).toEqual({
+      label: 'on-demand',
+      usedPercent: 0,
+      remainingPercent: 100,
+      remainingAmount: 100,
+      usedUsd: 0,
+      limitUsd: 100,
+      currency: 'USD',
+      period: 'on-demand',
       resetsAt: Date.parse(cycleEndIso),
     });
 
@@ -410,6 +425,7 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     expect(cliRunner).toHaveBeenCalledTimes(1);
     expect(cliRunner.mock.calls[0]?.[1]).toEqual(['usage', '--json']);
     expect(cliRunner.mock.calls[0]?.[2]?.env.XSTATUSLINE_GROK_USAGE_SUBPROCESS).toBe('1');
+    expect(enriched.harness.planTier).toBe('Premium');
     expect(enriched.quotas?.weekly).toEqual({
       label: 'plan',
       usedPercent: 19.3,
@@ -422,6 +438,10 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       usedPercent: 25,
       remainingPercent: 75,
       remainingAmount: 37.5,
+      usedUsd: 12.5,
+      limitUsd: 50,
+      currency: 'USD',
+      period: 'on-demand',
       resetsAt: Date.parse(resetsAtIso),
     });
 
@@ -1086,5 +1106,96 @@ describe('Grok quota widget, preview fixture, and pipeline integration', () => {
       fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8'),
     ) as GrokUsageCachePayload;
     expect(saved.error).toBe('Error');
+  });
+
+  it('wires cache.plan into harness.planTier without overwriting existing planTier and handles $0/cap & uncapped on-demand', async () => {
+    const grokHomeDir = createTempDir('xsl-grok-plan-od-');
+    const cycleEndMs = NOW + 5 * 86_400_000;
+
+    // 1. od_used === 0 with od_limit > 0 still populates on-demand bucket ($0/$cap) and wires planTier
+    fs.writeFileSync(
+      path.join(grokHomeDir, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: NOW / 1000 - 10,
+        attempted_at: NOW / 1000 - 10,
+        used_pct: 5,
+        plan: 'SuperGrok',
+        cycle_end: new Date(cycleEndMs).toISOString(),
+        od_used: 0,
+        od_limit: 75,
+      }),
+      'utf8',
+    );
+
+    const enriched = await enrichGrokUsage(makeGrokStatus(), {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: false,
+    });
+    expect(enriched.harness.planTier).toBe('SuperGrok');
+    expect(enriched.quotas?.extra?.['on-demand']).toEqual({
+      label: 'on-demand',
+      usedPercent: 0,
+      remainingPercent: 100,
+      remainingAmount: 75,
+      usedUsd: 0,
+      limitUsd: 75,
+      currency: 'USD',
+      period: 'on-demand',
+      resetsAt: cycleEndMs,
+    });
+
+    // 2. Does NOT overwrite existing harness.planTier
+    const withExistingPlan = makeGrokStatus();
+    withExistingPlan.harness.planTier = 'Enterprise';
+    const preserved = await enrichGrokUsage(withExistingPlan, {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: false,
+    });
+    expect(preserved.harness.planTier).toBe('Enterprise');
+
+    // 3. Uncapped positive on-demand spend retains usedUsd/currency/period without limitUsd
+    fs.writeFileSync(
+      path.join(grokHomeDir, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: NOW / 1000 - 10,
+        attempted_at: NOW / 1000 - 10,
+        od_used: 8.4,
+        od_limit: 0,
+      }),
+      'utf8',
+    );
+    const uncapped = await enrichGrokUsage(makeGrokStatus(), {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: false,
+    });
+    expect(uncapped.quotas?.extra?.['on-demand']).toEqual({
+      label: 'on-demand',
+      usedPercent: 0,
+      usedUsd: 8.4,
+      currency: 'USD',
+      period: 'on-demand',
+    });
+
+    // 4. Both od_used === 0 and od_limit === 0 omits on-demand bucket
+    fs.writeFileSync(
+      path.join(grokHomeDir, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: NOW / 1000 - 10,
+        attempted_at: NOW / 1000 - 10,
+        used_pct: 10,
+        od_used: 0,
+        od_limit: 0,
+      }),
+      'utf8',
+    );
+    const noPayg = await enrichGrokUsage(makeGrokStatus(), {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: false,
+    });
+    expect(noPayg.quotas?.extra?.['on-demand']).toBeUndefined();
   });
 });

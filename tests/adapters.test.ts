@@ -16,6 +16,11 @@ import {
   listAdapters,
   parsePayload,
 } from '../src/adapters/registry.js';
+import {
+  inferModelContextWindow,
+  parseContextWindowOverride,
+  parseDurationSeconds,
+} from '../src/adapters/shared.js';
 import { detectHarnessFromPayload } from '../src/core/detect.js';
 import { PRIMARY_HARNESS_IDS } from '../src/core/types.js';
 import {
@@ -198,10 +203,14 @@ describe('ClaudeAdapter', () => {
       hitRatio: 0.928,
       warm: true,
       ttlSeconds: 300,
+      ttlLabel: '5m',
       expiresAt: 1796198700 * 1000,
       requests: 14,
       misses: 1,
       recacheTokensIfCold: 69200,
+      expectedRebuilds: 0,
+      cacheWriteTokens: 9200,
+      missRecacheTokens: 0,
     });
     expect(ctx.speed).toEqual({
       outputTokPerSec: 131.67,
@@ -231,7 +240,16 @@ describe('ClaudeAdapter', () => {
       resetsAt: 1796544000 * 1000,
       windowSeconds: 604_800,
     });
-    expect(ctx.quotas?.extra?.spend_limit?.usedPercent).toBe(18.2);
+    expect(ctx.quotas?.extra?.spend_limit).toEqual({
+      label: 'monthly',
+      usedPercent: 18.2,
+      remainingPercent: 81.8,
+      resetsAt: 1798761600 * 1000,
+      usedUsd: 18.2,
+      limitUsd: 100,
+      currency: 'USD',
+      period: 'monthly',
+    });
 
     expect(ctx.workspace).toEqual({
       cwd: '/Users/dev/projects/xstatusline',
@@ -241,12 +259,16 @@ describe('ClaudeAdapter', () => {
       type: 'git',
       branch: 'feat/multi-harness',
       worktree: 'feat-statusline',
+      worktreeMode: true,
+      worktreeBranch: 'feat/multi-harness',
+      originalBranch: 'main',
       remoteHost: 'github.com',
       remoteOwner: 'dev',
       remoteRepo: 'xstatusline',
       pr: {
         number: 142,
         url: 'https://github.com/dev/xstatusline/pull/142',
+        kind: 'pr',
         reviewState: 'APPROVED',
       },
     });
@@ -353,6 +375,11 @@ describe('AgyAdapter', () => {
       windowSeconds: 604_800,
     });
     expect(ctx.quotas?.credits).toEqual({ remaining: 480 });
+    expect(Object.keys(ctx.quotas?.modelQuotas ?? {}).sort()).toEqual([
+      'gemini-5h',
+      'gemini-weekly',
+    ]);
+    expect(ctx.quotas?.modelQuotas?.ai_credits).toBeUndefined();
     expect(ctx.quotas?.bankedResets).toEqual({
       totalRemaining: 2,
       claimableCount: 1,
@@ -515,6 +542,7 @@ describe('GrokAdapter', () => {
     });
     expect(ctx.session.id).toBe('grok-sess-8e1f03a4');
     expect(ctx.session.name).toBe('perf-profiling');
+    expect(ctx.session.promptId).toBe('prompt-21');
     expect(ctx.session.effort).toBe('medium');
     expect(ctx.session.durationMs).toBe(1345000);
     expect(ctx.session.turnDurationMs).toBe(4200);
@@ -556,6 +584,7 @@ describe('GrokAdapter', () => {
     expect(ctx.workspace).toEqual({
       cwd: '/Users/dev/projects/xstatusline',
       projectDir: '/Users/dev/projects/xstatusline',
+      repoRoot: '/Users/dev/projects/xstatusline',
     });
     expect(ctx.vcs).toEqual({
       type: 'git',
@@ -589,6 +618,7 @@ describe('CodexAdapter', () => {
       displayName: 'Codex',
       version: '0.173.0',
       planTier: 'Pro',
+      profile: 'default',
     });
     expect(ctx.session).toEqual({
       id: 'thr_0196f8b2a1c4',
@@ -597,11 +627,14 @@ describe('CodexAdapter', () => {
       effort: 'xhigh',
       fastMode: undefined,
       cycleMode: 'on-request',
+      approvalReviewer: 'user',
     });
     expect(ctx.model).toEqual({
       id: 'gpt-6.2-sol',
       displayName: 'GPT-6.2-Sol',
       reasoningEffort: 'xhigh',
+      provider: 'openai',
+      accessProgram: 'standard',
     });
     expect(ctx.contextWindow).toEqual({
       usedTokens: 110000,
@@ -625,6 +658,7 @@ describe('CodexAdapter', () => {
       enabled: true,
       allowNetwork: false,
       profileName: 'Workspace Write',
+      fileSystemType: 'restricted',
     });
     expect(ctx.quotas?.fiveHour).toEqual({
       label: '5h',
@@ -639,6 +673,13 @@ describe('CodexAdapter', () => {
       remainingPercent: 69,
       resetsAt: 1796630400 * 1000,
       windowSeconds: 604_800,
+    });
+    expect(ctx.quotas?.modelQuotas?.['codex-default']).toEqual({
+      label: 'Codex',
+      usedPercent: 48,
+      remainingPercent: 52,
+      resetsAt: 1796209200 * 1000,
+      windowSeconds: 18_000,
     });
     expect(ctx.quotas?.credits).toEqual({ used: 42 });
     expect(ctx.workspace).toEqual({ cwd: '/Users/dev/projects/xstatusline' });
@@ -704,6 +745,514 @@ describe('Adapter Registry, GenericAdapter & Fixtures', () => {
     expect(getMockStatusContext('grok').session.turnDurationMs).toBeGreaterThan(0);
     expect(getMockStatusContext('agy').session.agentState).toBe('working');
     expect(getMockStatusContext('codex').session.agentState).toBe('thinking');
+  });
+
+  it('exposes all extended preview fields in enriched mock status contexts across all 4 harnesses', () => {
+    const now = 1_796_200_000_000;
+    const claudeMock = getMockStatusContext('claude', { terminalWidth: 110, now });
+    expect(claudeMock.session.promptId).toBe('prompt-14');
+    expect(claudeMock.workspace.addedDirs).toEqual([
+      '/Users/dev/projects/shared-kit',
+      '/Users/dev/projects/docs',
+    ]);
+    expect(claudeMock.promptCache?.ttlSeconds).toBe(300);
+    expect(claudeMock.promptCache?.ttlLabel).toBe('5m');
+    expect(claudeMock.promptCache?.expectedRebuilds).toBe(1);
+    expect(claudeMock.promptCache?.missRecacheTokens).toBe(18400);
+    expect(claudeMock.promptCache?.lastMissAt).toBe(now - 180_000);
+    expect(claudeMock.promptCache?.lastMissCause).toEqual({
+      causes: ['tools_changed'],
+      toolsAdded: 2,
+      toolsRemoved: 0,
+      systemCharDelta: 0,
+    });
+    expect(claudeMock.promptCache?.missCauses).toEqual({ tools_changed: 1 });
+    expect(claudeMock.quotas?.extra?.spend_limit).toMatchObject({
+      usedUsd: 18.2,
+      limitUsd: 100,
+      currency: 'USD',
+      period: 'monthly',
+    });
+    expect(claudeMock.quotas?.modelQuotas?.sonnet?.usedPercent).toBe(14.5);
+    expect(claudeMock.quotas?.modelQuotas?.opus?.usedPercent).toBe(29);
+    expect(claudeMock.vcs?.worktreeMode).toBe(true);
+    expect(claudeMock.vcs?.originalBranch).toBe('main');
+    expect(claudeMock.vcs?.worktreeBranch).toBe('feat/multi-harness');
+    expect(claudeMock.vcs?.pr?.kind).toBe('pr');
+
+    const agyMock = getMockStatusContext('agy', { terminalWidth: 110, now });
+    expect(Object.keys(agyMock.quotas?.modelQuotas ?? {}).sort()).toEqual([
+      'claude-5h',
+      'gemini-5h',
+      'gemini-weekly',
+      'gpt-5h',
+    ]);
+    expect(agyMock.quotas?.fiveHour?.label).toBe('gemini-5h');
+
+    const grokMock = getMockStatusContext('grok', { terminalWidth: 110, now });
+    expect(grokMock.harness.planTier).toBe('Premium');
+    expect(grokMock.workspace.repoRoot).toBe('/Users/dev/projects/xstatusline');
+    expect(grokMock.quotas?.extra?.['on-demand']).toMatchObject({
+      usedUsd: 12.4,
+      limitUsd: 50,
+      currency: 'USD',
+      period: 'on-demand',
+    });
+
+    const codexMock = getMockStatusContext('codex', { terminalWidth: 110, now });
+    expect(codexMock.harness.profile).toBe('work');
+    expect(codexMock.model?.provider).toBe('openai');
+    expect(codexMock.model?.accessProgram).toBe('standard');
+    expect(codexMock.session.approvalReviewer).toBe('user');
+    expect(codexMock.sandbox?.fileSystemType).toBe('restricted');
+    expect(Object.keys(codexMock.quotas?.modelQuotas ?? {}).sort()).toEqual([
+      'codex-default',
+      'gpt-6.2-mini',
+    ]);
+  });
+});
+
+describe('Shared adapter helpers & Phase 1b extended harness fields', () => {
+  it('parses context window env overrides, fallbacks, model hints, and compact durations accurately', () => {
+    expect(parseContextWindowOverride({})).toEqual({});
+    expect(
+      parseContextWindowOverride({
+        XSTATUSLINE_CONTEXT_WINDOW_SIZE: '1M',
+        CCSTATUSLINE_CONTEXT_WINDOW_SIZE: '200k',
+      }),
+    ).toEqual({ override: 1_000_000 });
+    expect(
+      parseContextWindowOverride({
+        XSTATUSLINE_CONTEXT_WINDOW_SIZE: 'invalid',
+        CCSTATUSLINE_CONTEXT_WINDOW_SIZE: '256,000',
+        CCSTATUSLINE_CONTEXT_SIZE_FALLBACK: '1_000_000',
+      }),
+    ).toEqual({ override: 256_000, fallback: 1_000_000 });
+    expect(
+      parseContextWindowOverride({
+        XSTATUSLINE_CONTEXT_WINDOW_SIZE: '1.5555k',
+        XSTATUSLINE_CONTEXT_SIZE_FALLBACK: '0.5M',
+      }),
+    ).toEqual({ override: 1_556, fallback: 500_000 });
+    expect(
+      parseContextWindowOverride({
+        XSTATUSLINE_CONTEXT_WINDOW_SIZE: '1000.6',
+      }),
+    ).toEqual({ override: 1_001 });
+    // Rejects <1000, negatives, consecutive separators, and unsupported suffixes
+    for (const bad of ['', '999', '0.5k', '-200k', '200,,000', '200_', '200g', 'abc']) {
+      expect(parseContextWindowOverride({ XSTATUSLINE_CONTEXT_WINDOW_SIZE: bad })).toEqual({});
+    }
+
+    // Model context window hints
+    expect(inferModelContextWindow('claude-opus-4-6[1m]')).toBe(1_000_000);
+    expect(inferModelContextWindow('Claude Sonnet 4 (1M context)')).toBe(1_000_000);
+    expect(inferModelContextWindow('Claude Opus 5.5 (1M) (Max)')).toBe(1_000_000);
+    expect(inferModelContextWindow('Claude Sonnet 4 (200k context)')).toBe(200_000);
+    expect(inferModelContextWindow('Model 256k ctx')).toBe(256_000);
+    expect(inferModelContextWindow('claude-opus-4-6')).toBeUndefined();
+    expect(inferModelContextWindow('gpt-4o-mini')).toBeUndefined();
+    expect(inferModelContextWindow('model [500]')).toBeUndefined();
+    expect(inferModelContextWindow(undefined)).toBeUndefined();
+
+    // Compact duration parsing
+    expect(parseDurationSeconds(300)).toBe(300);
+    expect(parseDurationSeconds(0)).toBe(0);
+    expect(parseDurationSeconds('5m')).toBe(300);
+    expect(parseDurationSeconds('1h')).toBe(3600);
+    expect(parseDurationSeconds('300s')).toBe(300);
+    expect(parseDurationSeconds('1h30m')).toBe(5400);
+    expect(parseDurationSeconds('1.5h')).toBe(5400);
+    expect(parseDurationSeconds('1d')).toBe(86400);
+    expect(parseDurationSeconds(' 10 min ')).toBe(600);
+    expect(parseDurationSeconds('300')).toBe(300);
+    expect(parseDurationSeconds('500ms')).toBe(0.5);
+    for (const bad of [-5, Number.NaN, '', 'abc', '-5m', '5m extra', '5x', null, {}]) {
+      expect(parseDurationSeconds(bad)).toBeUndefined();
+    }
+  });
+
+  it('parses extended Claude prompt_cache, spend_limit, modelQuotas, added_dirs, worktree, mr kind, prompt_id, and env overrides', () => {
+    const missSec = 1_796_198_220;
+    const ctx = claudeAdapter.parse(
+      {
+        cwd: '/repo',
+        prompt_id: 'prm-42',
+        model: { id: 'claude-opus-4-6[1m]', display_name: 'Claude Opus 4.6 (1M context)' },
+        workspace: {
+          current_dir: '/repo',
+          added_dirs: ['/shared/a', '  ', '/shared/b'],
+        },
+        context_window: {
+          context_window_size: 200_000,
+          used_percentage: 42,
+          remaining_percentage: 58,
+          current_usage: {
+            input_tokens: 20_000,
+            cache_creation_input_tokens: 10_000,
+            cache_read_input_tokens: 54_000,
+          },
+        },
+        prompt_cache: {
+          warm: true,
+          caching_observed: true,
+          ttl: '1h',
+          hit_ratio: 0.85,
+          requests: 20,
+          misses: 2,
+          expected_rebuilds: 1,
+          cache_write_tokens: 10_000,
+          miss_recache_tokens: 45_000,
+          last_miss_at: missSec,
+          last_miss_cause: {
+            causes: ['tools_changed', 'system_prompt_changed'],
+            tools_added: 3,
+            tools_removed: 1,
+            system_char_delta: 256,
+          },
+          miss_causes: {
+            tools_changed: 2,
+            ttl_expired: 1,
+            __proto__: 99,
+          },
+        },
+        rate_limits: {
+          spend_limit: {
+            used_usd: 25,
+            limit_usd: 100,
+            period: 'monthly',
+            currency: 'EUR',
+            resets_at: 1_798_761_600,
+          },
+          seven_day_sonnet: { used_percentage: 12.5, resets_at: 1_796_544_000 },
+          seven_day_opus: { used_percentage: 44.0, resets_at: 1_796_544_000 },
+        },
+        worktree: {
+          name: 'wt-mr',
+          branch: 'feat/gl-mr',
+          original_cwd: '/orig/repo',
+          original_branch: 'develop',
+        },
+        pr: {
+          number: 77,
+          url: 'https://gitlab.com/org/repo/-/merge_requests/77',
+          kind: 'mr',
+          title: 'GitLab MR support',
+          is_draft: true,
+        },
+      },
+      {
+        terminalWidth: 100,
+        env: { XSTATUSLINE_CONTEXT_WINDOW_SIZE: '1M' },
+      },
+    );
+
+    expect(ctx.session.promptId).toBe('prm-42');
+    expect(ctx.workspace).toEqual({
+      cwd: '/repo',
+      projectDir: '/orig/repo',
+      addedDirs: ['/shared/a', '/shared/b'],
+    });
+    // Hard env override 1M recalculates usedPercent/remainingPercent/usablePercent from 84,000 / 1,000,000
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 84_000,
+      maxTokens: 1_000_000,
+      usedPercent: 8.4,
+      remainingPercent: 91.6,
+      usablePercent: 10.5,
+    });
+    expect(ctx.promptCache).toEqual({
+      hitRatio: 0.85,
+      warm: true,
+      ttlSeconds: 3600,
+      ttlLabel: '1h',
+      requests: 20,
+      misses: 2,
+      expectedRebuilds: 1,
+      cacheWriteTokens: 10_000,
+      missRecacheTokens: 45_000,
+      lastMissAt: missSec * 1000,
+      lastMissCause: {
+        causes: ['tools_changed', 'system_prompt_changed'],
+        toolsAdded: 3,
+        toolsRemoved: 1,
+        systemCharDelta: 256,
+      },
+      missCauses: {
+        tools_changed: 2,
+        ttl_expired: 1,
+      },
+    });
+    expect(ctx.quotas?.extra?.spend_limit).toEqual({
+      label: 'monthly',
+      usedPercent: 25,
+      remainingPercent: 75,
+      resetsAt: 1_798_761_600 * 1000,
+      usedUsd: 25,
+      limitUsd: 100,
+      currency: 'EUR',
+      period: 'monthly',
+    });
+    expect(ctx.quotas?.modelQuotas).toEqual({
+      sonnet: {
+        label: 'sonnet',
+        usedPercent: 12.5,
+        remainingPercent: 87.5,
+        resetsAt: 1_796_544_000 * 1000,
+        windowSeconds: 604_800,
+      },
+      opus: {
+        label: 'opus',
+        usedPercent: 44,
+        remainingPercent: 56,
+        resetsAt: 1_796_544_000 * 1000,
+        windowSeconds: 604_800,
+      },
+    });
+    expect(ctx.vcs).toEqual({
+      type: 'git',
+      branch: 'feat/gl-mr',
+      worktree: 'wt-mr',
+      worktreeMode: true,
+      worktreeBranch: 'feat/gl-mr',
+      originalBranch: 'develop',
+      pr: {
+        number: 77,
+        url: 'https://gitlab.com/org/repo/-/merge_requests/77',
+        kind: 'mr',
+        isDraft: true,
+        title: 'GitLab MR support',
+      },
+    });
+
+    // Model hint applies when payload omits context_window_size; empty worktree still sets worktreeMode=true
+    const hintCtx = claudeAdapter.parse(
+      {
+        cwd: '/repo',
+        model: { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5 (1M context)' },
+        context_window: {
+          current_usage: { input_tokens: 100_000 },
+        },
+        worktree: {},
+        prompt_cache: {
+          ttl: '5m',
+          last_miss_at: '2026-12-02T10:00:00Z',
+          last_miss_cause: 'ttl_expired',
+        },
+      },
+      { env: {} },
+    );
+    expect(hintCtx.contextWindow).toEqual({
+      usedTokens: 100_000,
+      maxTokens: 1_000_000,
+      usedPercent: 10,
+      remainingPercent: 90,
+      usablePercent: 12.5,
+    });
+    expect(hintCtx.vcs?.worktreeMode).toBe(true);
+    expect(hintCtx.promptCache?.ttlSeconds).toBe(300);
+    expect(hintCtx.promptCache?.ttlLabel).toBe('5m');
+    expect(hintCtx.promptCache?.lastMissAt).toBe(Date.parse('2026-12-02T10:00:00Z'));
+    expect(hintCtx.promptCache?.lastMissCause).toEqual({ causes: ['ttl_expired'] });
+
+    // Env fallback applies only when payload and model hint are absent
+    const fallbackCtx = claudeAdapter.parse(
+      {
+        cwd: '/repo',
+        model: { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' },
+        context_window: { current_usage: { input_tokens: 50_000 } },
+      },
+      { env: { CCSTATUSLINE_CONTEXT_SIZE_FALLBACK: '200k' } },
+    );
+    expect(fallbackCtx.contextWindow?.maxTokens).toBe(200_000);
+    expect(fallbackCtx.contextWindow?.usedPercent).toBe(25);
+  });
+
+  it('preserves AGY hg VCS, populates multi-bucket modelQuotas, and honors context window env override', () => {
+    const now = 1_796_200_000_000;
+    const ctx = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        context_window: {
+          context_window_size: 1_000_000,
+          used_percentage: 50,
+          current_usage: { input_tokens: 100_000 },
+        },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.7, reset_in_seconds: 3600 },
+          'claude-5h': { remaining_fraction: 0.9, reset_in_seconds: 3600 },
+          'gpt-weekly': { remaining_fraction: 0.85, reset_in_seconds: 300_000 },
+          ai_credits: { remaining_amount: 250 },
+          disabled_one: { remaining_fraction: 0.5, disabled: true },
+        },
+        vcs: { type: 'hg', branch: 'default', client: 'citc-1', dirty: true },
+      },
+      {
+        now,
+        terminalWidth: 100,
+        env: { CCSTATUSLINE_CONTEXT_WINDOW_SIZE: '500k' },
+      },
+    );
+
+    expect(ctx.vcs).toEqual({
+      type: 'hg',
+      branch: 'default',
+      worktree: 'citc-1',
+      dirty: true,
+    });
+    expect(Object.keys(ctx.quotas?.modelQuotas ?? {}).sort()).toEqual([
+      'claude-5h',
+      'gemini-5h',
+      'gpt-weekly',
+    ]);
+    expect(ctx.quotas?.modelQuotas?.ai_credits).toBeUndefined();
+    expect(ctx.quotas?.modelQuotas?.disabled_one).toBeUndefined();
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 100_000,
+      maxTokens: 500_000,
+      usedPercent: 20,
+      remainingPercent: 80,
+      usablePercent: 25,
+    });
+  });
+
+  it('parses Grok prompt_id, repoRoot fallback from main_worktree_root, and context window env override', () => {
+    const ctx = grokAdapter.parse(
+      {
+        trigger: 'state',
+        cwd: '/worktrees/wt-1/packages/app',
+        prompt_id: 'grok-prompt-99',
+        workspace: { current_dir: '/worktrees/wt-1/packages/app' },
+        worktree: {
+          name: 'wt-1',
+          branch: 'feat/wt',
+          main_worktree_root: '/repos/main-repo',
+        },
+        context_window: {
+          context_window_size: 256_000,
+          context_tokens: 100_000,
+          used_percentage: 39.1,
+          auto_compact_threshold_percent: 80,
+        },
+      },
+      {
+        terminalWidth: 100,
+        env: { XSTATUSLINE_CONTEXT_WINDOW_SIZE: '500k' },
+      },
+    );
+
+    expect(ctx.session.promptId).toBe('grok-prompt-99');
+    expect(ctx.workspace).toEqual({
+      cwd: '/worktrees/wt-1/packages/app',
+      projectDir: '/repos/main-repo',
+      repoRoot: '/repos/main-repo',
+    });
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 100_000,
+      maxTokens: 500_000,
+      usedPercent: 20,
+      remainingPercent: 80,
+      usablePercent: 25,
+    });
+  });
+
+  it('parses extended Codex profile, model metadata, approval reviewer, fs type, modelQuotas, and env override', () => {
+    const ctx = codexAdapter.parse(
+      {
+        app: { cli_version: '0.173.0' },
+        config: { profile: 'reviewer-profile' },
+        account: {
+          rate_limits: [
+            {
+              limit_id: 'codex-default',
+              limit_name: 'Codex',
+              primary_limit: { used_percent: 30, window_minutes: 300 },
+              secondary_limit: { used_percent: 20, window_minutes: 10080 },
+            },
+            {
+              limit_id: null,
+              limit_name: 'GPT-5.3 Spark',
+              primary_limit: null,
+              secondary_limit: { used_percent: 12, window_minutes: 10080 },
+            },
+            {
+              limit_id: '__proto__',
+              limit_name: 'Unsafe',
+              primary_limit: { used_percent: 5, window_minutes: 300 },
+            },
+          ],
+        },
+        thread: {
+          id: 'thr_ext',
+          model: {
+            id: 'gpt-6.2-sol',
+            display_name: 'GPT-6.2-Sol',
+            provider: 'openai',
+            access_program: 'early-access',
+            reasoning_level: 'high',
+          },
+          usage: {
+            context: {
+              context_window_size: 200_000,
+              used_tokens: 80_000,
+              used_percentage: 40,
+            },
+          },
+          approval: { policy: 'on-request', reviewer: 'guardian' },
+          permissions: { file_system: { type: 'read-only' } },
+          workspace: { cwd: '/repo' },
+        },
+      },
+      {
+        terminalWidth: 100,
+        env: { XSTATUSLINE_CONTEXT_WINDOW_SIZE: '400k' },
+      },
+    );
+
+    expect(ctx.harness.profile).toBe('reviewer-profile');
+    expect(ctx.model).toEqual({
+      id: 'gpt-6.2-sol',
+      displayName: 'GPT-6.2-Sol',
+      reasoningEffort: 'high',
+      provider: 'openai',
+      accessProgram: 'early-access',
+    });
+    expect(ctx.session.approvalReviewer).toBe('guardian');
+    expect(ctx.sandbox).toEqual({
+      enabled: true,
+      fileSystemType: 'read-only',
+    });
+    expect(ctx.quotas?.modelQuotas).toEqual({
+      'codex-default': {
+        label: 'Codex',
+        usedPercent: 30,
+        remainingPercent: 70,
+        resetsAt: undefined,
+        windowSeconds: 18_000,
+      },
+      'gpt-5.3-spark': {
+        label: 'GPT-5.3 Spark',
+        usedPercent: 12,
+        remainingPercent: 88,
+        resetsAt: undefined,
+        windowSeconds: 604_800,
+      },
+      'limit-2': {
+        label: 'Unsafe',
+        usedPercent: 5,
+        remainingPercent: 95,
+        resetsAt: undefined,
+        windowSeconds: 18_000,
+      },
+    });
+    expect(ctx.contextWindow).toEqual({
+      usedTokens: 80_000,
+      maxTokens: 400_000,
+      usedPercent: 20,
+      remainingPercent: 80,
+      usablePercent: 25,
+    });
   });
 });
 

@@ -11,6 +11,7 @@ import {
   clamp,
   deriveContextWindow,
   isRecord,
+  parseContextWindowOverride,
   resolveColorLevel,
   unixSecToEpochMs,
 } from './shared.js';
@@ -39,6 +40,19 @@ export type CodexParseOptions = AdapterParseOptions;
 
 const NON_SANDBOXED_PERM_RE =
   /^(?:disabled|none|off|unrestricted|full[-_]?access|danger[-_]?full[-_]?access)$/i;
+const UNSAFE_QUOTA_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function normalizeCodexModelQuotaKey(raw: string, fallback: string): string {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!normalized || UNSAFE_QUOTA_KEYS.has(normalized)) {
+    return fallback;
+  }
+  return normalized;
+}
 
 interface ParsedRateLimitWindow {
   bucket: QuotaBucket;
@@ -143,6 +157,7 @@ export function parseCodexPayload(
 ): NormalizedStatusContext {
   const root = isRecord(payload) ? payload : {};
   const appRaw = isRecord(root.app) ? root.app : undefined;
+  const configRaw = isRecord(root.config) ? root.config : undefined;
   const accountRaw = isRecord(root.account) ? root.account : undefined;
   const accountWorkspaceRaw =
     accountRaw && isRecord(accountRaw.workspace) ? accountRaw.workspace : undefined;
@@ -158,6 +173,7 @@ export function parseCodexPayload(
   const permissionsRaw =
     threadRaw && isRecord(threadRaw.permissions) ? threadRaw.permissions : undefined;
 
+  const profile = asString(configRaw?.profile);
   const reasoningLevel = asString(modelRaw?.reasoning_level);
   const serviceTier = asString(modelRaw?.service_tier);
   const planTier =
@@ -166,20 +182,27 @@ export function parseCodexPayload(
     asString(accountWorkspaceRaw?.headline);
 
   const modelDisplayName = asString(modelRaw?.display_name) ?? asString(modelRaw?.id);
+  const modelProvider = asString(modelRaw?.provider);
+  const modelAccessProgram = asString(modelRaw?.access_program);
   const model = modelDisplayName
     ? {
         id: asString(modelRaw?.id),
         displayName: modelDisplayName,
         reasoningEffort: reasoningLevel,
+        ...(modelProvider ? { provider: modelProvider } : {}),
+        ...(modelAccessProgram ? { accessProgram: modelAccessProgram } : {}),
       }
     : undefined;
 
   // Context window
+  const cwEnv = parseContextWindowOverride(options?.env);
   const contextWindow = deriveContextWindow({
     usedTokens: asNumber(usageContextRaw?.used_tokens),
     maxTokens: asNumber(usageContextRaw?.context_window_size),
     usedPercent: asNumber(usageContextRaw?.used_percentage),
     remainingPercent: asNumber(usageContextRaw?.remaining_percentage),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: cwEnv.fallback,
   });
 
   // Total token breakdown
@@ -227,6 +250,7 @@ export function parseCodexPayload(
   let weekly: QuotaBucket | undefined;
   let weeklyScore = -1;
   const extra: Record<string, QuotaBucket> = {};
+  const modelQuotas: Record<string, QuotaBucket> = {};
 
   if (accountRaw && Array.isArray(accountRaw.rate_limits)) {
     const modelId = asString(modelRaw?.id);
@@ -235,12 +259,27 @@ export function parseCodexPayload(
       if (!isRecord(entry)) {
         continue;
       }
-      const limitId = asString(entry.limit_id) ?? `limit-${idx}`;
-      const limitName = asString(entry.limit_name) ?? limitId;
+      const rawLimitId = asString(entry.limit_id);
+      const rawLimitName = asString(entry.limit_name);
+      const limitId = rawLimitId ?? `limit-${idx}`;
+      const limitName = rawLimitName ?? limitId;
       const entryScore = scoreCodexRateLimitEntry(limitId, limitName, modelId, modelDisplayName);
 
       const primary = parseCodexRateLimitWindow(entry.primary_limit, limitName);
       const secondary = parseCodexRateLimitWindow(entry.secondary_limit, limitName);
+
+      const modelQuotaSource = primary ?? secondary;
+      if (modelQuotaSource) {
+        const baseKey = normalizeCodexModelQuotaKey(
+          rawLimitId ?? rawLimitName ?? `limit-${idx}`,
+          `limit-${idx}`,
+        );
+        const quotaKey = baseKey in modelQuotas ? `${baseKey}-${idx}` : baseKey;
+        modelQuotas[quotaKey] = {
+          ...modelQuotaSource.bucket,
+          label: limitName,
+        };
+      }
 
       if (primary) {
         const primaryKey = `${limitId}:primary`;
@@ -274,18 +313,21 @@ export function parseCodexPayload(
   }
 
   const hasExtra = Object.keys(extra).length > 0;
+  const hasModelQuotas = Object.keys(modelQuotas).length > 0;
   const quotas =
-    fiveHour || weekly || hasExtra || credits
+    fiveHour || weekly || hasExtra || hasModelQuotas || credits
       ? {
           ...(fiveHour ? { fiveHour } : {}),
           ...(weekly ? { weekly } : {}),
           ...(hasExtra ? { extra } : {}),
+          ...(hasModelQuotas ? { modelQuotas } : {}),
           ...(credits ? { credits } : {}),
         }
       : undefined;
 
   // Approval policy -> cycleMode; Permissions -> sandbox
   const approvalPolicy = asString(approvalRaw?.policy);
+  const approvalReviewer = asString(approvalRaw?.reviewer);
   let sandbox: NormalizedStatusContext['sandbox'];
   if (permissionsRaw) {
     const permType = asString(permissionsRaw.type);
@@ -293,11 +335,16 @@ export function parseCodexPayload(
     const network = asString(permissionsRaw.network);
     const allowNetwork =
       network === 'enabled' ? true : network === 'restricted' ? false : undefined;
-    if (permType || profileName) {
+    const fileSystemRaw = isRecord(permissionsRaw.file_system)
+      ? permissionsRaw.file_system
+      : undefined;
+    const fileSystemType = asString(fileSystemRaw?.type);
+    if (permType || profileName || fileSystemType) {
       sandbox = {
         enabled: permType ? !NON_SANDBOXED_PERM_RE.test(permType) : true,
         ...(allowNetwork !== undefined ? { allowNetwork } : {}),
         ...(profileName ? { profileName } : {}),
+        ...(fileSystemType ? { fileSystemType } : {}),
       };
     }
   }
@@ -310,6 +357,7 @@ export function parseCodexPayload(
       displayName: 'Codex',
       version: asString(appRaw?.cli_version),
       planTier,
+      ...(profile ? { profile } : {}),
     },
     session: {
       id: asString(threadRaw?.id),
@@ -318,6 +366,7 @@ export function parseCodexPayload(
       effort: reasoningLevel,
       fastMode: serviceTier === 'fast' ? true : undefined,
       ...(approvalPolicy ? { cycleMode: approvalPolicy } : {}),
+      ...(approvalReviewer ? { approvalReviewer } : {}),
     },
     model,
     contextWindow,

@@ -11,6 +11,7 @@ import {
   deriveContextWindow,
   extractWorktreeBasename,
   isRecord,
+  parseContextWindowOverride,
   resolveColorLevel,
   round2,
 } from './shared.js';
@@ -104,12 +105,15 @@ export function parseGrokPayload(
     turnStartedAtMs !== undefined ? Math.max(0, now - turnStartedAtMs) : undefined;
 
   // Context window: live window uses `context_tokens`
+  const cwEnv = parseContextWindowOverride(options?.env);
   const contextWindow = deriveContextWindow({
     usedTokens: asNumber(cwRaw?.context_tokens),
     maxTokens: asNumber(cwRaw?.context_window_size),
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
     usableThreshold: asNumber(cwRaw?.auto_compact_threshold_percent),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: cwEnv.fallback,
   });
 
   // Cumulative session token counters
@@ -193,7 +197,8 @@ export function parseGrokPayload(
 
   // Workspace & VCS
   const cwd = asString(workspaceRaw?.current_dir) ?? asString(root.cwd) ?? '';
-  const projectDir = asString(workspaceRaw?.repo_root) ?? asString(worktreeRaw?.main_worktree_root);
+  const repoRoot = asString(workspaceRaw?.repo_root) ?? asString(worktreeRaw?.main_worktree_root);
+  const projectDir = asString(workspaceRaw?.project_dir) ?? repoRoot;
 
   const repoRaw = workspaceRaw && isRecord(workspaceRaw.repo) ? workspaceRaw.repo : undefined;
   const remoteHost = asString(repoRaw?.host);
@@ -217,6 +222,8 @@ export function parseGrokPayload(
         }
       : undefined;
 
+  const promptId = asString(root.prompt_id);
+
   return {
     harness: {
       id: 'grok',
@@ -226,6 +233,7 @@ export function parseGrokPayload(
     session: {
       id: asString(root.session_id),
       name: asString(root.session_name),
+      ...(promptId ? { promptId } : {}),
       effort: effortLevel,
       durationMs: asNumber(costRaw?.total_duration_ms),
       ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
@@ -241,6 +249,7 @@ export function parseGrokPayload(
     workspace: {
       cwd,
       projectDir,
+      ...(repoRoot ? { repoRoot } : {}),
     },
     vcs,
     terminal: {

@@ -16,6 +16,7 @@ import {
   deriveContextWindow,
   detectModelFamily,
   isRecord,
+  parseContextWindowOverride,
   resolveColorLevel,
   type ModelFamily,
 } from './shared.js';
@@ -330,11 +331,14 @@ export function parseAgyPayload(
     }
   }
 
+  const cwEnv = parseContextWindowOverride(options?.env);
   const contextWindow = deriveContextWindow({
     usedTokens,
     maxTokens,
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: cwEnv.fallback,
   });
 
   // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
@@ -397,6 +401,7 @@ export function parseAgyPayload(
   // Quota map with active model-family scoring (claude / gpt / gemini) + credits + banked_resets
   const activeFamily = detectModelFamily([modelId, modelDisplayName].filter(Boolean).join(' '));
   const extra: Record<string, QuotaBucket> = {};
+  const modelQuotas: Record<string, QuotaBucket> = {};
   const sessionCandidates: ParsedAgyQuotaEntry[] = [];
   const weeklyCandidates: ParsedAgyQuotaEntry[] = [];
   const otherCandidates: ParsedAgyQuotaEntry[] = [];
@@ -404,6 +409,9 @@ export function parseAgyPayload(
 
   if (quotaRaw) {
     for (const [key, entryRaw] of Object.entries(quotaRaw)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
       const parsed = parseAgyQuotaEntry(key, entryRaw, now);
       if (!parsed) {
         continue;
@@ -415,10 +423,13 @@ export function parseAgyPayload(
       if (parsed.kind === 'credits') {
         creditCandidates.push(parsed);
       } else if (parsed.kind === 'session' && parsed.bucket) {
+        modelQuotas[key] = parsed.bucket;
         sessionCandidates.push(parsed);
       } else if (parsed.kind === 'weekly' && parsed.bucket) {
+        modelQuotas[key] = parsed.bucket;
         weeklyCandidates.push(parsed);
       } else if (parsed.bucket) {
+        modelQuotas[key] = parsed.bucket;
         otherCandidates.push(parsed);
       }
     }
@@ -455,12 +466,14 @@ export function parseAgyPayload(
   }
 
   const hasExtra = Object.keys(extra).length > 0;
+  const hasModelQuotas = Object.keys(modelQuotas).length > 0;
   const quotas =
-    fiveHour || weekly || hasExtra || credits || bankedResets
+    fiveHour || weekly || hasExtra || hasModelQuotas || credits || bankedResets
       ? {
           ...(fiveHour ? { fiveHour } : {}),
           ...(weekly ? { weekly } : {}),
           ...(hasExtra ? { extra } : {}),
+          ...(hasModelQuotas ? { modelQuotas } : {}),
           ...(bankedResets ? { bankedResets } : {}),
           ...(credits ? { credits } : {}),
         }
@@ -515,9 +528,11 @@ export function parseAgyPayload(
 
   // VCS
   const vcsTypeRaw = asString(vcsRaw?.type)?.toLowerCase();
+  const vcsType: 'git' | 'jj' | 'hg' =
+    vcsTypeRaw === 'jj' ? 'jj' : vcsTypeRaw === 'hg' ? 'hg' : 'git';
   const vcs = vcsRaw
     ? {
-        type: (vcsTypeRaw === 'jj' ? 'jj' : 'git') as 'git' | 'jj',
+        type: vcsType,
         branch: asString(vcsRaw.branch),
         worktree: asString(vcsRaw.client),
         dirty: asBoolean(vcsRaw.dirty),
