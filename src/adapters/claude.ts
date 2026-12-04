@@ -5,7 +5,7 @@ import type {
   PromptCacheMissCause,
   QuotaBucket,
 } from '../core/types.js';
-import { detectLiveTerminalWidth } from '../render/width.js';
+import { getTerminalWidth, probeTmuxPaneWidth } from '../render/width.js';
 import {
   asBoolean,
   asNumber,
@@ -42,7 +42,11 @@ export function applyClaudeChromeMargin(detectedWidth: number): number {
   );
 }
 
-export type ClaudeParseOptions = AdapterParseOptions;
+export interface ClaudeParseOptions extends AdapterParseOptions {
+  /** Optional width-probe overrides for deterministic unit testing. */
+  probeTmuxPane?: () => number | undefined;
+  detectWidth?: (fallback?: number) => number;
+}
 
 const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -582,6 +586,68 @@ export function parseClaudePayload(
   const thinkingEnabled = asBoolean(thinkingRaw?.enabled);
   const exceeds200k = asBoolean(root.exceeds_200k_tokens);
 
+  let terminalWidth: number;
+  if (options?.terminalWidth !== undefined) {
+    terminalWidth = options.terminalWidth;
+  } else {
+    const env = options?.env ?? process.env;
+    const colsEnvRaw = env.COLUMNS?.trim();
+    const parsedColsEnv =
+      colsEnvRaw && /^\d+$/.test(colsEnvRaw) ? Number.parseInt(colsEnvRaw, 10) : undefined;
+    const envCols =
+      parsedColsEnv !== undefined &&
+      Number.isFinite(parsedColsEnv) &&
+      parsedColsEnv > 0 &&
+      parsedColsEnv <= 10000
+        ? parsedColsEnv
+        : undefined;
+
+    const inTmux = Boolean(env.TMUX?.trim() && env.TMUX_PANE?.trim());
+    const isClaudeSubprocess = env.CLAUDE_CODE_CHILD_SESSION === '1' || env.CLAUDECODE === '1';
+
+    // Tmux width disambiguation:
+    // Claude Code spawns statusLine commands with `detached: true` (no `/dev/tty`) and
+    // unconditionally injects `COLUMNS=String(process.stdout.columns)`. Inside tmux, before
+    // the first SIGWINCH or right after unzooming, `COLUMNS` can be stale (`80`, `<= 40` in
+    // unvisited split panes, or stale zoomed width `> pane_width`). Prefer the live tmux pane
+    // width in those cases so first render fits cleanly without requiring zoom/unzoom.
+    const rawTmuxWidth = inTmux
+      ? options?.probeTmuxPane
+        ? options.probeTmuxPane()
+        : probeTmuxPaneWidth(env)
+      : undefined;
+    const tmuxWidth =
+      typeof rawTmuxWidth === 'number' &&
+      Number.isFinite(rawTmuxWidth) &&
+      rawTmuxWidth > 0 &&
+      rawTmuxWidth <= 10000
+        ? Math.floor(rawTmuxWidth)
+        : undefined;
+
+    let rawWidth: number;
+    if (envCols === undefined) {
+      rawWidth =
+        tmuxWidth ??
+        (options?.detectWidth
+          ? options.detectWidth(120)
+          : options?.env !== undefined && options.env !== process.env
+            ? getTerminalWidth(120, env, { probeTty: false })
+            : getTerminalWidth(120, process.env, { probeTty: true, skipTmuxProbe: inTmux }));
+    } else if (
+      tmuxWidth !== undefined &&
+      (isClaudeSubprocess ||
+        (envCols === 80 && tmuxWidth !== 80) ||
+        (envCols <= 40 && tmuxWidth > envCols) ||
+        envCols > tmuxWidth)
+    ) {
+      rawWidth = tmuxWidth;
+    } else {
+      rawWidth = envCols;
+    }
+
+    terminalWidth = applyClaudeChromeMargin(rawWidth);
+  }
+
   return {
     harness: {
       id: 'claude',
@@ -617,10 +683,7 @@ export function parseClaudePayload(
     },
     vcs,
     terminal: {
-      width:
-        options?.terminalWidth !== undefined
-          ? options.terminalWidth
-          : applyClaudeChromeMargin(detectLiveTerminalWidth(120)),
+      width: terminalWidth,
       colorLevel: resolveColorLevel(options?.colorLevel, options?.env),
     },
     rawPayload: payload,

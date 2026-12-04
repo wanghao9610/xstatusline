@@ -9,6 +9,11 @@ import {
   computeAgyHorizontalInset,
   parseAgyPayload,
 } from '../src/adapters/agy.js';
+import {
+  CLAUDE_FOOTER_CHROME_MARGIN,
+  applyClaudeChromeMargin,
+  parseClaudePayload,
+} from '../src/adapters/claude.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
 import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
@@ -216,6 +221,162 @@ describe('AGY chrome margin & tmux width guard (src/adapters/agy.ts)', () => {
     const narrow40 = parseAgyPayload({ cwd: '/repo', terminal_width: 40 }, { env: {} });
     expect(narrow40.terminal.width).toBe(40);
     expect(narrow40.terminal.insetLeft).toBeUndefined();
+  });
+});
+
+describe('Claude chrome margin & tmux width guard (src/adapters/claude.ts)', () => {
+  it('guards stale tmux COLUMNS across pre-SIGWINCH, unvisited split panes, and unzoom while honoring explicit overrides', () => {
+    expect(CLAUDE_FOOTER_CHROME_MARGIN).toBe(5);
+    expect(applyClaudeChromeMargin(128)).toBe(123);
+
+    const tmuxEnv = { TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%4' };
+    const claudeChildTmuxEnv = {
+      ...tmuxEnv,
+      CLAUDECODE: '1',
+      CLAUDE_CODE_CHILD_SESSION: '1',
+    };
+
+    // 1. Explicit options.terminalWidth is preserved verbatim without chrome deduction or tmux probing
+    let probed = false;
+    const explicit = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      {
+        terminalWidth: 100,
+        env: { ...claudeChildTmuxEnv, COLUMNS: '80' },
+        probeTmuxPane: () => {
+          probed = true;
+          return 128;
+        },
+      },
+    );
+    expect(explicit.terminal.width).toBe(100);
+    expect(probed).toBe(false);
+
+    // 2. Claude Code statusLine subprocess in tmux (`CLAUDE_CODE_CHILD_SESSION=1`):
+    //    always prefers live tmux pane width over Claude's injected COLUMNS snapshot
+    const stale80 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '80' }, probeTmuxPane: () => 128 },
+    );
+    expect(stale80.terminal.width).toBe(123);
+
+    const staleSplit40 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '40' }, probeTmuxPane: () => 128 },
+    );
+    expect(staleSplit40.terminal.width).toBe(123);
+
+    const staleZoomed255 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '255' }, probeTmuxPane: () => 128 },
+    );
+    expect(staleZoomed255.terminal.width).toBe(123);
+
+    const staleResized96 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '96' }, probeTmuxPane: () => 140 },
+    );
+    expect(staleResized96.terminal.width).toBe(135);
+
+    // Older Claude Code versions that only set CLAUDECODE=1 (without CLAUDE_CODE_CHILD_SESSION=1)
+    const legacyClaudeSubprocess = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, CLAUDECODE: '1', COLUMNS: '96' }, probeTmuxPane: () => 140 },
+    );
+    expect(legacyClaudeSubprocess.terminal.width).toBe(135);
+
+    // skipTmuxProbe prevents redundant tmux probes when falling back to controlling/ancestor TTY
+    let skipProbeCalls = 0;
+    expect(
+      probeLiveTerminalWidth({
+        platform: 'darwin',
+        skipTmuxProbe: true,
+        probeTmuxPane: () => {
+          skipProbeCalls += 1;
+          return 128;
+        },
+        probeControllingTty: () => 118,
+      }),
+    ).toBe(118);
+    expect(skipProbeCalls).toBe(0);
+
+    // 3. In tmux without CLAUDE_CODE_CHILD_SESSION: guards stale 80, <=40 split default, and oversize > pane
+    const nonChildStale80 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, COLUMNS: '80' }, probeTmuxPane: () => 128 },
+    );
+    expect(nonChildStale80.terminal.width).toBe(123);
+
+    const nonChildStale39 = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, COLUMNS: '39' }, probeTmuxPane: () => 126 },
+    );
+    expect(nonChildStale39.terminal.width).toBe(121);
+
+    const nonChildOversize = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, COLUMNS: '255' }, probeTmuxPane: () => 128 },
+    );
+    expect(nonChildOversize.terminal.width).toBe(123);
+
+    // Explicit narrower non-stale COLUMNS inside tmux is respected (e.g. COLUMNS=108 in 128-col pane)
+    const explicitColsInTmux = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, COLUMNS: '108' }, probeTmuxPane: () => 128 },
+    );
+    expect(explicitColsInTmux.terminal.width).toBe(103);
+
+    // 4. Missing or invalid COLUMNS inside tmux uses tmux pane width ahead of detectWidth / stderr.columns
+    const missingColsInTmux = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: tmuxEnv, probeTmuxPane: () => 128, detectWidth: () => 80 },
+    );
+    expect(missingColsInTmux.terminal.width).toBe(123);
+
+    const invalidColsInTmux = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...tmuxEnv, COLUMNS: '0' }, probeTmuxPane: () => 128, detectWidth: () => 80 },
+    );
+    expect(invalidColsInTmux.terminal.width).toBe(123);
+
+    // 5. Failed tmux probe falls back cleanly to COLUMNS (when valid) or detectWidth / 120 default
+    const tmuxFailedWithCols = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '112' }, probeTmuxPane: () => undefined },
+    );
+    expect(tmuxFailedWithCols.terminal.width).toBe(107);
+
+    const tmuxFailedNoCols = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: tmuxEnv, probeTmuxPane: () => undefined, detectWidth: () => 136 },
+    );
+    expect(tmuxFailedNoCols.terminal.width).toBe(131);
+
+    // 6. Non-tmux custom env respects COLUMNS and deterministic 120 fallback without probing host TTY
+    const nonTmuxCols = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { COLUMNS: '108' } },
+    );
+    expect(nonTmuxCols.terminal.width).toBe(103);
+
+    const nonTmuxEmpty = parseClaudePayload({ model: { display_name: 'Opus 5.5' } }, { env: {} });
+    expect(nonTmuxEmpty.terminal.width).toBe(115);
+
+    // 7. Narrow panes preserve safe 40-col floor
+    const narrow = parseClaudePayload(
+      { model: { display_name: 'Opus 5.5' } },
+      { env: { ...claudeChildTmuxEnv, COLUMNS: '42' }, probeTmuxPane: () => 42 },
+    );
+    expect(narrow.terminal.width).toBe(40);
+
+    // 8. Invalid probeTmuxPane return values (0, negative, NaN, >10000) are ignored cleanly
+    for (const badWidth of [0, -10, Number.NaN, 15_000]) {
+      const fallbackToCols = parseClaudePayload(
+        { model: { display_name: 'Opus 5.5' } },
+        { env: { ...claudeChildTmuxEnv, COLUMNS: '120' }, probeTmuxPane: () => badWidth },
+      );
+      expect(fallbackToCols.terminal.width).toBe(115);
+    }
   });
 });
 

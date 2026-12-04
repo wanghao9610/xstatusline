@@ -1093,16 +1093,29 @@ describe('Width utilities, OSC 8 stripping, live TTY probing & Claude chrome mar
     expect(explicit.terminal.width).toBe(100);
 
     // Auto-detected width via COLUMNS deducts Claude footer chrome margin
-    const prevColumns = process.env.COLUMNS;
+    // (isolate ambient tmux/Claude env vars so this test is deterministic inside narrow panes or Claude Code)
+    const prevEnv = {
+      COLUMNS: process.env.COLUMNS,
+      TMUX: process.env.TMUX,
+      TMUX_PANE: process.env.TMUX_PANE,
+      CLAUDECODE: process.env.CLAUDECODE,
+      CLAUDE_CODE_CHILD_SESSION: process.env.CLAUDE_CODE_CHILD_SESSION,
+    };
     try {
+      delete process.env.TMUX;
+      delete process.env.TMUX_PANE;
+      delete process.env.CLAUDECODE;
+      delete process.env.CLAUDE_CODE_CHILD_SESSION;
       process.env.COLUMNS = '108';
       const auto = claudeAdapter.parse({ model: { display_name: 'Opus' } });
       expect(auto.terminal.width).toBe(103);
     } finally {
-      if (prevColumns === undefined) {
-        delete process.env.COLUMNS;
-      } else {
-        process.env.COLUMNS = prevColumns;
+      for (const [key, val] of Object.entries(prevEnv)) {
+        if (val === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = val;
+        }
       }
     }
   });

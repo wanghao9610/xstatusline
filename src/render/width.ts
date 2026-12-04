@@ -21,7 +21,7 @@ const SGR_RESET_REGEX = /^\u001B\[0?m$/;
 const SAFE_TTY_NAME_REGEX = /^(?:\/dev\/)?[A-Za-z0-9/_-]+$/;
 const SAFE_TMUX_PANE_REGEX = /^%[0-9]+$/;
 const MAX_TTY_PROBE_HOPS = 5;
-const TTY_PROBE_TIMEOUT_MS = 120;
+const TTY_PROBE_TIMEOUT_MS = 250;
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
@@ -253,6 +253,8 @@ export interface ProbeLiveTerminalWidthOptions {
   startPpid?: number;
   maxHops?: number;
   env?: NodeJS.ProcessEnv;
+  /** Skip tmux pane probing (e.g. when caller already probed tmux and it returned undefined). */
+  skipTmuxProbe?: boolean;
   /** Injectable hooks for deterministic unit testing. */
   probeTmuxPane?: () => number | undefined;
   probeControllingTty?: () => number | undefined;
@@ -267,6 +269,8 @@ export interface GetTerminalWidthOptions {
    * and `true` when reading live `process.env`.
    */
   probeTty?: boolean;
+  /** Skip tmux pane probing inside `probeLiveTerminalWidth` to avoid redundant subprocess spawns. */
+  skipTmuxProbe?: boolean;
 }
 
 /**
@@ -286,7 +290,7 @@ export function parseTmuxPaneWidthOutput(output: string): number | undefined {
 
 /**
  * Probe the active tmux pane width when running inside tmux (`TMUX` and `TMUX_PANE` env vars).
- * Fast (120ms timeout), testable via optional `execFn`, and never throws.
+ * Fast (250ms timeout), testable via optional `execFn`, and never throws.
  */
 export function probeTmuxPaneWidth(
   env: NodeJS.ProcessEnv = process.env,
@@ -298,10 +302,15 @@ export function probeTmuxPaneWidth(
     return undefined;
   }
   try {
+    const execEnv =
+      env === process.env || env.PATH !== undefined
+        ? env
+        : { ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}), ...env };
     const out = execFn
       ? execFn(paneId)
       : execFileSync('tmux', ['display-message', '-p', '-t', paneId, '#{pane_width}'], {
           encoding: 'utf8',
+          env: execEnv,
           timeout: TTY_PROBE_TIMEOUT_MS,
           stdio: ['ignore', 'pipe', 'ignore'],
         });
@@ -438,14 +447,17 @@ export function probeLiveTerminalWidth(
     return undefined;
   }
 
-  const probeTmux = options.probeTmuxPane ?? (() => probeTmuxPaneWidth(options.env ?? process.env));
-  try {
-    const tmuxCols = probeTmux();
-    if (typeof tmuxCols === 'number' && Number.isFinite(tmuxCols) && tmuxCols > 0) {
-      return Math.floor(tmuxCols);
+  if (!options.skipTmuxProbe) {
+    const probeTmux =
+      options.probeTmuxPane ?? (() => probeTmuxPaneWidth(options.env ?? process.env));
+    try {
+      const tmuxCols = probeTmux();
+      if (typeof tmuxCols === 'number' && Number.isFinite(tmuxCols) && tmuxCols > 0) {
+        return Math.floor(tmuxCols);
+      }
+    } catch {
+      // fall through to controlling TTY lookup
     }
-  } catch {
-    // fall through to controlling TTY lookup
   }
 
   const probeControllingTty = options.probeControllingTty ?? defaultProbeControllingTty;
@@ -536,7 +548,10 @@ export function getTerminalWidth(
   }
   const shouldProbe = options?.probeTty ?? isLiveEnv;
   if (shouldProbe) {
-    const probed = probeLiveTerminalWidth({ env });
+    const probed = probeLiveTerminalWidth({
+      env,
+      ...(options?.skipTmuxProbe ? { skipTmuxProbe: true } : {}),
+    });
     if (probed !== undefined) {
       return probed;
     }
