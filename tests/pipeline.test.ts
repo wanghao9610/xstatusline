@@ -1201,4 +1201,738 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       writeSpy.mockRestore();
     }
   });
+
+  it('hydrates missing Turn-0 Claude rate-limit-5h/weekly from claude-usage when startup cache is cold and persists to startup cache', async () => {
+    const tmpRoot = createTempDir('xsl-turn0-claude-usage-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const claudeConfigDir = path.join(tmpRoot, 'claude-cfg');
+    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
+
+    const now = 1_796_391_200_000;
+    const creds = {
+      accessToken: 'turn0-access-token',
+      refreshToken: 'turn0-refresh-token',
+    };
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: creds }),
+      'utf8',
+    );
+    const profileHash = getClaudeProfileHash({ claudeConfigDir });
+    const loginFingerprint = computeLoginFingerprint(creds);
+    fs.writeFileSync(
+      path.join(cacheDir, 'claude-usage', `usage-${profileHash}.json`),
+      JSON.stringify({
+        fetchedAt: now - 15_000,
+        loginFingerprint,
+        data: {
+          fiveHour: {
+            label: '5h',
+            usedPercent: 14,
+            remainingPercent: 86,
+            resetsAt: now + 3 * 3_600_000,
+            windowSeconds: 18_000,
+          },
+          weekly: {
+            label: '7d',
+            usedPercent: 27,
+            remainingPercent: 73,
+            resetsAt: now + 5 * 86_400_000,
+            windowSeconds: 604_800,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const cfg = createDefaultConfig();
+    cfg.lines = [
+      [
+        { id: '1', type: 'model' },
+        { id: '2', type: 'flex-separator' },
+        { id: '3', type: 'cwd', format: 'basename' },
+        { id: '4', type: 'flex-separator' },
+        { id: '5', type: 'rate-limit-5h', showReset: true },
+        { id: '6', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+
+    // Turn-0 Claude payload: no `rate_limits` and no existing `transcript_path`
+    const turn0Payload = {
+      session_id: 'sess-turn0-claude',
+      transcript_path: path.join(tmpRoot, 'nonexistent-transcript.jsonl'),
+      cwd: path.join(tmpRoot, 'STAR'),
+      output_style: { name: 'concise' },
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      effort: { level: 'xhigh' },
+      context_window: {
+        context_window_size: 1_000_000,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        used_percentage: 0,
+      },
+    };
+
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Cold startup cache -> pipeline triggers claude-usage enricher and hydrates both 5h & 7d on frame 1!
+    const first = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: cfg,
+      cacheDir,
+      env: isolatedEnv,
+      terminalWidth: 123,
+      now,
+    });
+    expect(first.status.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(first.status.quotas?.weekly?.usedPercent).toBe(27);
+    expect(first.plain).toContain('5h 14%');
+    expect(first.plain).toContain('7d 27%');
+
+    // 2. Startup cache was persisted; removing claude-usage cache still hydrates Turn-0 from startup cache!
+    fs.rmSync(path.join(cacheDir, 'claude-usage'), { recursive: true, force: true });
+    const second = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: cfg,
+      cacheDir,
+      env: isolatedEnv,
+      terminalWidth: 123,
+      now: now + 30_000,
+    });
+    expect(second.status.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(second.status.quotas?.weekly?.usedPercent).toBe(27);
+    expect(second.plain).toContain('5h 14%');
+    expect(second.plain).toContain('7d 27%');
+
+    // 3. When rate-limit widgets are absent, claude-usage is strictly gated off even on Turn-0
+    const noQuotaCfg = createDefaultConfig();
+    noQuotaCfg.lines = [[{ id: '1', type: 'model' }]];
+    const third = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: noQuotaCfg,
+      cacheDir: createTempDir('xsl-turn0-empty-cache-'),
+      env: isolatedEnv,
+      terminalWidth: 123,
+      now,
+    });
+    expect(third.status.quotas).toBeUndefined();
+
+    // 4. Programmatic options.env.XDG_CACHE_HOME (without explicit cacheDir) isolates BOTH
+    //    claude-usage and startup-cache into options.env.XDG_CACHE_HOME with zero host cache leak
+    const hostXdg = createTempDir('xsl-host-xdg-');
+    const optXdg = createTempDir('xsl-opt-xdg-');
+    const optUsageDir = path.join(optXdg, 'xstatusline', 'claude-usage');
+    fs.mkdirSync(optUsageDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(optUsageDir, `usage-${profileHash}.json`),
+      JSON.stringify({
+        fetchedAt: now - 10_000,
+        loginFingerprint,
+        data: {
+          fiveHour: {
+            label: '5h',
+            usedPercent: 19,
+            remainingPercent: 81,
+            resetsAt: now + 3 * 3_600_000,
+            windowSeconds: 18_000,
+          },
+          weekly: {
+            label: '7d',
+            usedPercent: 31,
+            remainingPercent: 69,
+            resetsAt: now + 5 * 86_400_000,
+            windowSeconds: 604_800,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const prevHostXdg = process.env.XDG_CACHE_HOME;
+    try {
+      process.env.XDG_CACHE_HOME = hostXdg;
+      const envScoped = await runPipeline(turn0Payload, {
+        harness: 'claude',
+        config: cfg,
+        env: {
+          ...isolatedEnv,
+          XDG_CACHE_HOME: optXdg,
+        },
+        terminalWidth: 123,
+        now,
+      });
+      expect(envScoped.status.quotas?.fiveHour?.usedPercent).toBe(19);
+      expect(envScoped.status.quotas?.weekly?.usedPercent).toBe(31);
+
+      // Startup cache was written under optXdg/xstatusline and NEVER leaked to hostXdg
+      const optFiles = fs.readdirSync(path.join(optXdg, 'xstatusline'));
+      expect(optFiles.some((f) => f.startsWith('startup-') && f.endsWith('.json'))).toBe(true);
+      expect(fs.existsSync(path.join(hostXdg, 'xstatusline'))).toBe(false);
+    } finally {
+      if (prevHostXdg === undefined) {
+        delete process.env.XDG_CACHE_HOME;
+      } else {
+        process.env.XDG_CACHE_HOME = prevHostXdg;
+      }
+    }
+  });
+
+  it('hits email-scoped warm startup cache on Turn-0 when account or Claude settings widgets are active without breaking usablePercent after transcript enrichment', async () => {
+    const tmpRoot = createTempDir('xsl-turn0-account-scope-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const aliceConfigDir = path.join(tmpRoot, 'claude-alice');
+    const bobConfigDir = path.join(tmpRoot, 'claude-bob');
+    const projectDir = path.join(tmpRoot, 'project');
+    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(aliceConfigDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(bobConfigDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true, mode: 0o700 });
+
+    const now = 1_796_400_000_000;
+
+    // Seed Alice's local .claude.json email, credentials, and claude-usage cache
+    fs.writeFileSync(
+      path.join(aliceConfigDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'alice@example.com' } }),
+      'utf8',
+    );
+    const aliceCreds = { accessToken: 'alice-access', refreshToken: 'alice-refresh' };
+    fs.writeFileSync(
+      path.join(aliceConfigDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: aliceCreds }),
+      'utf8',
+    );
+    const aliceProfileHash = getClaudeProfileHash({ claudeConfigDir: aliceConfigDir });
+    const aliceFingerprint = computeLoginFingerprint(aliceCreds);
+    const aliceUsagePath = path.join(cacheDir, 'claude-usage', `usage-${aliceProfileHash}.json`);
+    const writeUsageFile = (
+      filePath: string,
+      loginFingerprint: string,
+      fiveHourPct: number,
+      weeklyPct: number,
+    ): void => {
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          fetchedAt: now - 10_000,
+          loginFingerprint,
+          data: {
+            fiveHour: {
+              label: '5h',
+              usedPercent: fiveHourPct,
+              remainingPercent: 100 - fiveHourPct,
+              resetsAt: now + 3 * 3_600_000,
+              windowSeconds: 18_000,
+            },
+            weekly: {
+              label: '7d',
+              usedPercent: weeklyPct,
+              remainingPercent: 100 - weeklyPct,
+              resetsAt: now + 5 * 86_400_000,
+              windowSeconds: 604_800,
+            },
+          },
+        }),
+        'utf8',
+      );
+    };
+    writeUsageFile(aliceUsagePath, aliceFingerprint, 14, 27);
+
+    const accountQuotaCfg = createDefaultConfig();
+    accountQuotaCfg.lines = [
+      [
+        { id: '1', type: 'model' },
+        { id: '2', type: 'account', showEmail: true },
+        { id: '3', type: 'rate-limit-5h', showReset: true },
+        { id: '4', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+
+    const turn0Payload = {
+      session_id: 'sess-turn0-account',
+      transcript_path: path.join(tmpRoot, 'nonexistent-transcript.jsonl'),
+      cwd: projectDir,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      context_window: {
+        context_window_size: 200_000,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        used_percentage: 0,
+      },
+    };
+
+    const aliceEnv: NodeJS.ProcessEnv = {
+      CLAUDE_CONFIG_DIR: aliceConfigDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Cold startup cache with `account` + `rate-limit-5h`/`weekly` triggers claude-usage
+    //    and persists quotas ONLY under Alice's email-scoped key (not unscoped `quotas`).
+    const first = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: accountQuotaCfg,
+      cacheDir,
+      env: aliceEnv,
+      terminalWidth: 140,
+      now,
+    });
+    expect(first.status.harness.accountEmail).toBe('alice@example.com');
+    expect(first.status.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(first.status.quotas?.weekly?.usedPercent).toBe(27);
+    expect(first.plain).toContain('alice@example.com');
+    expect(first.plain).toContain('5h 14%');
+    expect(first.plain).toContain('7d 27%');
+
+    const startupFiles = fs
+      .readdirSync(cacheDir)
+      .filter((f) => f.startsWith('startup-') && f.endsWith('.json'));
+    expect(startupFiles).toHaveLength(1);
+    const startupEnvelope = JSON.parse(
+      fs.readFileSync(path.join(cacheDir, startupFiles[0]!), 'utf8'),
+    ) as {
+      value: {
+        quotas?: unknown;
+        quotasByScope?: Record<string, { fiveHour?: { usedPercent: number } }>;
+      };
+    };
+    expect(startupEnvelope.value.quotas).toBeUndefined();
+    const scopedKeys = Object.keys(startupEnvelope.value.quotasByScope ?? {});
+    expect(scopedKeys).toHaveLength(1);
+    expect(scopedKeys[0]).toMatch(/^default:[0-9a-f]{8}$/);
+
+    // 2. Overwrite claude-usage cache with sentinel values (88%/99%).
+    //    On Turn-0 frame 2, `peekStartupCacheQuotas` MUST resolve Alice's email-scoped key,
+    //    hit the warm startup cache, and SKIP `enrichClaudeUsage` (preserving 14%/27%, NOT 88%/99%!).
+    writeUsageFile(aliceUsagePath, aliceFingerprint, 88, 99);
+    const second = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: accountQuotaCfg,
+      cacheDir,
+      env: aliceEnv,
+      terminalWidth: 140,
+      now: now + 30_000,
+    });
+    expect(second.status.harness.accountEmail).toBe('alice@example.com');
+    expect(second.status.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(second.status.quotas?.weekly?.usedPercent).toBe(27);
+    expect(second.plain).toContain('alice@example.com');
+    expect(second.plain).toContain('5h 14%');
+    expect(second.plain).toContain('7d 27%');
+
+    // 3. Different account (Bob via separate CLAUDE_CONFIG_DIR) sharing the same cacheDir
+    //    MUST NOT falsely hit Alice's warm startup cache; it triggers enrichClaudeUsage for Bob.
+    fs.writeFileSync(
+      path.join(bobConfigDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'bob@example.com' } }),
+      'utf8',
+    );
+    const bobCreds = { accessToken: 'bob-access', refreshToken: 'bob-refresh' };
+    fs.writeFileSync(
+      path.join(bobConfigDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: bobCreds }),
+      'utf8',
+    );
+    const bobProfileHash = getClaudeProfileHash({ claudeConfigDir: bobConfigDir });
+    const bobFingerprint = computeLoginFingerprint(bobCreds);
+    writeUsageFile(
+      path.join(cacheDir, 'claude-usage', `usage-${bobProfileHash}.json`),
+      bobFingerprint,
+      41,
+      52,
+    );
+
+    const bobRes = await runPipeline(turn0Payload, {
+      harness: 'claude',
+      config: accountQuotaCfg,
+      cacheDir,
+      env: { CLAUDE_CONFIG_DIR: bobConfigDir, XSTATUSLINE_NO_NETWORK: '1' },
+      terminalWidth: 140,
+      now: now + 35_000,
+    });
+    expect(bobRes.status.harness.accountEmail).toBe('bob@example.com');
+    expect(bobRes.status.quotas?.fiveHour?.usedPercent).toBe(41);
+    expect(bobRes.status.quotas?.weekly?.usedPercent).toBe(52);
+
+    // 4. Respects `options.env.HOME` (without CLAUDE_CONFIG_DIR or explicit cacheDir) and skips
+    //    enrichClaudeUsage completely on warm Turn-0 (zero fetch calls, no claude-usage dir created).
+    const fakeHome = path.join(tmpRoot, 'fake-home');
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(fakeHome, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'home-user@example.com' } }),
+      'utf8',
+    );
+    const homeLivePayload = {
+      ...turn0Payload,
+      rate_limits: {
+        five_hour: { used_percentage: 22, resets_at: Math.floor((now + 3 * 3_600_000) / 1000) },
+        seven_day: { used_percentage: 33, resets_at: Math.floor((now + 5 * 86_400_000) / 1000) },
+      },
+    };
+    const homeWarmSeed = await runPipeline(homeLivePayload, {
+      harness: 'claude',
+      config: accountQuotaCfg,
+      env: { HOME: fakeHome, XSTATUSLINE_NO_NETWORK: '1' },
+      terminalWidth: 140,
+      now,
+    });
+    expect(homeWarmSeed.status.harness.accountEmail).toBe('home-user@example.com');
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected network fetch on warm startup cache hit'));
+    try {
+      const homeTurn0 = await runPipeline(turn0Payload, {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        env: { HOME: fakeHome },
+        terminalWidth: 140,
+        now: now + 20_000,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(fakeHome, '.cache', 'xstatusline', 'claude-usage'))).toBe(
+        false,
+      );
+      expect(homeTurn0.status.harness.accountEmail).toBe('home-user@example.com');
+      expect(homeTurn0.status.quotas?.fiveHour?.usedPercent).toBe(22);
+      expect(homeTurn0.status.quotas?.weekly?.usedPercent).toBe(33);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 5. Non-`account` Claude settings widget (`context-usable`) + `rate-limit-5h`/`weekly`:
+    //    hits Alice's warm email-scoped startup cache (skips sentinel 88%/99% claude-usage) AND
+    //    still computes `contextWindow.usablePercent` AFTER `enrichTranscript` (100% usable ratio
+    //    when `autoCompactEnabled: false` -> 40%, not default 80% threshold -> 50%).
+    fs.writeFileSync(
+      path.join(projectDir, '.claude', 'settings.json'),
+      JSON.stringify({ autoCompactEnabled: false }),
+      'utf8',
+    );
+    const activeTranscriptPath = path.join(tmpRoot, 'active-transcript.jsonl');
+    fs.writeFileSync(
+      activeTranscriptPath,
+      `${JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(now + 35_000).toISOString(),
+        message: {
+          id: 'msg-usable-1',
+          role: 'assistant',
+          usage: {
+            input_tokens: 40_000,
+            cache_read_input_tokens: 40_000,
+            output_tokens: 1_000,
+          },
+        },
+      })}\n`,
+      'utf8',
+    );
+    // Keep transcript mtime recent relative to `now + 40_000` so `isClaudeTranscriptIdle` is false
+    const recentMtime = new Date(now + 35_000);
+    fs.utimesSync(activeTranscriptPath, recentMtime, recentMtime);
+
+    const usableQuotaCfg = createDefaultConfig();
+    usableQuotaCfg.lines = [
+      [
+        { id: '1', type: 'context-usable' },
+        { id: '2', type: 'rate-limit-5h' },
+        { id: '3', type: 'rate-limit-weekly' },
+      ],
+    ];
+    const transcriptContextPayload = {
+      session_id: 'sess-usable-check',
+      transcript_path: activeTranscriptPath,
+      cwd: projectDir,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      context_window: {
+        context_window_size: 200_000,
+      },
+    };
+    const usableRes = await runPipeline(transcriptContextPayload, {
+      harness: 'claude',
+      config: usableQuotaCfg,
+      cacheDir,
+      env: aliceEnv,
+      terminalWidth: 140,
+      now: now + 40_000,
+    });
+    expect(usableRes.status.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(usableRes.status.quotas?.weekly?.usedPercent).toBe(27);
+    expect(usableRes.status.contextWindow?.usedTokens).toBe(80_000);
+    expect(usableRes.status.contextWindow?.usedPercent).toBe(40);
+    expect(usableRes.status.contextWindow?.usablePercent).toBe(40);
+
+    // 6. `context-usable` ALSO honors `autoCompactEnabled: false` when `maxTokens` is omitted
+    //    from the payload and hydrated by `enrichStartupCache` (usablePercent = 40%, not 50%!).
+    const missingMaxTokensPayload = {
+      session_id: 'sess-usable-hydrated-max',
+      transcript_path: activeTranscriptPath,
+      cwd: projectDir,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      context_window: {},
+    };
+    const hydratedMaxUsableRes = await runPipeline(missingMaxTokensPayload, {
+      harness: 'claude',
+      config: usableQuotaCfg,
+      cacheDir,
+      env: aliceEnv,
+      terminalWidth: 140,
+      now: now + 45_000,
+    });
+    expect(hydratedMaxUsableRes.status.contextWindow?.maxTokens).toBe(200_000);
+    expect(hydratedMaxUsableRes.status.contextWindow?.usedPercent).toBe(40);
+    expect(hydratedMaxUsableRes.status.contextWindow?.usablePercent).toBe(40);
+  });
+
+  it('handles email-scoped partial expiry, quota-timer, tilde CLAUDE_CONFIG_DIR, malformed .claude.json, and isolated env cache alignment', async () => {
+    const tmpRoot = createTempDir('xsl-turn0-account-edge-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const tildeHome = path.join(tmpRoot, 'tilde-home');
+    const tildeClaudeDir = path.join(tildeHome, 'profiles', 'alice');
+    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(tildeClaudeDir, { recursive: true, mode: 0o700 });
+
+    const now = 1_796_450_000_000;
+    fs.writeFileSync(
+      path.join(tildeClaudeDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'tilde-alice@example.com' } }),
+      'utf8',
+    );
+    const tildeCreds = { accessToken: 'tilde-access', refreshToken: 'tilde-refresh' };
+    fs.writeFileSync(
+      path.join(tildeClaudeDir, '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: tildeCreds }),
+      'utf8',
+    );
+    const tildeProfileHash = getClaudeProfileHash({ claudeConfigDir: tildeClaudeDir });
+    const tildeFingerprint = computeLoginFingerprint(tildeCreds);
+    const tildeUsagePath = path.join(cacheDir, 'claude-usage', `usage-${tildeProfileHash}.json`);
+
+    const baseTurn0 = {
+      session_id: 'sess-edge-turn0',
+      transcript_path: path.join(tmpRoot, 'missing-transcript.jsonl'),
+      cwd: tmpRoot,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      context_window: {
+        context_window_size: 200_000,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        used_percentage: 0,
+      },
+    };
+
+    // 1. `CLAUDE_CONFIG_DIR` with leading `~` + `options.env.HOME` + `quota-timer` (`5h`/`weekly`) + `account`
+    const timerAccountCfg = createDefaultConfig();
+    timerAccountCfg.lines = [
+      [
+        { id: '1', type: 'account', showEmail: true },
+        { id: '2', type: 'quota-timer', window: '5h', metric: 'reset' },
+        { id: '3', type: 'quota-timer', window: 'weekly', metric: 'reset' },
+      ],
+    ];
+    const tildeEnv: NodeJS.ProcessEnv = {
+      HOME: tildeHome,
+      CLAUDE_CONFIG_DIR: '~/profiles/alice',
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // Seed email-scoped startup cache via live payload (5h expires in 30s, weekly in 5d)
+    await runPipeline(
+      {
+        ...baseTurn0,
+        rate_limits: {
+          five_hour: { used_percentage: 15, resets_at: Math.floor((now + 30_000) / 1000) },
+          seven_day: { used_percentage: 28, resets_at: Math.floor((now + 5 * 86_400_000) / 1000) },
+        },
+      },
+      {
+        harness: 'claude',
+        config: timerAccountCfg,
+        cacheDir,
+        env: tildeEnv,
+        terminalWidth: 140,
+        now,
+      },
+    );
+
+    // Write sentinel values to claude-usage; warm Turn-0 within 30s hits tilde-resolved email scope and skips claude-usage
+    fs.writeFileSync(
+      tildeUsagePath,
+      JSON.stringify({
+        fetchedAt: now,
+        loginFingerprint: tildeFingerprint,
+        data: {
+          fiveHour: {
+            label: '5h',
+            usedPercent: 77,
+            remainingPercent: 23,
+            resetsAt: now + 4 * 3_600_000,
+            windowSeconds: 18_000,
+          },
+          weekly: {
+            label: '7d',
+            usedPercent: 88,
+            remainingPercent: 12,
+            resetsAt: now + 5 * 86_400_000,
+            windowSeconds: 604_800,
+          },
+        },
+      }),
+      'utf8',
+    );
+    const warmTildeRes = await runPipeline(baseTurn0, {
+      harness: 'claude',
+      config: timerAccountCfg,
+      cacheDir,
+      env: tildeEnv,
+      terminalWidth: 140,
+      now: now + 10_000,
+    });
+    expect(warmTildeRes.status.harness.accountEmail).toBe('tilde-alice@example.com');
+    expect(warmTildeRes.status.quotas?.fiveHour?.usedPercent).toBe(15);
+    expect(warmTildeRes.status.quotas?.weekly?.usedPercent).toBe(28);
+
+    // 2. Partial email-scoped expiry (at now + 60s, 5h expired while weekly is still valid):
+    //    `peekStartupCacheQuotas` returns { hasFiveHour: false, hasWeekly: true }, triggering `enrichClaudeUsage`!
+    const refreshedPartialRes = await runPipeline(baseTurn0, {
+      harness: 'claude',
+      config: timerAccountCfg,
+      cacheDir,
+      env: tildeEnv,
+      terminalWidth: 140,
+      now: now + 60_000,
+    });
+    expect(refreshedPartialRes.status.quotas?.fiveHour?.usedPercent).toBe(77);
+    expect(refreshedPartialRes.status.quotas?.weekly?.usedPercent).toBe(88);
+
+    // 2b. Partial expiry when claude-usage is unavailable: hydrates ONLY unexpired weekly, NOT expired 5h
+    const offlineCacheDir = path.join(tmpRoot, 'cache-offline');
+    fs.mkdirSync(offlineCacheDir, { recursive: true, mode: 0o700 });
+    await runPipeline(
+      {
+        ...baseTurn0,
+        rate_limits: {
+          five_hour: { used_percentage: 16, resets_at: Math.floor((now + 20_000) / 1000) },
+          seven_day: { used_percentage: 29, resets_at: Math.floor((now + 5 * 86_400_000) / 1000) },
+        },
+      },
+      {
+        harness: 'claude',
+        config: timerAccountCfg,
+        cacheDir: offlineCacheDir,
+        env: tildeEnv,
+        terminalWidth: 140,
+        now,
+      },
+    );
+    const partialOfflineRes = await runPipeline(baseTurn0, {
+      harness: 'claude',
+      config: timerAccountCfg,
+      cacheDir: offlineCacheDir,
+      env: tildeEnv,
+      terminalWidth: 140,
+      now: now + 40_000,
+    });
+    expect(partialOfflineRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(partialOfflineRes.status.quotas?.weekly?.usedPercent).toBe(29);
+
+    // 3. Malformed `.claude.json` never throws, falls back to unscoped `'default'`, and is NOT read twice
+    const malformedDir = path.join(tmpRoot, 'malformed-claude');
+    fs.mkdirSync(malformedDir, { recursive: true, mode: 0o700 });
+    const malformedJsonPath = path.join(malformedDir, '.claude.json');
+    fs.writeFileSync(malformedJsonPath, '{ corrupt json', 'utf8');
+    const malformedCacheDir = path.join(tmpRoot, 'cache-malformed');
+    const accountQuotaCfg = createDefaultConfig();
+    accountQuotaCfg.lines = [
+      [
+        { id: '1', type: 'account', showEmail: true },
+        { id: '2', type: 'rate-limit-5h' },
+      ],
+    ];
+    await runPipeline(
+      {
+        ...baseTurn0,
+        rate_limits: {
+          five_hour: { used_percentage: 31, resets_at: Math.floor((now + 3_600_000) / 1000) },
+        },
+      },
+      {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        cacheDir: malformedCacheDir,
+        env: { CLAUDE_CONFIG_DIR: malformedDir, XSTATUSLINE_NO_NETWORK: '1' },
+        terminalWidth: 140,
+        now,
+      },
+    );
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      const malformedTurn0 = await runPipeline(baseTurn0, {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        cacheDir: malformedCacheDir,
+        env: { CLAUDE_CONFIG_DIR: malformedDir, XSTATUSLINE_NO_NETWORK: '1' },
+        terminalWidth: 140,
+        now: now + 10_000,
+      });
+      expect(malformedTurn0.status.harness.accountEmail).toBeUndefined();
+      expect(malformedTurn0.status.quotas?.fiveHour?.usedPercent).toBe(31);
+      const claudeJsonReads = readSpy.mock.calls.filter(
+        ([filePath]) => String(filePath) === malformedJsonPath,
+      );
+      expect(claudeJsonReads).toHaveLength(1);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 4. Whitespace-only `cacheDir` falls back to `options.env.XDG_CACHE_HOME`, and isolated `options.env`
+    //    without `HOME`/`XDG_CACHE_HOME` never leaks host `process.env.XDG_CACHE_HOME`
+    const hostXdg = path.join(tmpRoot, 'host-xdg');
+    const optXdg = path.join(tmpRoot, 'opt-xdg');
+    const mockedOsHome = path.join(tmpRoot, 'mock-os-home');
+    fs.mkdirSync(mockedOsHome, { recursive: true, mode: 0o700 });
+    const prevHostXdg = process.env.XDG_CACHE_HOME;
+    const homedirSpy = vi.spyOn(os, 'homedir').mockReturnValue(mockedOsHome);
+    try {
+      process.env.XDG_CACHE_HOME = hostXdg;
+      await runPipeline(baseTurn0, {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        cacheDir: '   ',
+        env: {
+          XDG_CACHE_HOME: optXdg,
+          CLAUDE_CONFIG_DIR: malformedDir,
+          XSTATUSLINE_NO_NETWORK: '1',
+        },
+        terminalWidth: 140,
+        now,
+      });
+      expect(fs.existsSync(path.join(optXdg, 'xstatusline'))).toBe(true);
+      expect(fs.existsSync(path.join(hostXdg, 'xstatusline'))).toBe(false);
+
+      await runPipeline(baseTurn0, {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        env: { CLAUDE_CONFIG_DIR: malformedDir, XSTATUSLINE_NO_NETWORK: '1' },
+        terminalWidth: 140,
+        now,
+      });
+      expect(fs.existsSync(path.join(mockedOsHome, '.cache', 'xstatusline'))).toBe(true);
+      expect(fs.existsSync(path.join(hostXdg, 'xstatusline'))).toBe(false);
+    } finally {
+      homedirSpy.mockRestore();
+      if (prevHostXdg === undefined) {
+        delete process.env.XDG_CACHE_HOME;
+      } else {
+        process.env.XDG_CACHE_HOME = prevHostXdg;
+      }
+    }
+  });
 });

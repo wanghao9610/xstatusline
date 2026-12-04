@@ -216,12 +216,29 @@ export function computeLoginFingerprint(creds: ClaudeOAuthCredentials): string {
   return crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24);
 }
 
+function decodeKeychainJsonText(rawText: string): unknown {
+  const trimmed = rawText.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // macOS `security find-generic-password -w` prints raw hex bytes when a stored secret
+    // contains non-ASCII UTF-8 bytes or newlines (e.g. written via `-X`).
+    if (trimmed.length >= 4 && trimmed.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(trimmed)) {
+      const decoded = Buffer.from(trimmed, 'hex').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        return JSON.parse(decoded);
+      }
+    }
+    throw new Error('Unparsable credentials JSON');
+  }
+}
+
 function parseCredentialsJson(rawText: string | null | undefined): ClaudeOAuthCredentials | null {
   if (!rawText || rawText.trim().length === 0) {
     return null;
   }
   try {
-    const parsed: unknown = JSON.parse(rawText);
+    const parsed: unknown = decodeKeychainJsonText(rawText);
     if (!isRecord(parsed)) {
       return null;
     }
@@ -355,7 +372,11 @@ function parseQuotaBucketEntry(
     return undefined;
   }
   const rawPct =
-    asNumber(raw.utilization) ?? asNumber(raw.used_percentage) ?? asNumber(raw.used_percent);
+    asNumber(raw.utilization) ??
+    asNumber(raw.used_percentage) ??
+    asNumber(raw.used_percent) ??
+    asNumber(raw.percent_precise) ??
+    asNumber(raw.percent);
   if (rawPct === undefined || rawPct < 0) {
     return undefined;
   }
@@ -503,8 +524,20 @@ export function parseClaudeUsageApiResponse(payload: unknown): ParsedClaudeUsage
         rawType.startsWith('weekly_') ||
         rawType.startsWith('seven_day_')
       ) {
+        const scopeObj = isRecord(entry.scope) ? entry.scope : undefined;
+        const scopeModelObj = isRecord(scopeObj?.model)
+          ? scopeObj.model
+          : isRecord(entry.model)
+            ? entry.model
+            : undefined;
         const scopeCandidate =
           asTrimmedString(entry.scope) ??
+          asTrimmedString(scopeModelObj?.display_name) ??
+          asTrimmedString(scopeModelObj?.name) ??
+          asTrimmedString(scopeModelObj?.id) ??
+          asTrimmedString(scopeObj?.display_name) ??
+          asTrimmedString(scopeObj?.name) ??
+          asTrimmedString(scopeObj?.id) ??
           asTrimmedString(entry.model) ??
           asTrimmedString(entry.model_family) ??
           asTrimmedString(entry.bucket) ??

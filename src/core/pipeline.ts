@@ -8,15 +8,16 @@ import {
 import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { parsePayload } from '../adapters/registry.js';
+import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
-import { enrichClaudeSettings } from '../enrichers/claude-settings.js';
+import { enrichClaudeSettings, readClaudeLocalAccountEmail } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
 import { CLAUDE_USAGE_IDLE_REFRESH_MS, enrichClaudeUsage } from '../enrichers/claude-usage.js';
 import { enrichGit } from '../enrichers/git.js';
 import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
-import { enrichStartupCache } from '../enrichers/startup-cache.js';
+import { enrichStartupCache, peekStartupCacheQuotas } from '../enrichers/startup-cache.js';
 import { enrichTranscript } from '../enrichers/transcript.js';
 import { recordAndForecastFiveHourBlock } from '../enrichers/usage-history.js';
 import { prependConfigWarningSegment, renderAnsi } from '../render/ansi.js';
@@ -179,11 +180,44 @@ function isClaudeTranscriptIdle(transcriptPath: string | undefined, now: number)
   }
 }
 
+function isMissingNeededClaudeRateLimit(
+  status: NormalizedStatusContext,
+  config: ResolvedStatuslineConfig,
+  activeWidgets: Set<WidgetType>,
+  startupCachedQuotas?: { hasFiveHour: boolean; hasWeekly: boolean },
+): boolean {
+  const hasFiveHour = Boolean(status.quotas?.fiveHour || startupCachedQuotas?.hasFiveHour);
+  const hasWeekly = Boolean(status.quotas?.weekly || startupCachedQuotas?.hasWeekly);
+
+  if (activeWidgets.has('rate-limit-5h') && !hasFiveHour) {
+    return true;
+  }
+  if (activeWidgets.has('rate-limit-weekly') && !hasWeekly) {
+    return true;
+  }
+  for (const line of config.lines) {
+    for (const widget of line) {
+      if (widget.type !== 'quota-timer') {
+        continue;
+      }
+      const win = widget.window ?? '5h';
+      if (win === '5h' && !hasFiveHour) {
+        return true;
+      }
+      if (win === 'weekly' && !hasWeekly) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function shouldEnrichClaudeUsage(
   status: NormalizedStatusContext,
   config: ResolvedStatuslineConfig,
   activeWidgets: Set<WidgetType>,
   now: number,
+  cacheDir?: string,
 ): boolean {
   if (status.harness.id !== 'claude') {
     return false;
@@ -202,8 +236,15 @@ function shouldEnrichClaudeUsage(
     activeWidgets.has('rate-limit-5h') ||
     activeWidgets.has('rate-limit-weekly') ||
     activeWidgets.has('quota-timer');
-  if (hasRateLimitWidget && isClaudeTranscriptIdle(status.session.transcriptPath, now)) {
+  if (!hasRateLimitWidget) {
+    return false;
+  }
+  if (isClaudeTranscriptIdle(status.session.transcriptPath, now)) {
     return true;
+  }
+  if (isMissingNeededClaudeRateLimit(status, config, activeWidgets)) {
+    const startupCached = peekStartupCacheQuotas(status, { now, cacheDir });
+    return isMissingNeededClaudeRateLimit(status, config, activeWidgets, startupCached);
   }
   return false;
 }
@@ -287,7 +328,7 @@ export async function runPipeline(
   if (options?.config) {
     rawConfig = options.config;
   } else {
-    const loaded = loadConfigSafe();
+    const loaded = loadConfigSafe(options?.env ? { env: options.env } : undefined);
     rawConfig = loaded.config;
     if (loaded.hasError) {
       loadedWarnings =
@@ -303,6 +344,7 @@ export async function runPipeline(
     harness: options?.harness,
     terminalWidth: options?.terminalWidth,
     colorLevel: options?.colorLevel,
+    ...(options?.env ? { env: options.env } : {}),
     now,
   });
 
@@ -348,6 +390,10 @@ export async function runPipeline(
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
 
   if (!options?.skipEnrichers) {
+    const explicitCacheDir = options?.cacheDir?.trim() || undefined;
+    const effectiveCacheDir =
+      explicitCacheDir ??
+      (options?.env && options.env !== process.env ? getDefaultCacheDir(options.env) : undefined);
     const needVcs = hasAnyWidget(activeWidgets, VCS_WIDGET_TYPES);
     const needTurns = activeWidgets.has('turn-count');
     const needCompactions =
@@ -365,14 +411,36 @@ export async function runPipeline(
         activeWidgets.has('quota-timer') ||
         activeWidgets.has('account'));
     const needClaudeStatus = status.harness.id === 'claude' && activeWidgets.has('claude-status');
-    const needClaudeUsage = shouldEnrichClaudeUsage(status, resolvedConfig, activeWidgets, now);
+    const needClaudeSettings =
+      status.harness.id === 'claude' && hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES);
+    const claudeSettingsOpts = options?.env ? { env: options.env } : undefined;
+    // Resolve local Claude account email before peeking the startup cache so
+    // `peekStartupCacheQuotas` queries the same email-scoped key that `enrichStartupCache`
+    // writes/hydrates (`enrichClaudeSettings` still runs after `enrichTranscript` and
+    // `enrichStartupCache` so `contextWindow.usablePercent` uses hydrated totals/maxTokens).
+    if (needClaudeSettings && !status.harness.accountEmail) {
+      const localEmail = readClaudeLocalAccountEmail(claudeSettingsOpts);
+      if (localEmail) {
+        status = {
+          ...status,
+          harness: { ...status.harness, accountEmail: localEmail },
+        };
+      }
+    }
+    const needClaudeUsage = shouldEnrichClaudeUsage(
+      status,
+      resolvedConfig,
+      activeWidgets,
+      now,
+      effectiveCacheDir,
+    );
 
     const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome, claudeUsageOutcome] =
       await Promise.allSettled([
         needVcs
           ? enrichVcs(status, {
               now,
-              cacheDir: options?.cacheDir,
+              cacheDir: effectiveCacheDir,
               cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
             })
           : Promise.resolve(status),
@@ -388,10 +456,14 @@ export async function runPipeline(
         }),
         needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),
         needClaudeStatus
-          ? enrichClaudeStatus(status, { now, cacheDir: options?.cacheDir })
+          ? enrichClaudeStatus(status, { now, cacheDir: effectiveCacheDir })
           : Promise.resolve(status),
         needClaudeUsage
-          ? enrichClaudeUsage(status, { now, cacheDir: options?.cacheDir })
+          ? enrichClaudeUsage(status, {
+              now,
+              cacheDir: effectiveCacheDir,
+              ...(options?.env ? { env: options.env } : {}),
+            })
           : Promise.resolve(status),
       ]);
 
@@ -453,27 +525,29 @@ export async function runPipeline(
       };
     }
 
-    if (
-      status.harness.id === 'claude' &&
-      hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES)
-    ) {
-      status = enrichClaudeSettings(status);
-    }
-
     if (status.harness.id === 'claude' && activeWidgets.has('skills')) {
-      status = enrichClaudeSkills(status, { now, cacheDir: options?.cacheDir });
+      status = enrichClaudeSkills(status, {
+        now,
+        cacheDir: effectiveCacheDir,
+        ...(options?.env ? { env: options.env } : {}),
+      });
     }
 
     if (status.harness.id === 'grok' && !status.speed && activeWidgets.has('token-speed')) {
-      status = enrichGrokSpeed(status, { now, cacheDir: options?.cacheDir });
+      status = enrichGrokSpeed(status, { now, cacheDir: effectiveCacheDir });
     }
 
-    status = await enrichStartupCache(status, { now, cacheDir: options?.cacheDir });
+    status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });
+
+    if (needClaudeSettings) {
+      status = enrichClaudeSettings(status, { ...claudeSettingsOpts, skipAccountEmail: true });
+    }
 
     if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {
       const forecast = recordAndForecastFiveHourBlock(status.quotas.fiveHour, {
         now,
-        cacheDir: options?.cacheDir,
+        cacheDir: effectiveCacheDir,
+        ...(options?.env ? { env: options.env } : {}),
       });
       setFiveHourForecast(status.quotas.fiveHour, forecast);
     }
@@ -487,7 +561,7 @@ export async function runPipeline(
     ) {
       status = await enrichReview(status, {
         now,
-        cacheDir: options?.cacheDir,
+        cacheDir: effectiveCacheDir,
         needCiChecks,
       });
     }

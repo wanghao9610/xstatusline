@@ -127,6 +127,7 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       terminalWidth: options.width,
       colorLevel: options.colorLevel,
       cacheDir: options.cacheDir,
+      ...(options.env ? { env: options.env } : {}),
       configWarnings,
       skipEnrichers: options.skipEnrichers,
       now: options.now,

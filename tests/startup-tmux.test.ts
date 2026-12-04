@@ -17,7 +17,7 @@ import {
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
 import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
-import { enrichStartupCache } from '../src/enrichers/startup-cache.js';
+import { enrichStartupCache, peekStartupCacheQuotas } from '../src/enrichers/startup-cache.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
 import {
   parseTmuxPaneWidthOutput,
@@ -647,5 +647,132 @@ describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', ()
     const afterContent = fs.readFileSync(cacheFilePath, 'utf8');
     // createdAt timestamp inside JSON envelope stayed unchanged because rewrite was skipped!
     expect(afterContent).toBe(beforeContent);
+  });
+
+  it('peekStartupCacheQuotas checks unexpired scoped startup quotas read-only without mutating cache', async () => {
+    const cacheDir = makeTempCacheDir();
+    const claudeStatus = makeBaseStatus({
+      harness: { id: 'claude', displayName: 'Claude' },
+      model: { id: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+      quotas: undefined,
+    });
+
+    // Cold cache -> both false
+    expect(peekStartupCacheQuotas(claudeStatus, { cacheDir, now: NOW })).toEqual({
+      hasFiveHour: false,
+      hasWeekly: false,
+    });
+
+    // Seed cache with fiveHour expiring in 30s and weekly expiring in 3d
+    await enrichStartupCache(
+      {
+        ...claudeStatus,
+        quotas: {
+          fiveHour: { label: '5h', usedPercent: 5, resetsAt: NOW + 30_000 },
+          weekly: { label: '7d', usedPercent: 12, resetsAt: NOW + 3 * 86_400_000 },
+        },
+      },
+      { cacheDir, now: NOW },
+    );
+
+    // Within 30s -> both true
+    expect(peekStartupCacheQuotas(claudeStatus, { cacheDir, now: NOW + 10_000 })).toEqual({
+      hasFiveHour: true,
+      hasWeekly: true,
+    });
+
+    // After fiveHour resetsAt -> only weekly true
+    expect(peekStartupCacheQuotas(claudeStatus, { cacheDir, now: NOW + 60_000 })).toEqual({
+      hasFiveHour: false,
+      hasWeekly: true,
+    });
+
+    // Past 15m TTL -> both false
+    expect(peekStartupCacheQuotas(claudeStatus, { cacheDir, now: NOW + 20 * 60_000 })).toEqual({
+      hasFiveHour: false,
+      hasWeekly: false,
+    });
+
+    // Ineligible harness -> always false
+    expect(
+      peekStartupCacheQuotas(makeBaseStatus({ harness: { id: 'grok', displayName: 'Grok' } }), {
+        cacheDir,
+        now: NOW,
+      }),
+    ).toEqual({ hasFiveHour: false, hasWeekly: false });
+  });
+
+  it('expires stale startup quotas per bucket/scope even when Turn-0 maxTokens heartbeats or other accounts rewrite the cache file', async () => {
+    const cacheDir = makeTempCacheDir();
+    const aliceStatus = makeBaseStatus({
+      harness: { id: 'claude', displayName: 'Claude', accountEmail: 'alice@example.com' },
+      model: { id: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+      quotas: undefined,
+    });
+    const bobStatus = makeBaseStatus({
+      harness: { id: 'claude', displayName: 'Claude', accountEmail: 'bob@example.com' },
+      model: { id: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+      quotas: undefined,
+    });
+
+    // t = 0: Alice observes live quotas + maxTokens
+    await enrichStartupCache(
+      {
+        ...aliceStatus,
+        contextWindow: { maxTokens: 200_000 },
+        quotas: {
+          fiveHour: { label: '5h', usedPercent: 14, resetsAt: NOW + 4 * 3_600_000 },
+          weekly: { label: '7d', usedPercent: 27, resetsAt: NOW + 5 * 86_400_000 },
+        },
+      },
+      { cacheDir, now: NOW },
+    );
+
+    // t = 10m: Alice renders Turn-0 (no live quotas, only maxTokens -> hits 60s heartbeat rewrite)
+    // AND Bob observes his own live quotas in the same startup-claude.json file
+    const alice10m = await enrichStartupCache(
+      {
+        ...aliceStatus,
+        contextWindow: { maxTokens: 200_000 },
+        quotas: undefined,
+      },
+      { cacheDir, now: NOW + 10 * 60_000 },
+    );
+    expect(alice10m.quotas?.fiveHour?.usedPercent).toBe(14);
+
+    await enrichStartupCache(
+      {
+        ...bobStatus,
+        contextWindow: { maxTokens: 200_000 },
+        quotas: {
+          fiveHour: { label: '5h', usedPercent: 55, resetsAt: NOW + 4 * 3_600_000 },
+        },
+      },
+      { cacheDir, now: NOW + 10 * 60_000 },
+    );
+
+    // t = 20m (> 15m since Alice's live observation, only 10m since Bob's):
+    // Alice's stale quotas MUST be expired (neither Turn-0 maxTokens nor Bob extended her TTL),
+    // while Bob's quotas remain fresh and Alice's model maxTokens still hydrates!
+    expect(peekStartupCacheQuotas(aliceStatus, { cacheDir, now: NOW + 20 * 60_000 })).toEqual({
+      hasFiveHour: false,
+      hasWeekly: false,
+    });
+    expect(peekStartupCacheQuotas(bobStatus, { cacheDir, now: NOW + 20 * 60_000 })).toEqual({
+      hasFiveHour: true,
+      hasWeekly: false,
+    });
+
+    const alice20m = await enrichStartupCache(
+      {
+        ...aliceStatus,
+        contextWindow: undefined,
+        quotas: undefined,
+      },
+      { cacheDir, now: NOW + 20 * 60_000 },
+    );
+    expect(alice20m.quotas?.fiveHour).toBeUndefined();
+    expect(alice20m.quotas?.weekly).toBeUndefined();
+    expect(alice20m.contextWindow?.maxTokens).toBe(200_000);
   });
 });

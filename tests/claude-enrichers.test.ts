@@ -925,6 +925,26 @@ describe('claude-usage OAuth enricher', () => {
     expect(kcHit).toHaveBeenCalledTimes(1);
     expect(fromKc?.accessToken).toBe('kc-access-token');
 
+    // macOS keychain hex-encoded JSON output (e.g. from `security add-generic-password -X` with newline)
+    const hexPayload = Buffer.from(
+      `${JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'hex-access-token',
+          refreshToken: 'hex-refresh-token',
+        },
+      })}\n`,
+      'utf8',
+    ).toString('hex');
+    const kcHex = vi.fn(async () => hexPayload);
+    const fromHexKc = await lookupClaudeCredentials({
+      platform: 'darwin',
+      claudeConfigDir: claudeDir,
+      env: {},
+      keychainLookup: kcHex,
+    });
+    expect(fromHexKc?.accessToken).toBe('hex-access-token');
+    expect(fromHexKc?.refreshToken).toBe('hex-refresh-token');
+
     // macOS keychain miss -> falls back to .credentials.json
     const kcMiss = vi.fn(async () => null);
     const fromFallback = await lookupClaudeCredentials({
@@ -1004,6 +1024,44 @@ describe('claude-usage OAuth enricher', () => {
     expect(modern?.modelQuotas?.sonnet?.usedPercent).toBe(12);
     expect(modern?.modelQuotas?.opus?.usedPercent).toBe(48);
     expect(modern?.modelQuotas?.fable?.usedPercent).toBe(19);
+
+    // Claude Code 2.1.336 limits[] schema using `kind`, `percent`/`percent_precise`,
+    // and nested `scope.model.display_name` objects
+    const v21336 = parseClaudeUsageApiResponse({
+      limits: [
+        {
+          kind: 'session',
+          group: 'session',
+          percent: 12,
+          resets_at: '2026-12-03T15:00:00Z',
+        },
+        {
+          kind: 'weekly_all',
+          group: 'weekly',
+          percent: 34,
+          percent_precise: 34.4,
+          resets_at: '2026-12-08T00:00:00Z',
+        },
+        {
+          kind: 'weekly_scoped',
+          group: 'weekly',
+          percent: 8,
+          resets_at: '2026-12-08T00:00:00Z',
+          scope: { model: { display_name: 'Sonnet' } },
+        },
+        {
+          kind: 'weekly_scoped',
+          group: 'weekly',
+          percent: 21,
+          resets_at: '2026-12-08T00:00:00Z',
+          scope: { model: { id: 'claude-opus-5-5' } },
+        },
+      ],
+    });
+    expect(v21336?.fiveHour?.usedPercent).toBe(12);
+    expect(v21336?.weekly?.usedPercent).toBe(34.4);
+    expect(v21336?.modelQuotas?.sonnet?.usedPercent).toBe(8);
+    expect(v21336?.modelQuotas?.opus?.usedPercent).toBe(21);
   });
 
   it('preserves cache on accessToken rotation, invalidates on account switch, and rejects future-skewed cache', async () => {

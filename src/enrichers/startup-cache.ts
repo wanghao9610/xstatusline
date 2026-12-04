@@ -25,6 +25,10 @@ export interface StartupCacheOptions {
 interface CachedQuotaPair {
   fiveHour?: QuotaBucket;
   weekly?: QuotaBucket;
+  /** Epoch ms when `fiveHour` was last observed live (prevents Turn-0/cross-scope writes extending TTL). */
+  fiveHourUpdatedAt?: number;
+  /** Epoch ms when `weekly` was last observed live (prevents Turn-0/cross-scope writes extending TTL). */
+  weeklyUpdatedAt?: number;
 }
 
 interface StartupCacheRecord {
@@ -53,20 +57,80 @@ function getQuotaScopeKey(status: NormalizedStatusContext): string {
   return `default${acctSuffix}`;
 }
 
+function stampPairFallbackTimestamps(
+  pair: CachedQuotaPair | undefined,
+  fallbackUpdatedAt: number | undefined,
+): CachedQuotaPair | undefined {
+  if (!pair || (!pair.fiveHour && !pair.weekly)) {
+    return undefined;
+  }
+  const fiveHourUpdatedAt = pair.fiveHour
+    ? (pair.fiveHourUpdatedAt ?? fallbackUpdatedAt)
+    : undefined;
+  const weeklyUpdatedAt = pair.weekly ? (pair.weeklyUpdatedAt ?? fallbackUpdatedAt) : undefined;
+  return {
+    ...(pair.fiveHour ? { fiveHour: pair.fiveHour } : {}),
+    ...(pair.weekly ? { weekly: pair.weekly } : {}),
+    ...(fiveHourUpdatedAt !== undefined ? { fiveHourUpdatedAt } : {}),
+    ...(weeklyUpdatedAt !== undefined ? { weeklyUpdatedAt } : {}),
+  };
+}
+
+function stripPairTimestamps(pair: CachedQuotaPair | undefined): CachedQuotaPair | undefined {
+  if (!pair || (!pair.fiveHour && !pair.weekly)) {
+    return undefined;
+  }
+  return {
+    ...(pair.fiveHour ? { fiveHour: pair.fiveHour } : {}),
+    ...(pair.weekly ? { weekly: pair.weekly } : {}),
+  };
+}
+
+function stripRecordTimestamps(record: StartupCacheRecord): StartupCacheRecord {
+  const quotas = stripPairTimestamps(record.quotas);
+  let quotasByScope: Record<string, CachedQuotaPair> | undefined;
+  if (record.quotasByScope) {
+    const cleaned: Record<string, CachedQuotaPair> = {};
+    for (const [k, v] of Object.entries(record.quotasByScope)) {
+      if (!isSafeObjectKey(k)) {
+        continue;
+      }
+      const stripped = stripPairTimestamps(v);
+      if (stripped) {
+        cleaned[k] = stripped;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      quotasByScope = cleaned;
+    }
+  }
+  return {
+    ...(quotas ? { quotas } : {}),
+    ...(quotasByScope ? { quotasByScope } : {}),
+    ...(record.maxTokensByModel && Object.keys(record.maxTokensByModel).length > 0
+      ? { maxTokensByModel: record.maxTokensByModel }
+      : {}),
+  };
+}
+
 function upsertScopedQuotas(
   existing: Record<string, CachedQuotaPair> | undefined,
   scopeKey: string,
-  pair: CachedQuotaPair,
+  pair: CachedQuotaPair | undefined,
+  fallbackUpdatedAt: number | undefined,
 ): Record<string, CachedQuotaPair> {
   const next: Record<string, CachedQuotaPair> = {};
   if (existing) {
     for (const [k, v] of Object.entries(existing)) {
-      if (isSafeObjectKey(k) && k !== scopeKey && v && (v.fiveHour || v.weekly)) {
-        next[k] = v;
+      if (isSafeObjectKey(k) && k !== scopeKey) {
+        const stamped = stampPairFallbackTimestamps(v, fallbackUpdatedAt);
+        if (stamped) {
+          next[k] = stamped;
+        }
       }
     }
   }
-  if (isSafeObjectKey(scopeKey)) {
+  if (pair && isSafeObjectKey(scopeKey)) {
     next[scopeKey] = pair;
   }
 
@@ -80,8 +144,20 @@ function upsertScopedQuotas(
   return next;
 }
 
-function isBucketStillValid(bucket: QuotaBucket | undefined, now: number): bucket is QuotaBucket {
+function isBucketStillValid(
+  bucket: QuotaBucket | undefined,
+  now: number,
+  updatedAt?: number,
+  ttlMs?: number,
+): bucket is QuotaBucket {
   if (!bucket || !Number.isFinite(bucket.usedPercent)) {
+    return false;
+  }
+  if (
+    updatedAt !== undefined &&
+    ttlMs !== undefined &&
+    (!Number.isFinite(updatedAt) || now - updatedAt > ttlMs)
+  ) {
     return false;
   }
   const resetsAt = bucket.resetsAt;
@@ -173,6 +249,58 @@ function upsertModelMaxTokens(
 }
 
 /**
+ * Read-only check for whether fresh, unexpired startup-cached quota buckets exist for the
+ * active harness/scope. Never mutates disk and never throws.
+ */
+export function peekStartupCacheQuotas(
+  status: NormalizedStatusContext,
+  options?: StartupCacheOptions,
+): { hasFiveHour: boolean; hasWeekly: boolean } {
+  try {
+    if (!ELIGIBLE_HARNESSES.has(status.harness.id)) {
+      return { hasFiveHour: false, hasWeekly: false };
+    }
+    const now = options?.now ?? Date.now();
+    const ttlMs = options?.ttlMs ?? DEFAULT_STARTUP_CACHE_TTL_MS;
+    const cachedEntry = readCacheEntry<StartupCacheRecord>(
+      STARTUP_CACHE_NAMESPACE,
+      `startup-${status.harness.id}`,
+      ttlMs,
+      { cacheDir: options?.cacheDir, now },
+    );
+    if (!cachedEntry || !cachedEntry.value) {
+      return { hasFiveHour: false, hasWeekly: false };
+    }
+    const cached = cachedEntry.value;
+    const quotaScopeKey = getQuotaScopeKey(status);
+    const scopedCachedQuotas =
+      (cached.quotasByScope &&
+      isSafeObjectKey(quotaScopeKey) &&
+      Object.prototype.hasOwnProperty.call(cached.quotasByScope, quotaScopeKey)
+        ? cached.quotasByScope[quotaScopeKey]
+        : undefined) ?? (quotaScopeKey === 'default' ? cached.quotas : undefined);
+
+    const fallbackUpdatedAt = cachedEntry.createdAt;
+    return {
+      hasFiveHour: isBucketStillValid(
+        scopedCachedQuotas?.fiveHour,
+        now,
+        scopedCachedQuotas?.fiveHourUpdatedAt ?? fallbackUpdatedAt,
+        ttlMs,
+      ),
+      hasWeekly: isBucketStillValid(
+        scopedCachedQuotas?.weekly,
+        now,
+        scopedCachedQuotas?.weeklyUpdatedAt ?? fallbackUpdatedAt,
+        ttlMs,
+      ),
+    };
+  } catch {
+    return { hasFiveHour: false, hasWeekly: false };
+  }
+}
+
+/**
  * Persist and hydrate short-lived startup telemetry (quotas + per-model `contextWindow.maxTokens`)
  * for Claude Code, AGY, and Codex so turn-0 / startup frame 1 renders stable layout immediately
  * before async host quota and model metadata finish loading. Never overwrites live data and never throws.
@@ -210,6 +338,27 @@ export async function enrichStartupCache(
         ? cached.quotasByScope[quotaScopeKey]
         : undefined) ?? (quotaScopeKey === 'default' ? cached?.quotas : undefined);
 
+    const fallbackUpdatedAt = cachedEntry?.createdAt;
+    const prevFiveHourUpdatedAt = scopedCachedQuotas?.fiveHourUpdatedAt ?? fallbackUpdatedAt;
+    const prevWeeklyUpdatedAt = scopedCachedQuotas?.weeklyUpdatedAt ?? fallbackUpdatedAt;
+
+    const validCachedFiveHour = isBucketStillValid(
+      scopedCachedQuotas?.fiveHour,
+      now,
+      prevFiveHourUpdatedAt,
+      ttlMs,
+    )
+      ? scopedCachedQuotas!.fiveHour
+      : undefined;
+    const validCachedWeekly = isBucketStillValid(
+      scopedCachedQuotas?.weekly,
+      now,
+      prevWeeklyUpdatedAt,
+      ttlMs,
+    )
+      ? scopedCachedQuotas!.weekly
+      : undefined;
+
     const liveFiveHour = status.quotas?.fiveHour;
     const liveWeekly = status.quotas?.weekly;
     const liveMaxTokens =
@@ -222,41 +371,53 @@ export async function enrichStartupCache(
     // 1. Persist any fresh live quotas or model maxTokens (skipping redundant rewrites when
     //    structurally identical and recently written to avoid disk thrashing on 1Hz MCP polls).
     if (liveFiveHour || liveWeekly || (liveMaxTokens !== undefined && modelKey)) {
-      const mergedFiveHour =
-        liveFiveHour ??
-        (isBucketStillValid(scopedCachedQuotas?.fiveHour, now)
-          ? scopedCachedQuotas!.fiveHour
-          : undefined);
-      const mergedWeekly =
-        liveWeekly ??
-        (isBucketStillValid(scopedCachedQuotas?.weekly, now)
-          ? scopedCachedQuotas!.weekly
-          : undefined);
+      const mergedFiveHour = liveFiveHour ?? validCachedFiveHour;
+      const mergedWeekly = liveWeekly ?? validCachedWeekly;
+      const nextFiveHourUpdatedAt = liveFiveHour
+        ? now
+        : validCachedFiveHour
+          ? prevFiveHourUpdatedAt
+          : undefined;
+      const nextWeeklyUpdatedAt = liveWeekly
+        ? now
+        : validCachedWeekly
+          ? prevWeeklyUpdatedAt
+          : undefined;
 
       const mergedPair: CachedQuotaPair | undefined =
         mergedFiveHour || mergedWeekly
           ? {
               ...(mergedFiveHour ? { fiveHour: mergedFiveHour } : {}),
               ...(mergedWeekly ? { weekly: mergedWeekly } : {}),
+              ...(nextFiveHourUpdatedAt !== undefined
+                ? { fiveHourUpdatedAt: nextFiveHourUpdatedAt }
+                : {}),
+              ...(nextWeeklyUpdatedAt !== undefined
+                ? { weeklyUpdatedAt: nextWeeklyUpdatedAt }
+                : {}),
             }
           : undefined;
 
-      const mergedQuotasByScope = mergedPair
-        ? upsertScopedQuotas(cached?.quotasByScope, quotaScopeKey, mergedPair)
-        : cached?.quotasByScope;
+      const mergedQuotasByScope = upsertScopedQuotas(
+        cached?.quotasByScope,
+        quotaScopeKey,
+        mergedPair,
+        fallbackUpdatedAt,
+      );
 
       const mergedMaxTokensByModel =
         liveMaxTokens !== undefined && modelKey
           ? upsertModelMaxTokens(cached?.maxTokensByModel, modelKey, liveMaxTokens)
           : cached?.maxTokensByModel;
 
+      const preservedLegacyQuotas =
+        quotaScopeKey === 'default'
+          ? mergedPair
+          : stampPairFallbackTimestamps(cached?.quotas, fallbackUpdatedAt);
+
       const recordToSave: StartupCacheRecord = {
-        ...(quotaScopeKey === 'default' && mergedPair
-          ? { quotas: mergedPair }
-          : cached?.quotas
-            ? { quotas: cached.quotas }
-            : {}),
-        ...(mergedQuotasByScope && Object.keys(mergedQuotasByScope).length > 0
+        ...(preservedLegacyQuotas ? { quotas: preservedLegacyQuotas } : {}),
+        ...(Object.keys(mergedQuotasByScope).length > 0
           ? { quotasByScope: mergedQuotasByScope }
           : {}),
         ...(mergedMaxTokensByModel && Object.keys(mergedMaxTokensByModel).length > 0
@@ -265,10 +426,17 @@ export async function enrichStartupCache(
       };
 
       const heartbeatIntervalMs = Math.min(MIN_HEARTBEAT_REWRITE_MS, ttlMs / 2);
+      const needsLiveQuotaHeartbeat =
+        (Boolean(liveFiveHour) &&
+          (prevFiveHourUpdatedAt === undefined ||
+            now - prevFiveHourUpdatedAt >= heartbeatIntervalMs)) ||
+        (Boolean(liveWeekly) &&
+          (prevWeeklyUpdatedAt === undefined || now - prevWeeklyUpdatedAt >= heartbeatIntervalMs));
       const shouldWrite =
         !cachedEntry ||
-        !deepEqual(cachedEntry.value, recordToSave) ||
-        now - cachedEntry.createdAt >= heartbeatIntervalMs;
+        !deepEqual(stripRecordTimestamps(cachedEntry.value), stripRecordTimestamps(recordToSave)) ||
+        now - cachedEntry.createdAt >= heartbeatIntervalMs ||
+        needsLiveQuotaHeartbeat;
 
       if (shouldWrite) {
         writeCache(STARTUP_CACHE_NAMESPACE, cacheKey, recordToSave, ttlMs, cacheOpts);
@@ -281,14 +449,8 @@ export async function enrichStartupCache(
 
     // 2. Hydrate missing quotas from valid (unexpired) entries in the matching scope
     let nextQuotas = status.quotas;
-    const hydratedFiveHour =
-      !liveFiveHour && isBucketStillValid(scopedCachedQuotas?.fiveHour, now)
-        ? scopedCachedQuotas!.fiveHour
-        : undefined;
-    const hydratedWeekly =
-      !liveWeekly && isBucketStillValid(scopedCachedQuotas?.weekly, now)
-        ? scopedCachedQuotas!.weekly
-        : undefined;
+    const hydratedFiveHour = !liveFiveHour ? validCachedFiveHour : undefined;
+    const hydratedWeekly = !liveWeekly ? validCachedWeekly : undefined;
 
     if (hydratedFiveHour || hydratedWeekly) {
       nextQuotas = {

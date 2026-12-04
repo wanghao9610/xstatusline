@@ -423,6 +423,8 @@ export interface RenderPipelineOptions {
   now?: number;
   /** Optional isolated cache directory for enrichers (primarily for tests). */
   cacheDir?: string;
+  /** Optional environment override for deterministic width/color/enricher resolution. */
+  env?: NodeJS.ProcessEnv;
   /** Optional pre-computed token speed (e.g. stateful Codex MCP delta tracker). */
   speed?: TokenSpeedInfo;
   /** Optional pre-computed Codex MCP session timing/turn state. */

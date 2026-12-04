@@ -20,6 +20,8 @@ export interface ClaudeSettingsOptions {
   claudeConfigDir?: string;
   /** Optional project root directory (checked alongside `cwd` when they differ). */
   projectDir?: string;
+  /** Skip reading `.claude.json` for `accountEmail` (e.g. when caller already resolved it). */
+  skipAccountEmail?: boolean;
 }
 
 export interface ClaudeLayeredSettings {
@@ -401,7 +403,7 @@ export function enrichClaudeSettings(
 
     let nextHarness = status.harness;
     let harnessChanged = false;
-    if (!status.harness.accountEmail) {
+    if (!options?.skipAccountEmail && !status.harness.accountEmail) {
       const email = readClaudeLocalAccountEmail(mergedOptions);
       if (email) {
         nextHarness = { ...status.harness, accountEmail: email };
