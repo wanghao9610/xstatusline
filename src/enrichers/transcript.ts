@@ -60,6 +60,27 @@ const LOCAL_COMMAND_XML_RE =
 const INTERRUPT_BRACKET_LINE_RE = /^\[(?:request\s+)?interrupted(?:\s+by\s+user)?[^\]]*\]$/im;
 const INTERRUPT_PLAIN_RE = /^(?:request\s+)?interrupted\s+by\s+user\b/i;
 
+/**
+ * Non-conversational metadata record types (e.g. Claude Code `attachment` logged at the exact
+ * millisecond an assistant response arrives) that must NOT overwrite `prevEventMs` or resolve
+ * pending active-turn steps.
+ */
+const NON_TIMING_META_TYPES = new Set([
+  'ATTACHMENT',
+  'PROGRESS',
+  'QUEUE-OPERATION',
+  'QUEUE_OPERATION',
+  'FILE-HISTORY-DELTA',
+  'FILE_HISTORY_DELTA',
+  'FILE-HISTORY-SNAPSHOT',
+  'FILE_HISTORY_SNAPSHOT',
+  'API-REQUEST-SHAPE',
+  'API_REQUEST_SHAPE',
+  'SUMMARY',
+  'CUSTOM-TITLE',
+  'CUSTOM_TITLE',
+]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -627,37 +648,12 @@ export async function enrichTranscript(
       if (!isRecord(parsed)) continue;
 
       const ts = extractTimestampMs(parsed);
-      let resolvedPendingThisLine = false;
-      if (ts !== undefined) {
-        if (firstTimestampMs === undefined || ts < firstTimestampMs) {
-          firstTimestampMs = ts;
-        }
-        if (lastTimestampMs === undefined || ts > lastTimestampMs) {
-          lastTimestampMs = ts;
-        }
-        if (pendingZeroDtStep !== null && ts > pendingZeroDtStep.ts) {
-          const nextDt = ts - pendingZeroDtStep.ts;
-          if (nextDt <= MAX_ACTIVE_TURN_MS) {
-            activeDurationMs += nextDt;
-            measuredInputTokens += pendingZeroDtStep.inputTokens;
-            measuredOutputTokens += pendingZeroDtStep.outputTokens;
-            speedSamples.push({
-              ts,
-              deltaIn: pendingZeroDtStep.inputTokens,
-              deltaOut: pendingZeroDtStep.outputTokens,
-              activeMs: nextDt,
-            });
-          }
-          pendingZeroDtStep = null;
-          resolvedPendingThisLine = true;
-        }
-      }
-
       const isSidechain = isSidechainRecord(parsed);
       const isApiError = isApiErrorRecord(parsed);
       const rawType = (asString(parsed.type) ?? '').toUpperCase();
       const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
       const msgRole = extractMessageRole(parsed);
+      const isNonTimingMeta = NON_TIMING_META_TYPES.has(rawType);
 
       const isUserRecord =
         rawType === 'USER_INPUT' ||
@@ -672,6 +668,39 @@ export async function enrichTranscript(
         (rawType === 'MESSAGE' && msgRole === 'assistant');
 
       const isSyntheticMetaUser = isUserRecord && isSyntheticMetaUserRecord(parsed);
+
+      let resolvedPendingThisLine = false;
+      if (ts !== undefined) {
+        if (firstTimestampMs === undefined || ts < firstTimestampMs) {
+          firstTimestampMs = ts;
+        }
+        if (lastTimestampMs === undefined || ts > lastTimestampMs) {
+          lastTimestampMs = ts;
+        }
+        if (pendingZeroDtStep !== null && !isNonTimingMeta && ts > pendingZeroDtStep.ts) {
+          // A real user prompt after an assistant response spans user reading/idle time,
+          // NOT LLM generation time — drop the pending step instead of polluting apiDurationMs.
+          if (isUserRecord && !isSyntheticMetaUser) {
+            pendingZeroDtStep = null;
+          } else {
+            const nextDt = ts - pendingZeroDtStep.ts;
+            if (nextDt <= MAX_ACTIVE_TURN_MS) {
+              activeDurationMs += nextDt;
+              measuredInputTokens += pendingZeroDtStep.inputTokens;
+              measuredOutputTokens += pendingZeroDtStep.outputTokens;
+              speedSamples.push({
+                ts,
+                deltaIn: pendingZeroDtStep.inputTokens,
+                deltaOut: pendingZeroDtStep.outputTokens,
+                activeMs: nextDt,
+              });
+            }
+            pendingZeroDtStep = null;
+            resolvedPendingThisLine = true;
+          }
+        }
+      }
+
       if (isUserRecord && !isSidechain && !isSyntheticMetaUser) {
         turnCount += 1;
       }
@@ -789,17 +818,31 @@ export async function enrichTranscript(
         }
 
         // Active-turn duration measurement for accurate token throughput.
+        // - AGY `PLANNER_RESPONSE` records with `step_index` record step START time in `created_at`;
+        //   their true generation duration runs forward to the next non-user step (or EOF `mtime`).
+        // - Completion-timestamped records (e.g. Claude `assistant`) measure backward `[prevEventMs, ts]`.
         // Avoid double-counting `[prevEventMs, ts]` if this line just resolved `pendingZeroDtStep`,
         // and ignore out-of-order `ts < prevEventMs` records.
         const explicitDurationMs = nonNegInt(
           parsed.duration_ms ?? parsed.durationMs ?? parsed.elapsed_ms ?? parsed.latency_ms,
         );
+        const isAgyStepStartRecord =
+          rawType === 'PLANNER_RESPONSE' && typeof parsed.step_index === 'number';
         if (explicitDurationMs > 0) {
           activeDurationMs += explicitDurationMs;
           measuredInputTokens += deltaIn;
           measuredOutputTokens += deltaOut;
           if (ts !== undefined) {
             speedSamples.push({ ts, deltaIn, deltaOut, activeMs: explicitDurationMs });
+          }
+        } else if (isAgyStepStartRecord && ts !== undefined) {
+          if (deltaIn > 0 || deltaOut > 0) {
+            if (pendingZeroDtStep && pendingZeroDtStep.ts === ts) {
+              pendingZeroDtStep.inputTokens += deltaIn;
+              pendingZeroDtStep.outputTokens += deltaOut;
+            } else {
+              pendingZeroDtStep = { ts, inputTokens: deltaIn, outputTokens: deltaOut };
+            }
           }
         } else if (
           !resolvedPendingThisLine &&
@@ -827,7 +870,7 @@ export async function enrichTranscript(
         }
       }
 
-      if (ts !== undefined && (prevEventMs === undefined || ts > prevEventMs)) {
+      if (ts !== undefined && !isNonTimingMeta && (prevEventMs === undefined || ts > prevEventMs)) {
         prevEventMs = ts;
       }
     }

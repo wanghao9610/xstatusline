@@ -539,6 +539,107 @@ describe('Transcript Enricher Phase 2', () => {
         source: 'transcript',
       });
     });
+
+    it('measures AGY step_index PLANNER_RESPONSE forward to next tool step and excludes USER_INPUT idle gaps', async () => {
+      const dir = createTempDir('xsl-transcript-agy-forward-');
+      const transcriptPath = path.join(dir, 'transcript.jsonl');
+
+      writeJsonl(transcriptPath, [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-04T12:00:00Z' },
+        // Planner starts at 12:00:00Z, finishes when GENERIC tool step starts at 12:00:10Z (10s -> 100 tok/s)
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-04T12:00:00Z',
+          input_tokens: 5_000,
+          output_tokens: 1_000,
+        },
+        // Tool executes for 1s (12:00:10Z -> 12:00:11Z)
+        { step_index: 2, type: 'GENERIC', created_at: '2026-12-04T12:00:10Z' },
+        // Second planner starts at 12:00:11Z (only 1s after GENERIC!) and outputs 8,000 tokens over 80s (until 12:01:31Z -> 100 tok/s).
+        // Backward dt would have divided 8,000 / 1s = 8,000 tok/s!
+        {
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-04T12:00:11Z',
+          input_tokens: 8_000,
+          output_tokens: 8_000,
+        },
+        { step_index: 4, type: 'GENERIC', created_at: '2026-12-04T12:01:31Z' },
+        // Final response of turn 1 at 12:01:32Z followed by 200s of user reading/idle time before next USER_INPUT:
+        // must NOT attribute 200s of user idle time to apiDurationMs!
+        {
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-04T12:01:32Z',
+          input_tokens: 2_000,
+          output_tokens: 500,
+        },
+        { step_index: 6, type: 'USER_INPUT', created_at: '2026-12-04T12:04:52Z' },
+      ]);
+
+      const agyCtx = parseAgyPayload({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+      });
+
+      const enriched = await enrichTranscript(agyCtx, { needSpeed: true });
+      // Measured steps: step 1 (1,000 out / 10s) + step 3 (8,000 out / 80s) = 9,000 out / 90s = 100 tok/s
+      expect(enriched.session.apiDurationMs).toBe(90_000);
+      expect(enriched.speed?.outputTokPerSec).toBe(100);
+      expect(enriched.speed?.source).toBe('transcript');
+    });
+
+    it('ignores Claude attachment/metadata timestamps so assistant speed is measured from api-request/user without 0ms spikes', async () => {
+      const dir = createTempDir('xsl-transcript-claude-meta-');
+      const transcriptPath = path.join(dir, 'session.jsonl');
+
+      writeJsonl(transcriptPath, [
+        { type: 'user', timestamp: '2026-12-02T11:54:35.000Z' },
+        { type: 'api-request', timestamp: '2026-12-02T11:54:35.500Z' },
+        // Claude logs attachment at the exact millisecond the assistant response arrives (or 1ms later!)
+        { type: 'attachment', timestamp: '2026-12-02T11:54:38.000Z' },
+        {
+          type: 'assistant',
+          timestamp: '2026-12-02T11:54:38.000Z',
+          message: {
+            id: 'msg-meta-1',
+            role: 'assistant',
+            usage: { input_tokens: 100, output_tokens: 350 },
+          },
+        },
+        // 3ms later, second streaming block for same message.id (previously resolved 350 tokens over 3ms = 116,667 tok/s!)
+        {
+          type: 'assistant',
+          timestamp: '2026-12-02T11:54:38.003Z',
+          message: {
+            id: 'msg-meta-1',
+            role: 'assistant',
+            usage: { input_tokens: 100, output_tokens: 350 },
+          },
+        },
+        // Final streaming block 997ms later (total from api-request: 2.500s + 0.003s + 0.997s = 3.500s -> 100 tok/s)
+        {
+          type: 'assistant',
+          timestamp: '2026-12-02T11:54:39.000Z',
+          message: {
+            id: 'msg-meta-1',
+            role: 'assistant',
+            usage: { input_tokens: 100, output_tokens: 350 },
+          },
+        },
+      ]);
+
+      const ctx = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+      });
+
+      const enriched = await enrichTranscript(ctx, { needSpeed: true });
+      expect(enriched.session.apiDurationMs).toBe(3_500);
+      expect(enriched.speed?.outputTokPerSec).toBe(100);
+    });
   });
 
   describe('transcript prompt-cache fallback anchor & HOT active turn', () => {

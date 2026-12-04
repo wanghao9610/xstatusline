@@ -18,6 +18,14 @@ import {
 
 export type GrokParseOptions = AdapterParseOptions;
 
+/**
+ * Upper plausibility ceiling (output tok/s) for Grok's native `session_output_tokens /
+ * total_api_duration_ms` ratio. On resumed sessions, `cost.total_api_duration_ms` resets to
+ * count from resume while `session_output_tokens` remains cumulative across the whole session;
+ * values above this ceiling indicate a scope mismatch and defer to `enrichGrokSpeed` deltas.
+ */
+export const GROK_MAX_PLAUSIBLE_API_OUTPUT_TPS = 1_000;
+
 export function detectGrokPayload(payload: unknown): number {
   if (!isRecord(payload)) {
     return 0;
@@ -169,7 +177,9 @@ export function parseGrokPayload(
     }
   }
 
-  // Native token speed from `cost.total_api_duration_ms` (>= 500ms guard)
+  // Native token speed from `cost.total_api_duration_ms` (>= 500ms guard).
+  // Guard against resumed-session scope mismatch (cumulative `session_output_tokens` divided
+  // by post-resume `cost.total_api_duration_ms`), allowing `enrichGrokSpeed` to measure deltas.
   const apiDurationMs = asNumber(costRaw?.total_api_duration_ms);
   let speed: NormalizedStatusContext['speed'];
   if (apiDurationMs !== undefined && apiDurationMs >= 500) {
@@ -177,10 +187,13 @@ export function parseGrokPayload(
     const outputTokPerSec = tokensOutput !== undefined ? round2(tokensOutput / apiSec) : undefined;
     const inputTokPerSec = tokensInput !== undefined ? round2(tokensInput / apiSec) : undefined;
     const totalTokPerSec = tokensTotal !== undefined ? round2(tokensTotal / apiSec) : undefined;
+    const plausibleOutput =
+      outputTokPerSec === undefined || outputTokPerSec <= GROK_MAX_PLAUSIBLE_API_OUTPUT_TPS;
     if (
-      outputTokPerSec !== undefined ||
-      inputTokPerSec !== undefined ||
-      totalTokPerSec !== undefined
+      plausibleOutput &&
+      (outputTokPerSec !== undefined ||
+        inputTokPerSec !== undefined ||
+        totalTokPerSec !== undefined)
     ) {
       speed = {
         ...(outputTokPerSec !== undefined ? { outputTokPerSec } : {}),

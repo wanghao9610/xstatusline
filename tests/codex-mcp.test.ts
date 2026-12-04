@@ -329,6 +329,52 @@ describe('createCodexSpeedTracker edge cases', () => {
     tracker.clear();
     expect(tracker.record(makeSample('t1', 250, 500), 13_000)).toBeUndefined();
   });
+
+  it('freezes baseline during active agent.state mid-turn dOut=0 polls, handles post-active flush lag, and rejects outlier spikes', () => {
+    const tracker = createCodexSpeedTracker({ alpha: 0.4, minDeltaMs: 500 });
+    const makeStateful = (id: string, state: string, outTok: number, inTok: number) => ({
+      thread: {
+        id,
+        agent: { state },
+        usage: { total: { output_tokens: outTok, total_input_tokens: inTok } },
+      },
+    });
+
+    // Idle baseline
+    expect(tracker.record(makeStateful('t-active', 'idle', 500, 10_000), 1_000)).toBeUndefined();
+    // 30s idle wait -> turn starts at 31_000ms (anchors ts = 31_000, excluding 30s idle wait)
+    expect(
+      tracker.record(makeStateful('t-active', 'thinking', 500, 10_000), 31_000),
+    ).toBeUndefined();
+    // Mid-turn dOut=0 polls at +4s and +9.4s (600ms before batch token_count!) must NOT advance ts
+    expect(
+      tracker.record(makeStateful('t-active', 'tool_use', 500, 10_000), 35_000),
+    ).toBeUndefined();
+    expect(
+      tracker.record(makeStateful('t-active', 'thinking', 500, 10_000), 40_400),
+    ).toBeUndefined();
+    // Batch token_count arrives at 41_000ms (+800 tokens over 10s = 80 tok/s, NOT 800 / 0.6s = 1333 tok/s!)
+    expect(
+      tracker.record(makeStateful('t-active', 'thinking', 1_300, 25_000), 41_000)?.outputTokPerSec,
+    ).toBe(80);
+
+    // Active -> idle transition right before final batch flush (grace window preserves 10s active duration)
+    expect(
+      tracker.record(makeStateful('t-active', 'working', 1_300, 25_000), 45_000)?.outputTokPerSec,
+    ).toBe(80);
+    expect(
+      tracker.record(makeStateful('t-active', 'idle', 1_300, 25_000), 51_000)?.outputTokPerSec,
+    ).toBe(80);
+    // 600ms after turning idle, final +1000 tokens flush (over 10s [41s..51s] -> 100 inst -> EMA 0.4*100 + 0.6*80 = 88)
+    expect(
+      tracker.record(makeStateful('t-active', 'idle', 2_300, 40_000), 51_600)?.outputTokPerSec,
+    ).toBe(88);
+
+    // Outlier spike (> 1500 out tok/s on unanchored jump) is rejected without poisoning EMA (stays 88)
+    expect(
+      tracker.record(makeStateful('t-active', 'idle', 6_300, 90_000), 52_200)?.outputTokPerSec,
+    ).toBe(88);
+  });
 });
 
 describe('createCodexSessionTracker & Codex session/turn pipeline integration', () => {

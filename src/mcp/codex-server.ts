@@ -18,6 +18,8 @@ const MAX_SAFE_RENDER_TIMEOUT_MS = 750;
 const DEFAULT_EMA_ALPHA = 0.4;
 const MIN_SPEED_DELTA_MS = 500;
 const MAX_SPEED_DELTA_MS = 300_000;
+const CODEX_ENDED_ACTIVE_GRACE_MS = 10_000;
+const CODEX_MAX_PLAUSIBLE_OUT_TPS = 1_500;
 const MAX_TRACKED_THREADS = 64;
 const DEFAULT_WIDTH_TTL_MS = 1_500;
 const DEFAULT_DISCOVERY_TTL_MS = 5_000;
@@ -40,11 +42,32 @@ export interface CodexSpeedTracker {
   clear(): void;
 }
 
+const ACTIVE_AGENT_STATES = new Set([
+  'thinking',
+  'working',
+  'tool_use',
+  'tool-use',
+  'starting',
+  'running',
+  'reviewing',
+]);
+
+const IDLE_AGENT_STATES = new Set(['idle', 'ready', 'waiting', 'done', 'error']);
+
+function isActiveCodexAgentState(state: string): boolean {
+  if (!state || IDLE_AGENT_STATES.has(state)) {
+    return false;
+  }
+  return ACTIVE_AGENT_STATES.has(state);
+}
+
 interface ThreadSpeedSample {
   ts: number;
   lastBurstTs?: number;
   outputTokens: number;
   inputTokens: number;
+  wasActive?: boolean;
+  endedActiveAtMs?: number;
   emaOutput?: number;
   emaInput?: number;
   emaTotal?: number;
@@ -58,6 +81,10 @@ function round2(value: number): number {
  * Lightweight per-`thread.id` in-memory EMA token throughput tracker for the stateful
  * Codex MCP server. Computes `speed` (`source: 'mcp-delta'`) whenever `output_tokens`
  * increases over `500ms <= Δt <= 300_000ms`.
+ *
+ * Tracks `thread.agent.state` so mid-turn `dOut === 0` polls while the model is actively
+ * thinking/working/running tools never drag `ts` forward before a batch `token_count`
+ * arrives, and preserves a short grace window when an active turn ends right before usage flushes.
  */
 export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): CodexSpeedTracker {
   const alpha = options?.alpha ?? DEFAULT_EMA_ALPHA;
@@ -91,6 +118,10 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
         return undefined;
       }
 
+      const agent = thread && isRecord(thread.agent) ? thread.agent : undefined;
+      const agentState = typeof agent?.state === 'string' ? agent.state.trim().toLowerCase() : '';
+      const isActive = isActiveCodexAgentState(agentState);
+
       const usage = thread && isRecord(thread.usage) ? thread.usage : undefined;
       const total = usage && isRecord(usage.total) ? usage.total : undefined;
       const outputTokens =
@@ -107,20 +138,64 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
 
       const prev = threads.get(threadId);
       if (!prev || outputTokens < prev.outputTokens || now < prev.ts) {
-        setThreadSample(threadId, { ts: now, outputTokens, inputTokens });
+        setThreadSample(threadId, { ts: now, outputTokens, inputTokens, wasActive: isActive });
         return undefined;
       }
 
-      const dt = now - prev.ts;
+      const rawDt = now - prev.ts;
       const dOut = outputTokens - prev.outputTokens;
       const dIn = Math.max(0, inputTokens - prev.inputTokens);
+      const hasFreshEma =
+        prev.emaOutput !== undefined &&
+        prev.lastBurstTs !== undefined &&
+        now - prev.lastBurstTs <= maxDeltaMs;
+      const priorEma: TokenSpeedInfo | undefined =
+        hasFreshEma && prev.emaOutput !== undefined
+          ? {
+              outputTokPerSec: round2(prev.emaOutput),
+              inputTokPerSec: prev.emaInput !== undefined ? round2(prev.emaInput) : undefined,
+              totalTokPerSec: prev.emaTotal !== undefined ? round2(prev.emaTotal) : undefined,
+              source: 'mcp-delta',
+            }
+          : undefined;
 
       if (dOut > 0) {
+        let dt = rawDt;
+        if (
+          prev.endedActiveAtMs !== undefined &&
+          now - prev.endedActiveAtMs <= CODEX_ENDED_ACTIVE_GRACE_MS
+        ) {
+          const endedDur = prev.endedActiveAtMs - prev.ts;
+          if (endedDur >= minDeltaMs) {
+            dt = endedDur;
+          }
+        }
+
         if (dt >= minDeltaMs && dt <= maxDeltaMs) {
           const sec = dt / 1000;
           const instOut = dOut / sec;
           const instIn = dIn / sec;
           const instTotal = (dOut + dIn) / sec;
+
+          // Defense-in-depth outlier guard: reject implausible batch-flush spikes (> 1500 out tok/s)
+          // without poisoning EMA or losing the updated token baseline.
+          if (instOut > CODEX_MAX_PLAUSIBLE_OUT_TPS) {
+            setThreadSample(threadId, {
+              ts: now,
+              outputTokens,
+              inputTokens,
+              wasActive: isActive,
+              ...(hasFreshEma
+                ? {
+                    lastBurstTs: prev.lastBurstTs,
+                    emaOutput: prev.emaOutput,
+                    emaInput: prev.emaInput,
+                    emaTotal: prev.emaTotal,
+                  }
+                : {}),
+            });
+            return priorEma;
+          }
 
           const emaOutput =
             prev.emaOutput === undefined ? instOut : alpha * instOut + (1 - alpha) * prev.emaOutput;
@@ -136,6 +211,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
             lastBurstTs: now,
             outputTokens,
             inputTokens,
+            wasActive: isActive,
             emaOutput,
             emaInput,
             emaTotal,
@@ -151,56 +227,71 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
 
         if (dt > maxDeltaMs) {
           // Stale gap: reset baseline and drop stale EMA
-          setThreadSample(threadId, { ts: now, outputTokens, inputTokens });
+          setThreadSample(threadId, { ts: now, outputTokens, inputTokens, wasActive: isActive });
           return undefined;
         }
 
         // Sub-500ms delta: keep earlier baseline so tokens accumulate across polls, return prior EMA if fresh
         setThreadSample(threadId, prev);
-        if (
-          prev.emaOutput !== undefined &&
-          prev.lastBurstTs !== undefined &&
-          now - prev.lastBurstTs <= maxDeltaMs
-        ) {
-          return {
-            outputTokPerSec: round2(prev.emaOutput),
-            inputTokPerSec: prev.emaInput !== undefined ? round2(prev.emaInput) : undefined,
-            totalTokPerSec: prev.emaTotal !== undefined ? round2(prev.emaTotal) : undefined,
-            source: 'mcp-delta',
-          };
-        }
-        return undefined;
+        return priorEma;
       }
 
-      // No new output tokens on this poll: advance idle baseline while keeping recent EMA steady
-      const hasFreshEma =
-        prev.emaOutput !== undefined &&
-        prev.lastBurstTs !== undefined &&
-        now - prev.lastBurstTs <= maxDeltaMs;
+      const freshEmaFields = hasFreshEma
+        ? {
+            lastBurstTs: prev.lastBurstTs,
+            emaOutput: prev.emaOutput,
+            emaInput: prev.emaInput,
+            emaTotal: prev.emaTotal,
+          }
+        : {};
 
+      // No new output tokens on this poll (`dOut === 0`):
+      // - While actively thinking/working/tool_use, keep `ts` frozen at the turn start / last
+      //   token burst instead of dragging `ts` right up to the next batch `token_count`.
+      if (isActive) {
+        const nextTs = prev.wasActive ? prev.ts : now;
+        setThreadSample(threadId, {
+          ts: nextTs,
+          outputTokens,
+          inputTokens: prev.wasActive ? prev.inputTokens : inputTokens,
+          wasActive: true,
+          ...freshEmaFields,
+        });
+        return priorEma;
+      }
+
+      // Active -> idle transition with `dOut === 0`: hold `ts` across a short grace window
+      // in case Codex emits `token_count` immediately after flipping `agent.state` to idle.
+      if (prev.wasActive) {
+        setThreadSample(threadId, {
+          ts: prev.ts,
+          outputTokens,
+          inputTokens: prev.inputTokens,
+          wasActive: false,
+          endedActiveAtMs: now,
+          ...freshEmaFields,
+        });
+        return priorEma;
+      }
+
+      if (
+        prev.endedActiveAtMs !== undefined &&
+        now - prev.endedActiveAtMs <= CODEX_ENDED_ACTIVE_GRACE_MS
+      ) {
+        setThreadSample(threadId, prev);
+        return priorEma;
+      }
+
+      // Truly idle: advance baseline while keeping recent EMA steady
       setThreadSample(threadId, {
         ts: now,
         outputTokens,
         inputTokens,
-        ...(hasFreshEma
-          ? {
-              lastBurstTs: prev.lastBurstTs,
-              emaOutput: prev.emaOutput,
-              emaInput: prev.emaInput,
-              emaTotal: prev.emaTotal,
-            }
-          : {}),
+        wasActive: false,
+        ...freshEmaFields,
       });
 
-      if (hasFreshEma && prev.emaOutput !== undefined) {
-        return {
-          outputTokPerSec: round2(prev.emaOutput),
-          inputTokPerSec: prev.emaInput !== undefined ? round2(prev.emaInput) : undefined,
-          totalTokPerSec: prev.emaTotal !== undefined ? round2(prev.emaTotal) : undefined,
-          source: 'mcp-delta',
-        };
-      }
-      return undefined;
+      return priorEma;
     },
 
     clear(): void {
@@ -208,18 +299,6 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
     },
   };
 }
-
-const ACTIVE_AGENT_STATES = new Set([
-  'thinking',
-  'working',
-  'tool_use',
-  'tool-use',
-  'starting',
-  'running',
-  'reviewing',
-]);
-
-const IDLE_AGENT_STATES = new Set(['idle', 'ready', 'waiting', 'done', 'error']);
 
 export interface CodexSessionTrackerOptions {
   maxEntries?: number;
@@ -235,13 +314,6 @@ interface ThreadSessionSample {
   turnStartedAt?: number;
   turnCount: number;
   isActive: boolean;
-}
-
-function isActiveCodexAgentState(state: string): boolean {
-  if (!state || IDLE_AGENT_STATES.has(state)) {
-    return false;
-  }
-  return ACTIVE_AGENT_STATES.has(state);
 }
 
 /**

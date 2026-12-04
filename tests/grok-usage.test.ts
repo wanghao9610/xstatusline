@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -802,6 +803,333 @@ describe('Grok session speed delta enricher (enrichGrokSpeed)', () => {
     });
     expect(nativeSpeedStatus.speed?.source).toBe('api-duration');
     expect(enrichGrokSpeed(nativeSpeedStatus, { cacheDir, now: NOW })).toBe(nativeSpeedStatus);
+  });
+
+  it('prevents thousands-of-tok/s spikes when mid-turn dOut=0 ticks or delayed usage flushes precede a batch token jump', () => {
+    const cacheDir = createTempDir('xsl-grok-speed-batch-');
+
+    // Scenario A (live multi-turn bug): Turn 1 finishes (964 out over 16.44s -> 58.64 tok/s),
+    // then Turn 2 runs for 78s with repeated mid-turn dOut=0 updates (including one 620ms before
+    // Turn 2 finishes), and usage jumps +1601 tokens in one batch while turn.started_at_ms is still set.
+    const t1End = NOW;
+    const e1 = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-a',
+          turn: { started_at_ms: t1End - 16_440 },
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        t1End,
+      ),
+      { cacheDir, now: t1End },
+    );
+    expect(e1.speed?.outputTokPerSec).toBe(58.64);
+
+    // Turn 1 clears
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-a',
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        t1End + 400,
+      ),
+      { cacheDir, now: t1End + 400 },
+    );
+
+    // Turn 2 starts 137s later and runs 78.4s with repeated dOut=0 ticks (including 620ms before end!)
+    const t2Start = t1End + 137_000;
+    for (const offsetMs of [200, 27_000, 32_000, 77_800]) {
+      const mid = enrichGrokSpeed(
+        makeGrokStatus(
+          {
+            session_id: 'grok-batch-a',
+            prompt_id: 'prompt-turn-2',
+            turn: { started_at_ms: t2Start },
+            context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+          },
+          t2Start + offsetMs,
+        ),
+        { cacheDir, now: t2Start + offsetMs },
+      );
+      expect(mid.speed?.outputTokPerSec).toBe(58.64);
+    }
+
+    // Stale refresh_interval replay 300ms before end must also never advance ts
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-a',
+          trigger: 'refresh_interval',
+          prompt_id: 'prompt-turn-2',
+          turn: { started_at_ms: t2Start },
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        t2Start + 78_100,
+      ),
+      { cacheDir, now: t2Start + 78_100 },
+    );
+
+    // Turn 2 batch usage arrives 620ms after the last mid-turn tick: +1601 tokens over 78.42s = 20.42 tok/s
+    // (Previously computed 1601 / 0.62s = 2582.26 tok/s!)
+    const t2End = t2Start + 78_420;
+    const e2 = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-a',
+          prompt_id: 'prompt-turn-2',
+          turn: { started_at_ms: t2Start },
+          context_window: { session_input_tokens: 369_678, session_output_tokens: 2_565 },
+        },
+        t2End,
+      ),
+      { cacheDir, now: t2End },
+    );
+    expect(e2.speed?.outputTokPerSec).toBe(20.42);
+    expect(e2.speed?.source).toBe('session-delta');
+
+    // Scenario B (delayed usage.json flush): turn.started_at_ms clears at T + 77.8s with dOut=0,
+    // then usage.json commits 620ms later with turn absent. Must measure against turn start (~20.58 tok/s),
+    // NOT 1601 / 0.62s = 2582.3 tok/s!
+    const bStart = NOW + 500_000;
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-b',
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        bStart - 5_000,
+      ),
+      { cacheDir, now: bStart - 5_000 },
+    );
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-b',
+          prompt_id: 'prompt-b2',
+          turn: { started_at_ms: bStart },
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        bStart + 30_000,
+      ),
+      { cacheDir, now: bStart + 30_000 },
+    );
+    // Turn ends in UI (turn cleared, dOut still 0)
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-b',
+          context_window: { session_input_tokens: 89_873, session_output_tokens: 964 },
+        },
+        bStart + 77_800,
+      ),
+      { cacheDir, now: bStart + 77_800 },
+    );
+    // 620ms later, usage.json finishes flushing (+1601 output tokens, turn still absent)
+    const bFlushed = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-batch-b',
+          context_window: { session_input_tokens: 369_678, session_output_tokens: 2_565 },
+        },
+        bStart + 78_420,
+      ),
+      { cacheDir, now: bStart + 78_420 },
+    );
+    // 1601 / 77.8s = 20.58 tok/s
+    expect(bFlushed.speed?.outputTokPerSec).toBe(20.58);
+  });
+
+  it('guards resumed multi-turn sessions, long Turn 1 (>5m), resumed api_duration_ms deltas, and corrupted legacy cache entries', () => {
+    const cacheDir = createTempDir('xsl-grok-speed-guards-');
+
+    // 1. Resumed multi-turn session with 15,454 pre-existing output tokens and short attach duration (2s):
+    //    must NOT emit 15454 / 2s = 7727 tok/s!
+    const resumedAttach = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-resumed',
+          cost: { total_duration_ms: 2_000 },
+          context_window: { session_input_tokens: 584_663, session_output_tokens: 15_454 },
+        },
+        NOW,
+      ),
+      { cacheDir, now: NOW },
+    );
+    expect(resumedAttach.speed).toBeUndefined();
+
+    // Starting Turn 8 (1.5s elapsed, dOut === 0) must NOT divide cumulative 15,454 by 1.5s!
+    const turn8Start = NOW + 10_000;
+    const resumedMidTurn = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-resumed',
+          prompt_id: 'prompt-8',
+          turn: { started_at_ms: turn8Start },
+          cost: { total_duration_ms: 13_500 },
+          context_window: { session_input_tokens: 584_663, session_output_tokens: 15_454 },
+        },
+        turn8Start + 1_500,
+      ),
+      { cacheDir, now: turn8Start + 1_500 },
+    );
+    expect(resumedMidTurn.speed).toBeUndefined();
+
+    // Completing Turn 8 after 40s with +2,400 output tokens produces exact 60.0 tok/s
+    const resumedDone = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-resumed',
+          prompt_id: 'prompt-8',
+          turn: { started_at_ms: turn8Start },
+          cost: { total_duration_ms: 52_000 },
+          context_window: { session_input_tokens: 680_000, session_output_tokens: 17_854 },
+        },
+        turn8Start + 40_000,
+      ),
+      { cacheDir, now: turn8Start + 40_000 },
+    );
+    expect(resumedDone.speed?.outputTokPerSec).toBe(60);
+
+    // 2. Long Turn 1 (> 5 min, starting from outputTokens=0) gets an exact measured delta
+    const longStart = NOW + 100_000;
+    const z1 = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-long-t1',
+          prompt_id: 'prompt-1',
+          turn: { started_at_ms: longStart },
+          context_window: { session_input_tokens: 0, session_output_tokens: 0 },
+        },
+        longStart + 500,
+      ),
+      { cacheDir, now: longStart + 500 },
+    );
+    expect(z1.speed).toBeUndefined();
+    const zDone = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-long-t1',
+          context_window: { session_input_tokens: 309_925, session_output_tokens: 15_426 },
+        },
+        longStart + 365_000,
+      ),
+      { cacheDir, now: longStart + 365_000 },
+    );
+    // 15426 / 365s = 42.26 tok/s
+    expect(zDone.speed?.outputTokPerSec).toBe(42.26);
+
+    // 3. Resumed session where cost.total_api_duration_ms resets to 0 on resume:
+    //    parseGrokPayload defers implausible 15754 / 3s = 5251 tok/s, and enrichGrokSpeed
+    //    measures the exact delta 300 / 3s = 100 tok/s!
+    const apiBase = makeGrokStatus(
+      {
+        session_id: 'grok-resumed-api',
+        cost: { total_api_duration_ms: 0 },
+        context_window: { session_input_tokens: 500_000, session_output_tokens: 15_454 },
+      },
+      NOW,
+    );
+    expect(apiBase.speed).toBeUndefined();
+    enrichGrokSpeed(apiBase, { cacheDir, now: NOW });
+
+    const apiAfterTurn = makeGrokStatus(
+      {
+        session_id: 'grok-resumed-api',
+        turn: { started_at_ms: NOW + 5_000 },
+        cost: { total_api_duration_ms: 3_000 },
+        context_window: { session_input_tokens: 520_000, session_output_tokens: 15_754 },
+      },
+      NOW + 15_000,
+    );
+    expect(apiAfterTurn.speed).toBeUndefined();
+    expect(apiAfterTurn.session.apiDurationMs).toBe(3_000);
+    const apiEnriched = enrichGrokSpeed(apiAfterTurn, { cacheDir, now: NOW + 15_000 });
+    expect(apiEnriched.speed?.outputTokPerSec).toBe(100);
+
+    // 4. Unanchored outlier burst (+4000 tokens in 600ms = 6666 tok/s) is rejected without poisoning EMA
+    enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-outlier',
+          context_window: { session_input_tokens: 10_000, session_output_tokens: 1_000 },
+        },
+        NOW,
+      ),
+      { cacheDir, now: NOW },
+    );
+    const okSample = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-outlier',
+          context_window: { session_input_tokens: 12_000, session_output_tokens: 1_200 },
+        },
+        NOW + 2_000,
+      ),
+      { cacheDir, now: NOW + 2_000 },
+    );
+    expect(okSample.speed?.outputTokPerSec).toBe(100);
+    const spikeSample = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: 'grok-outlier',
+          context_window: { session_input_tokens: 100_000, session_output_tokens: 5_200 },
+        },
+        NOW + 2_600,
+      ),
+      { cacheDir, now: NOW + 2_600 },
+    );
+    // Preserves 100 tok/s instead of spiking to 6666 tok/s
+    expect(spikeSample.speed?.outputTokPerSec).toBe(100);
+
+    // 5. Legacy corrupted cache file (v0.2.0 entry with 2582.26 tok/s) self-heals immediately
+    const legacySessionId = 'grok-legacy-corrupt';
+    const legacyHash = crypto
+      .createHash('sha256')
+      .update(legacySessionId)
+      .digest('hex')
+      .slice(0, 24);
+    fs.writeFileSync(
+      path.join(cacheDir, `grok-speed-${legacyHash}.json`),
+      JSON.stringify({
+        createdAt: NOW - 10_000,
+        expiresAt: NOW + 590_000,
+        value: {
+          ts: NOW - 10_000,
+          lastBurstTs: NOW - 20_000,
+          outputTokens: 2_565,
+          inputTokens: 369_678,
+          lastOutputTokPerSec: 2582.26,
+          lastInputTokPerSec: 451298.39,
+          lastTotalTokPerSec: 453880.65,
+          isEstimate: false,
+        },
+      }),
+      'utf8',
+    );
+    const healedIdle = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: legacySessionId,
+          context_window: { session_input_tokens: 369_678, session_output_tokens: 2_565 },
+        },
+        NOW,
+      ),
+      { cacheDir, now: NOW },
+    );
+    expect(healedIdle.speed).toBeUndefined();
+    const healedNext = enrichGrokSpeed(
+      makeGrokStatus(
+        {
+          session_id: legacySessionId,
+          context_window: { session_input_tokens: 380_000, session_output_tokens: 2_765 },
+        },
+        NOW + 2_000,
+      ),
+      { cacheDir, now: NOW + 2_000 },
+    );
+    // Clean 100 tok/s with ZERO EMA carryover from 2582.26
+    expect(healedNext.speed?.outputTokPerSec).toBe(100);
   });
 });
 

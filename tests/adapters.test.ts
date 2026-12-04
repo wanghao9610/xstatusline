@@ -606,6 +606,21 @@ describe('GrokAdapter', () => {
     const idleCtx = grokAdapter.parse({ trigger: 'refresh_interval', cwd: '/repo' });
     expect(idleCtx.session.turnDurationMs).toBeUndefined();
   });
+
+  it('defers implausible native api-duration speed (> 1000 out tok/s) on resumed Grok sessions while retaining apiDurationMs', () => {
+    const resumedCtx = grokAdapter.parse({
+      schema_version: 1,
+      trigger: 'state',
+      cwd: '/repo',
+      cost: { total_api_duration_ms: 2_000 },
+      context_window: {
+        session_input_tokens: 584_663,
+        session_output_tokens: 15_454,
+      },
+    });
+    expect(resumedCtx.session.apiDurationMs).toBe(2_000);
+    expect(resumedCtx.speed).toBeUndefined();
+  });
 });
 
 describe('CodexAdapter', () => {

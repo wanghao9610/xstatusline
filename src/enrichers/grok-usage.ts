@@ -24,10 +24,15 @@ const GROK_CLI_SUBPROCESS_GUARD_ENV = 'XSTATUSLINE_GROK_USAGE_SUBPROCESS';
 
 export const GROK_SPEED_CACHE_NAMESPACE = 'grok-speed';
 export const GROK_SPEED_CACHE_TTL_MS = 10 * 60 * 1_000;
+const GROK_SPEED_CACHE_VERSION = 2;
 const GROK_SPEED_EMA_ALPHA = 0.4;
 const GROK_SPEED_MIN_DELTA_MS = 500;
 const GROK_SPEED_MAX_DELTA_MS = 300_000;
+const GROK_SPEED_MAX_TURN_DELTA_MS = 30 * 60 * 1_000;
+const GROK_SPEED_ENDED_TURN_GRACE_MS = 15_000;
 const GROK_SPEED_SHORT_SESSION_MAX_MS = 120_000;
+const GROK_SPEED_MAX_ESTIMATE_OUT_TPS = 500;
+const GROK_SPEED_MAX_PLAUSIBLE_OUT_TPS = 1_500;
 
 export interface GrokUsageCachePayload {
   fetched_at?: number;
@@ -78,10 +83,17 @@ export interface GrokSpeedEnrichOptions {
 }
 
 interface GrokSpeedCacheEntry {
+  v?: number;
   ts: number;
   lastBurstTs?: number;
+  lastTokenChangeTs?: number;
   outputTokens: number;
   inputTokens: number;
+  activeTurnStartedAtMs?: number;
+  activePromptId?: string;
+  endedTurnStartedAtMs?: number;
+  endedTurnAtMs?: number;
+  apiDurationMs?: number;
   lastOutputTokPerSec?: number;
   lastInputTokPerSec?: number;
   lastTotalTokPerSec?: number;
@@ -878,22 +890,55 @@ export async function enrichGrokUsage(
   }
 }
 
+function isPlausibleOutputTokPerSec(value: number | undefined): value is number {
+  return (
+    value !== undefined &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    value <= GROK_SPEED_MAX_PLAUSIBLE_OUT_TPS
+  );
+}
+
+function extractGrokTurnStartedAtMs(
+  status: NormalizedStatusContext,
+  now: number,
+): number | undefined {
+  if (isRecord(status.rawPayload) && isRecord(status.rawPayload.turn)) {
+    if ('started_at_ms' in status.rawPayload.turn) {
+      const rawStarted = asNumber(status.rawPayload.turn.started_at_ms);
+      return rawStarted !== undefined && rawStarted > 0 ? Math.min(rawStarted, now) : undefined;
+    }
+  }
+  const turnDur = status.session.turnDurationMs;
+  if (turnDur !== undefined && Number.isFinite(turnDur) && turnDur >= 0) {
+    return now - turnDur;
+  }
+  return undefined;
+}
+
 function estimateInitialGrokSpeed(
   status: NormalizedStatusContext,
   outputTokens: number,
   inputTokens: number,
   minDeltaMs: number,
-  maxDeltaMs: number,
+  maxTurnDeltaMs: number,
 ): TokenSpeedInfo | undefined {
   const turnMs = status.session.turnDurationMs;
-  if (turnMs !== undefined && turnMs >= minDeltaMs && turnMs <= maxDeltaMs) {
-    const sec = turnMs / 1_000;
-    return {
-      outputTokPerSec: round2(outputTokens / sec),
-      inputTokPerSec: round2(inputTokens / sec),
-      totalTokPerSec: round2((outputTokens + inputTokens) / sec),
-      source: 'session-delta',
-    };
+  if (turnMs !== undefined) {
+    if (turnMs >= minDeltaMs && turnMs <= maxTurnDeltaMs) {
+      const sec = turnMs / 1_000;
+      const outputTokPerSec = round2(outputTokens / sec);
+      if (outputTokPerSec > 0 && outputTokPerSec <= GROK_SPEED_MAX_ESTIMATE_OUT_TPS) {
+        return {
+          outputTokPerSec,
+          inputTokPerSec: round2(inputTokens / sec),
+          totalTokPerSec: round2((outputTokens + inputTokens) / sec),
+          source: 'session-delta',
+        };
+      }
+    }
+    // Active turn is present, so never fall through to attach-relative `durationMs`.
+    return undefined;
   }
 
   const durationMs = status.session.durationMs;
@@ -903,23 +948,22 @@ function estimateInitialGrokSpeed(
     durationMs <= GROK_SPEED_SHORT_SESSION_MAX_MS
   ) {
     const sec = durationMs / 1_000;
-    return {
-      outputTokPerSec: round2(outputTokens / sec),
-      inputTokPerSec: round2(inputTokens / sec),
-      totalTokPerSec: round2((outputTokens + inputTokens) / sec),
-      source: 'session-delta',
-    };
+    const outputTokPerSec = round2(outputTokens / sec);
+    if (outputTokPerSec > 0 && outputTokPerSec <= GROK_SPEED_MAX_ESTIMATE_OUT_TPS) {
+      return {
+        outputTokPerSec,
+        inputTokPerSec: round2(inputTokens / sec),
+        totalTokPerSec: round2((outputTokens + inputTokens) / sec),
+        source: 'session-delta',
+      };
+    }
   }
 
   return undefined;
 }
 
 function toSpeedInfoFromCache(entry: GrokSpeedCacheEntry): TokenSpeedInfo | undefined {
-  if (
-    entry.lastOutputTokPerSec === undefined ||
-    !Number.isFinite(entry.lastOutputTokPerSec) ||
-    entry.lastOutputTokPerSec <= 0
-  ) {
+  if (!isPlausibleOutputTokPerSec(entry.lastOutputTokPerSec)) {
     return undefined;
   }
   return {
@@ -936,9 +980,17 @@ function toSpeedInfoFromCache(entry: GrokSpeedCacheEntry): TokenSpeedInfo | unde
 
 /**
  * Lightweight per-session EMA token throughput enricher for Grok CLI when
- * `cost.total_api_duration_ms` is absent or 0. Stores a tiny per-session state file
- * in the atomic TTL cache (`10 min` TTL), preserves last measured speed between turns,
- * and gracefully estimates initial speed from active turn or short session duration.
+ * `cost.total_api_duration_ms` is absent, 0, or mismatched on a resumed session.
+ *
+ * Key invariants for Grok CLI's batch-updated `session_output_tokens`:
+ * - Tracks `turn.started_at_ms` / `prompt_id` so mid-turn `dOut === 0` ticks and
+ *   stale `refresh_interval` replays NEVER advance the delta baseline `ts` before
+ *   the turn's batch usage flush arrives.
+ * - Retains an `endedTurnStartedAtMs` grace window (15s) when `turn.started_at_ms`
+ *   clears slightly before `usage.json` commits, preventing sub-second `dt` spikes.
+ * - Tracks `outputTokens === 0` baselines during Turn 1 and guards cold-start
+ *   estimates and delta outliers so resumed/multi-turn sessions never divide
+ *   cumulative session tokens by a short turn or attach duration.
  */
 export function enrichGrokSpeed(
   status: NormalizedStatusContext,
@@ -949,17 +1001,16 @@ export function enrichGrokSpeed(
   }
 
   try {
-    const outputTokens = status.tokens?.output;
     const sessionId = status.session.id?.trim();
-    if (
-      outputTokens === undefined ||
-      !Number.isFinite(outputTokens) ||
-      outputTokens <= 0 ||
-      !sessionId
-    ) {
+    if (!sessionId) {
       return status;
     }
 
+    const rawOutput = status.tokens?.output;
+    const outputTokens =
+      rawOutput !== undefined && Number.isFinite(rawOutput) && rawOutput >= 0
+        ? rawOutput
+        : undefined;
     const inputTokens =
       status.tokens?.input !== undefined && Number.isFinite(status.tokens.input)
         ? Math.max(0, status.tokens.input)
@@ -969,7 +1020,20 @@ export function enrichGrokSpeed(
     const alpha = options?.alpha ?? GROK_SPEED_EMA_ALPHA;
     const minDeltaMs = options?.minDeltaMs ?? GROK_SPEED_MIN_DELTA_MS;
     const maxDeltaMs = options?.maxDeltaMs ?? GROK_SPEED_MAX_DELTA_MS;
+    const maxTurnDeltaMs =
+      options?.maxDeltaMs !== undefined ? maxDeltaMs : GROK_SPEED_MAX_TURN_DELTA_MS;
     const cacheOpts = { cacheDir: options?.cacheDir, now };
+
+    const trigger = extractGrokTrigger(status.rawPayload);
+    const turnStartedAtMs = extractGrokTurnStartedAtMs(status, now);
+    const promptId = status.session.promptId;
+    const isTurnActive = turnStartedAtMs !== undefined || Boolean(promptId);
+    const apiDurationMs =
+      status.session.apiDurationMs !== undefined &&
+      Number.isFinite(status.session.apiDurationMs) &&
+      status.session.apiDurationMs >= 0
+        ? status.session.apiDurationMs
+        : undefined;
 
     const prev = readCache<GrokSpeedCacheEntry>(
       GROK_SPEED_CACHE_NAMESPACE,
@@ -978,21 +1042,131 @@ export function enrichGrokSpeed(
       cacheOpts,
     );
 
+    // Record zero-token Turn 1 baseline so the first batch usage flush gets a true turn delta
+    // even if `turn.started_at_ms` clears just before `usage.json` commits.
+    if (outputTokens === undefined || outputTokens === 0) {
+      if ((outputTokens === 0 || isTurnActive) && trigger !== 'refresh_interval') {
+        if (!prev || prev.outputTokens > 0 || now < prev.ts) {
+          writeCache<GrokSpeedCacheEntry>(
+            GROK_SPEED_CACHE_NAMESPACE,
+            sessionId,
+            {
+              v: GROK_SPEED_CACHE_VERSION,
+              ts: turnStartedAtMs ?? now,
+              outputTokens: 0,
+              inputTokens,
+              ...(isTurnActive
+                ? {
+                    activeTurnStartedAtMs: turnStartedAtMs ?? now,
+                    ...(promptId ? { activePromptId: promptId } : {}),
+                  }
+                : {}),
+              ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+            },
+            GROK_SPEED_CACHE_TTL_MS,
+            cacheOpts,
+          );
+        } else if (isTurnActive) {
+          const isSameTurn =
+            (turnStartedAtMs !== undefined && prev.activeTurnStartedAtMs === turnStartedAtMs) ||
+            (turnStartedAtMs === undefined &&
+              promptId !== undefined &&
+              prev.activePromptId === promptId &&
+              prev.activeTurnStartedAtMs !== undefined);
+          const nextActiveStart = isSameTurn
+            ? prev.activeTurnStartedAtMs!
+            : (turnStartedAtMs ?? now);
+          writeCache<GrokSpeedCacheEntry>(
+            GROK_SPEED_CACHE_NAMESPACE,
+            sessionId,
+            {
+              v: GROK_SPEED_CACHE_VERSION,
+              ts: isSameTurn ? prev.ts : nextActiveStart,
+              outputTokens: 0,
+              inputTokens: prev.inputTokens,
+              activeTurnStartedAtMs: nextActiveStart,
+              ...(promptId
+                ? { activePromptId: promptId }
+                : isSameTurn && prev.activePromptId
+                  ? { activePromptId: prev.activePromptId }
+                  : {}),
+              ...(apiDurationMs !== undefined
+                ? { apiDurationMs }
+                : prev.apiDurationMs !== undefined
+                  ? { apiDurationMs: prev.apiDurationMs }
+                  : {}),
+            },
+            GROK_SPEED_CACHE_TTL_MS,
+            cacheOpts,
+          );
+        } else if (prev.activeTurnStartedAtMs !== undefined) {
+          writeCache<GrokSpeedCacheEntry>(
+            GROK_SPEED_CACHE_NAMESPACE,
+            sessionId,
+            {
+              v: GROK_SPEED_CACHE_VERSION,
+              ts: prev.activeTurnStartedAtMs,
+              outputTokens: 0,
+              inputTokens: prev.inputTokens,
+              endedTurnStartedAtMs: prev.activeTurnStartedAtMs,
+              endedTurnAtMs: now,
+              ...(apiDurationMs !== undefined
+                ? { apiDurationMs }
+                : prev.apiDurationMs !== undefined
+                  ? { apiDurationMs: prev.apiDurationMs }
+                  : {}),
+            },
+            GROK_SPEED_CACHE_TTL_MS,
+            cacheOpts,
+          );
+        } else if (
+          prev.endedTurnStartedAtMs !== undefined &&
+          prev.endedTurnAtMs !== undefined &&
+          now - prev.endedTurnAtMs <= GROK_SPEED_ENDED_TURN_GRACE_MS
+        ) {
+          // Wait for delayed Turn 1 usage flush without advancing `ts`.
+        } else {
+          writeCache<GrokSpeedCacheEntry>(
+            GROK_SPEED_CACHE_NAMESPACE,
+            sessionId,
+            {
+              v: GROK_SPEED_CACHE_VERSION,
+              ts: now,
+              outputTokens: 0,
+              inputTokens,
+              ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+            },
+            GROK_SPEED_CACHE_TTL_MS,
+            cacheOpts,
+          );
+        }
+      }
+      return status;
+    }
+
+    // Cold start, counter drop, or backwards clock skew.
     if (!prev || outputTokens < prev.outputTokens || now < prev.ts) {
-      const initial = estimateInitialGrokSpeed(
-        status,
-        outputTokens,
-        inputTokens,
-        minDeltaMs,
-        maxDeltaMs,
-      );
+      const isBackwardsClock = Boolean(prev && now < prev.ts);
+      const initial =
+        !isBackwardsClock && trigger !== 'refresh_interval'
+          ? estimateInitialGrokSpeed(status, outputTokens, inputTokens, minDeltaMs, maxTurnDeltaMs)
+          : undefined;
       writeCache<GrokSpeedCacheEntry>(
         GROK_SPEED_CACHE_NAMESPACE,
         sessionId,
         {
-          ts: now,
+          v: GROK_SPEED_CACHE_VERSION,
+          ts: isTurnActive && !initial ? (turnStartedAtMs ?? now) : now,
           outputTokens,
           inputTokens,
+          ...(initial ? { lastTokenChangeTs: now } : {}),
+          ...(isTurnActive
+            ? {
+                activeTurnStartedAtMs: turnStartedAtMs ?? now,
+                ...(promptId ? { activePromptId: promptId } : {}),
+              }
+            : {}),
+          ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
           ...(initial
             ? {
                 lastBurstTs: now,
@@ -1009,18 +1183,116 @@ export function enrichGrokSpeed(
       return initial ? { ...status, speed: initial } : status;
     }
 
-    const dt = now - prev.ts;
+    const prevLastTokenChangeTs = prev.lastTokenChangeTs ?? prev.lastBurstTs;
     const dOut = outputTokens - prev.outputTokens;
     const dIn = Math.max(0, inputTokens - prev.inputTokens);
+    const isLastFresh =
+      isPlausibleOutputTokPerSec(prev.lastOutputTokPerSec) &&
+      (prev.lastBurstTs === undefined || now - prev.lastBurstTs <= GROK_SPEED_CACHE_TTL_MS);
+    const priorSpeed = isLastFresh ? toSpeedInfoFromCache(prev) : undefined;
 
     if (dOut > 0) {
-      if (dt >= minDeltaMs && dt <= maxDeltaMs) {
+      // Resolve authoritative turn start timestamp for this token increment:
+      // 1. Live `turn.started_at_ms` in current payload
+      // 2. Cached `activeTurnStartedAtMs` from mid-turn ticks
+      // 3. Recently ended turn (`endedTurnStartedAtMs`) awaiting delayed `usage.json` flush
+      let turnStart: number | undefined;
+      let usedEndedTurn = false;
+      if (turnStartedAtMs !== undefined) {
+        turnStart = turnStartedAtMs;
+      } else if (prev.activeTurnStartedAtMs !== undefined && prev.activeTurnStartedAtMs <= now) {
+        turnStart = prev.activeTurnStartedAtMs;
+      } else if (
+        prev.endedTurnStartedAtMs !== undefined &&
+        prev.endedTurnAtMs !== undefined &&
+        prev.endedTurnStartedAtMs <= now &&
+        now - prev.endedTurnAtMs <= GROK_SPEED_ENDED_TURN_GRACE_MS
+      ) {
+        turnStart = prev.endedTurnStartedAtMs;
+        usedEndedTurn = true;
+      }
+
+      const hadTokenChangeInThisTurn =
+        turnStart !== undefined &&
+        prevLastTokenChangeTs !== undefined &&
+        prevLastTokenChangeTs >= turnStart;
+
+      let wallDt: number;
+      if (usedEndedTurn && !hadTokenChangeInThisTurn && prev.endedTurnAtMs !== undefined) {
+        const endedTurnDur = prev.endedTurnAtMs - turnStart!;
+        wallDt = endedTurnDur >= minDeltaMs ? endedTurnDur : now - turnStart!;
+      } else {
+        const effectiveStartTs =
+          turnStart !== undefined && !hadTokenChangeInThisTurn ? turnStart : prev.ts;
+        wallDt = now - effectiveStartTs;
+      }
+
+      let apiDt: number | undefined;
+      if (apiDurationMs !== undefined) {
+        if (prev.apiDurationMs !== undefined && apiDurationMs > prev.apiDurationMs) {
+          apiDt = apiDurationMs - prev.apiDurationMs;
+        } else if (
+          prev.apiDurationMs === undefined &&
+          apiDurationMs >= minDeltaMs &&
+          wallDt > 0 &&
+          apiDurationMs <= wallDt + 1_000
+        ) {
+          apiDt = apiDurationMs;
+        }
+      }
+
+      const dt = apiDt !== undefined && apiDt >= minDeltaMs ? apiDt : wallDt;
+      const effectiveMaxDeltaMs = turnStart !== undefined ? maxTurnDeltaMs : maxDeltaMs;
+
+      if (dt >= minDeltaMs && dt <= effectiveMaxDeltaMs) {
         const sec = dt / 1_000;
         const instOut = dOut / sec;
         const instIn = dIn / sec;
         const instTotal = (dOut + dIn) / sec;
 
-        const hasMeasuredPrev = prev.lastOutputTokPerSec !== undefined && prev.isEstimate !== true;
+        const nextActiveTurnFields = isTurnActive
+          ? {
+              activeTurnStartedAtMs: turnStartedAtMs ?? prev.activeTurnStartedAtMs ?? now,
+              ...(promptId
+                ? { activePromptId: promptId }
+                : prev.activePromptId
+                  ? { activePromptId: prev.activePromptId }
+                  : {}),
+            }
+          : {};
+
+        // Defense-in-depth outlier guard: reject implausible batch-flush spikes (> 1500 out tok/s)
+        // without poisoning the EMA or losing the updated token baseline.
+        if (instOut > GROK_SPEED_MAX_PLAUSIBLE_OUT_TPS) {
+          writeCache<GrokSpeedCacheEntry>(
+            GROK_SPEED_CACHE_NAMESPACE,
+            sessionId,
+            {
+              v: GROK_SPEED_CACHE_VERSION,
+              ts: now,
+              lastTokenChangeTs: now,
+              outputTokens,
+              inputTokens,
+              ...nextActiveTurnFields,
+              ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+              ...(priorSpeed
+                ? {
+                    lastBurstTs: prev.lastBurstTs,
+                    lastOutputTokPerSec: prev.lastOutputTokPerSec,
+                    lastInputTokPerSec: prev.lastInputTokPerSec,
+                    lastTotalTokPerSec: prev.lastTotalTokPerSec,
+                    isEstimate: prev.isEstimate,
+                  }
+                : {}),
+            },
+            GROK_SPEED_CACHE_TTL_MS,
+            cacheOpts,
+          );
+          return priorSpeed ? { ...status, speed: priorSpeed } : status;
+        }
+
+        const hasMeasuredPrev =
+          isPlausibleOutputTokPerSec(prev.lastOutputTokPerSec) && prev.isEstimate !== true;
         const emaOut = hasMeasuredPrev
           ? alpha * instOut + (1 - alpha) * prev.lastOutputTokPerSec!
           : instOut;
@@ -1037,10 +1309,14 @@ export function enrichGrokSpeed(
           GROK_SPEED_CACHE_NAMESPACE,
           sessionId,
           {
+            v: GROK_SPEED_CACHE_VERSION,
             ts: now,
             lastBurstTs: now,
+            lastTokenChangeTs: now,
             outputTokens,
             inputTokens,
+            ...nextActiveTurnFields,
+            ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
             lastOutputTokPerSec: emaOut,
             lastInputTokPerSec: emaIn,
             lastTotalTokPerSec: emaTotal,
@@ -1061,108 +1337,162 @@ export function enrichGrokSpeed(
         };
       }
 
-      if (dt > maxDeltaMs) {
-        const initial = estimateInitialGrokSpeed(
-          status,
-          outputTokens,
-          inputTokens,
-          minDeltaMs,
-          maxDeltaMs,
-        );
+      if (dt > effectiveMaxDeltaMs) {
+        // Stale gap: reset baseline cleanly (never divide cumulative session tokens by a short turn).
         writeCache<GrokSpeedCacheEntry>(
           GROK_SPEED_CACHE_NAMESPACE,
           sessionId,
           {
+            v: GROK_SPEED_CACHE_VERSION,
             ts: now,
+            lastTokenChangeTs: now,
             outputTokens,
             inputTokens,
-            ...(initial
+            ...(isTurnActive
               ? {
-                  lastBurstTs: now,
-                  lastOutputTokPerSec: initial.outputTokPerSec,
-                  lastInputTokPerSec: initial.inputTokPerSec,
-                  lastTotalTokPerSec: initial.totalTokPerSec,
-                  isEstimate: true,
+                  activeTurnStartedAtMs: turnStartedAtMs ?? now,
+                  ...(promptId ? { activePromptId: promptId } : {}),
                 }
               : {}),
+            ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
           },
           GROK_SPEED_CACHE_TTL_MS,
           cacheOpts,
         );
-        return initial ? { ...status, speed: initial } : status;
+        return status;
       }
 
-      // Sub-minDeltaMs burst: keep earlier baseline so tokens accumulate across rapid updates
-      const priorSpeed = toSpeedInfoFromCache(prev);
-      if (priorSpeed) {
-        return { ...status, speed: priorSpeed };
-      }
-      const initial = estimateInitialGrokSpeed(
-        status,
-        outputTokens,
-        inputTokens,
-        minDeltaMs,
-        maxDeltaMs,
-      );
-      return initial ? { ...status, speed: initial } : status;
+      // Sub-minDeltaMs burst: keep earlier baseline so tokens accumulate across rapid updates.
+      return priorSpeed ? { ...status, speed: priorSpeed } : status;
     }
 
-    // Output token count unchanged: advance idle baseline (`ts: now`) so idle wait time
-    // between turns does not dilute the next active burst's `dt`, while preserving recent speed.
-    const isLastFresh =
-      prev.lastOutputTokPerSec !== undefined &&
-      prev.lastOutputTokPerSec > 0 &&
-      (prev.lastBurstTs === undefined || now - prev.lastBurstTs <= GROK_SPEED_CACHE_TTL_MS);
+    // Output token count unchanged (`dOut === 0`):
+    // 1. Stale `refresh_interval` timer replay: never advance `ts` or disturb active turn state.
+    //    If a turn is actively in flight, keep its cache entry alive verbatim so long turns
+    //    (> 10 min) do not lose `activeTurnStartedAtMs` before the turn finishes.
+    if (trigger === 'refresh_interval') {
+      if (prev.activeTurnStartedAtMs !== undefined) {
+        writeCache<GrokSpeedCacheEntry>(
+          GROK_SPEED_CACHE_NAMESPACE,
+          sessionId,
+          prev,
+          GROK_SPEED_CACHE_TTL_MS,
+          cacheOpts,
+        );
+      }
+      return priorSpeed ? { ...status, speed: priorSpeed } : status;
+    }
 
-    if (isLastFresh) {
-      writeCache<GrokSpeedCacheEntry>(
-        GROK_SPEED_CACHE_NAMESPACE,
-        sessionId,
-        {
-          ts: now,
+    const preservedSpeedFields = priorSpeed
+      ? {
           lastBurstTs: prev.lastBurstTs,
-          outputTokens,
-          inputTokens,
           lastOutputTokPerSec: prev.lastOutputTokPerSec,
           lastInputTokPerSec: prev.lastInputTokPerSec,
           lastTotalTokPerSec: prev.lastTotalTokPerSec,
           isEstimate: prev.isEstimate,
+        }
+      : {};
+    const preservedTokenChangeField =
+      prevLastTokenChangeTs !== undefined ? { lastTokenChangeTs: prevLastTokenChangeTs } : {};
+    const nextApiDurationField =
+      apiDurationMs !== undefined
+        ? { apiDurationMs }
+        : prev.apiDurationMs !== undefined
+          ? { apiDurationMs: prev.apiDurationMs }
+          : {};
+
+    // 2. Turn in flight (`dOut === 0`): anchor `ts` to the turn's start (for a new turn) or
+    // keep `prev.ts` frozen (for mid-turn ticks on the same turn) so batch-flushed output
+    // tokens at turn end are measured over the full turn duration rather than a sub-second tick gap.
+    if (isTurnActive) {
+      const isSameTurn =
+        (turnStartedAtMs !== undefined && prev.activeTurnStartedAtMs === turnStartedAtMs) ||
+        (turnStartedAtMs === undefined &&
+          promptId !== undefined &&
+          prev.activePromptId === promptId &&
+          prev.activeTurnStartedAtMs !== undefined);
+      const nextActiveStart = isSameTurn ? prev.activeTurnStartedAtMs! : (turnStartedAtMs ?? now);
+      const nextTs = isSameTurn ? prev.ts : nextActiveStart;
+
+      writeCache<GrokSpeedCacheEntry>(
+        GROK_SPEED_CACHE_NAMESPACE,
+        sessionId,
+        {
+          v: GROK_SPEED_CACHE_VERSION,
+          ts: nextTs,
+          outputTokens,
+          inputTokens: prev.inputTokens,
+          activeTurnStartedAtMs: nextActiveStart,
+          ...(promptId
+            ? { activePromptId: promptId }
+            : isSameTurn && prev.activePromptId
+              ? { activePromptId: prev.activePromptId }
+              : {}),
+          ...preservedTokenChangeField,
+          ...nextApiDurationField,
+          ...preservedSpeedFields,
         },
         GROK_SPEED_CACHE_TTL_MS,
         cacheOpts,
       );
-      const preserved = toSpeedInfoFromCache(prev);
-      return preserved ? { ...status, speed: preserved } : status;
+      return priorSpeed ? { ...status, speed: priorSpeed } : status;
     }
 
-    const fallback = estimateInitialGrokSpeed(
-      status,
-      outputTokens,
-      inputTokens,
-      minDeltaMs,
-      maxDeltaMs,
-    );
+    // 3. Active turn just cleared with `dOut === 0`: preserve the turn start across a 15s grace
+    // window in case Grok's usage ledger (`usage.json`) flushes slightly after `turn.started_at_ms` clears.
+    if (prev.activeTurnStartedAtMs !== undefined) {
+      const hadTokenChangeInPrevTurn =
+        prevLastTokenChangeTs !== undefined && prevLastTokenChangeTs >= prev.activeTurnStartedAtMs;
+      writeCache<GrokSpeedCacheEntry>(
+        GROK_SPEED_CACHE_NAMESPACE,
+        sessionId,
+        {
+          v: GROK_SPEED_CACHE_VERSION,
+          ts: hadTokenChangeInPrevTurn ? prev.ts : prev.activeTurnStartedAtMs,
+          outputTokens,
+          inputTokens: prev.inputTokens,
+          ...(!hadTokenChangeInPrevTurn
+            ? {
+                endedTurnStartedAtMs: prev.activeTurnStartedAtMs,
+                endedTurnAtMs: now,
+              }
+            : {}),
+          ...preservedTokenChangeField,
+          ...nextApiDurationField,
+          ...preservedSpeedFields,
+        },
+        GROK_SPEED_CACHE_TTL_MS,
+        cacheOpts,
+      );
+      return priorSpeed ? { ...status, speed: priorSpeed } : status;
+    }
+
+    if (
+      prev.endedTurnStartedAtMs !== undefined &&
+      prev.endedTurnAtMs !== undefined &&
+      now - prev.endedTurnAtMs <= GROK_SPEED_ENDED_TURN_GRACE_MS
+    ) {
+      return priorSpeed ? { ...status, speed: priorSpeed } : status;
+    }
+
+    // 4. Truly idle between turns: advance baseline `ts: now` so idle wait time does not
+    // dilute the next unanchored burst's `dt`, while preserving recent measured speed.
     writeCache<GrokSpeedCacheEntry>(
       GROK_SPEED_CACHE_NAMESPACE,
       sessionId,
       {
+        v: GROK_SPEED_CACHE_VERSION,
         ts: now,
         outputTokens,
         inputTokens,
-        ...(fallback
-          ? {
-              lastBurstTs: now,
-              lastOutputTokPerSec: fallback.outputTokPerSec,
-              lastInputTokPerSec: fallback.inputTokPerSec,
-              lastTotalTokPerSec: fallback.totalTokPerSec,
-              isEstimate: true,
-            }
-          : {}),
+        ...preservedTokenChangeField,
+        ...nextApiDurationField,
+        ...preservedSpeedFields,
       },
       GROK_SPEED_CACHE_TTL_MS,
       cacheOpts,
     );
-    return fallback ? { ...status, speed: fallback } : status;
+    return priorSpeed ? { ...status, speed: priorSpeed } : status;
   } catch {
     return status;
   }
