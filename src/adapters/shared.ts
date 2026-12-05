@@ -15,6 +15,256 @@ export function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+export function asNonNegNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export interface TokenCacheSemantics {
+  /** Whether `tokens.cachedRead`/`tokens.cachedWrite` hold turn-only or full-session totals. */
+  cacheScope?: 'turn' | 'session';
+  /** True when `tokens.input` already includes cached read/write tokens (Codex, inclusive Grok, Gemini usageMetadata, OpenAI prompt_tokens). */
+  inputIncludesCache?: boolean;
+  /** True when `tokens.turnInput` already includes `turnCachedRead`/`turnCachedWrite`. */
+  turnInputIncludesCache?: boolean;
+  /** Exact canonical total-input denominator for session cache metrics when it differs from `tokens.input`. */
+  sessionCacheTotalInput?: number;
+}
+
+const tokenCacheSemanticsMap = new WeakMap<
+  NonNullable<NormalizedStatusContext['tokens']>,
+  TokenCacheSemantics
+>();
+
+export function setTokenCacheSemantics(
+  tokens: NonNullable<NormalizedStatusContext['tokens']> | undefined,
+  semantics: TokenCacheSemantics,
+): void {
+  if (tokens) {
+    tokenCacheSemanticsMap.set(tokens, semantics);
+  }
+}
+
+export function getTokenCacheSemantics(
+  tokens: NonNullable<NormalizedStatusContext['tokens']> | undefined,
+): TokenCacheSemantics | undefined {
+  return tokens ? tokenCacheSemanticsMap.get(tokens) : undefined;
+}
+
+export interface AnthropicCacheCreationDetails {
+  total?: number;
+  /** Observed TTL hint in seconds from nested ephemeral tiers (`3600` for 1h, `300` for 5m). */
+  ttlHintSeconds?: number;
+}
+
+/**
+ * Extract Anthropic-style cache write/creation tokens and optional ephemeral TTL hint from a usage
+ * object, supporting both `cache_creation_input_tokens` and nested
+ * `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
+ */
+export function extractAnthropicCacheCreationDetails(
+  raw: Record<string, unknown> | undefined,
+): AnthropicCacheCreationDetails {
+  if (!raw) {
+    return {};
+  }
+  const direct = asNonNegNumber(raw.cache_creation_input_tokens);
+  let nested: number | undefined;
+  let ttlHintSeconds: number | undefined;
+  if (isRecord(raw.cache_creation)) {
+    const e5m = asNonNegNumber(raw.cache_creation.ephemeral_5m_input_tokens);
+    const e1h = asNonNegNumber(raw.cache_creation.ephemeral_1h_input_tokens);
+    if (e5m !== undefined || e1h !== undefined) {
+      nested = (e5m ?? 0) + (e1h ?? 0);
+    }
+    if ((e1h ?? 0) > 0) {
+      ttlHintSeconds = 3_600;
+    } else if ((e5m ?? 0) > 0) {
+      ttlHintSeconds = 300;
+    }
+  }
+  const total =
+    direct !== undefined && nested !== undefined ? Math.max(direct, nested) : (direct ?? nested);
+  return {
+    ...(total !== undefined ? { total } : {}),
+    ...(ttlHintSeconds !== undefined ? { ttlHintSeconds } : {}),
+  };
+}
+
+/**
+ * Extract Anthropic-style cache write/creation tokens from a usage object, supporting both
+ * `cache_creation_input_tokens` and nested `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
+ */
+export function extractAnthropicCacheCreationTokens(
+  raw: Record<string, unknown> | undefined,
+): number | undefined {
+  return extractAnthropicCacheCreationDetails(raw).total;
+}
+
+/**
+ * Compute additive prompt-cache hit ratio: `cachedRead / (input + cachedRead + cachedWrite)`.
+ * Returns `undefined` when neither `cachedRead` nor `cachedWrite` was reported or denominator is 0.
+ */
+export function computeAdditiveCacheHitRatio(
+  input: number | undefined,
+  cachedRead: number | undefined,
+  cachedWrite: number | undefined,
+): number | undefined {
+  if (cachedRead === undefined && cachedWrite === undefined) {
+    return undefined;
+  }
+  const r = Math.max(0, cachedRead ?? 0);
+  const w = Math.max(0, cachedWrite ?? 0);
+  const inp = Math.max(0, input ?? 0);
+  const denom = inp + r + w;
+  if (denom <= 0) {
+    return undefined;
+  }
+  return clamp(r / denom, 0, 1);
+}
+
+/**
+ * Compute inclusive prompt-cache hit ratio: `cachedRead / max(totalInput, cachedRead + cachedWrite)`.
+ * Returns `undefined` when neither `cachedRead` nor `cachedWrite` was reported or denominator is 0.
+ */
+export function computeInclusiveCacheHitRatio(
+  totalInput: number | undefined,
+  cachedRead: number | undefined,
+  cachedWrite: number | undefined,
+): number | undefined {
+  if (cachedRead === undefined && cachedWrite === undefined) {
+    return undefined;
+  }
+  const r = Math.max(0, cachedRead ?? 0);
+  const w = Math.max(0, cachedWrite ?? 0);
+  const tot = Math.max(0, totalInput ?? 0);
+  const denom = Math.max(tot, r + w);
+  if (denom <= 0) {
+    return undefined;
+  }
+  return clamp(r / denom, 0, 1);
+}
+
+/**
+ * Resolve the canonical total-input denominator for Grok prompt-cache metrics.
+ *
+ * Official Grok CLI contract (`25-status-line.md`):
+ * - `context_window.session_input_tokens` is the inclusive session input total.
+ * - `context_window.session_usage.{input_tokens, cache_read_input_tokens, cache_creation_input_tokens}`
+ *   are additive (disjoint) buckets that sum back to `session_input_tokens`.
+ *
+ * Backwards-compatibility guards:
+ * - Explicit OpenAI/xAI inclusive keys (`prompt_tokens`, `cached_prompt_text_tokens`,
+ *   `cached_input_tokens`, `*_tokens_details.cached_tokens`) always resolve as inclusive.
+ * - Legacy fixtures where `session_input_tokens === session_usage.input_tokens` while
+ *   `session_usage.input_tokens >= cacheSum` continue to resolve as inclusive.
+ * - When `session_usage.input_tokens` is absent and `session_input_tokens >= cacheSum`,
+ *   `session_input_tokens` is already the inclusive total.
+ */
+export function resolveGrokCacheDenominator(params: {
+  sessionInputTokens?: number;
+  sessionUsageInput?: number;
+  cwInputTokens?: number;
+  cachedRead: number;
+  cachedWrite: number;
+  explicitInclusive?: boolean;
+}): number {
+  const r = Math.max(0, params.cachedRead);
+  const w = Math.max(0, params.cachedWrite);
+  const cacheSum = r + w;
+  const sessionIn =
+    params.sessionInputTokens !== undefined ? Math.max(0, params.sessionInputTokens) : undefined;
+  const usageIn =
+    params.sessionUsageInput !== undefined ? Math.max(0, params.sessionUsageInput) : undefined;
+  const cwIn = params.cwInputTokens !== undefined ? Math.max(0, params.cwInputTokens) : undefined;
+
+  if (params.explicitInclusive) {
+    return Math.max(sessionIn ?? 0, usageIn ?? 0, cwIn ?? 0, cacheSum);
+  }
+
+  if (usageIn !== undefined) {
+    const additiveDenom = usageIn + cacheSum;
+    const isLegacyInclusive =
+      sessionIn !== undefined &&
+      sessionIn > 0 &&
+      sessionIn === usageIn &&
+      usageIn >= cacheSum &&
+      cacheSum > 0;
+    if (isLegacyInclusive) {
+      return Math.max(sessionIn, usageIn, cwIn ?? 0, cacheSum);
+    }
+    return Math.max(additiveDenom, sessionIn ?? 0, cwIn ?? 0);
+  }
+
+  if (sessionIn !== undefined && sessionIn >= cacheSum) {
+    return Math.max(sessionIn, cwIn ?? 0, cacheSum);
+  }
+
+  const baseInput = sessionIn ?? cwIn ?? 0;
+  return Math.max(baseInput + cacheSum, sessionIn ?? 0, cwIn ?? 0);
+}
+
+function formatNumericTtlLabel(seconds: number): string {
+  if (seconds > 0 && seconds % 3_600 === 0) {
+    return `${seconds / 3_600}h`;
+  }
+  if (seconds > 0 && seconds % 60 === 0) {
+    return `${seconds / 60}m`;
+  }
+  return `${seconds}s`;
+}
+
+/**
+ * Parse a prompt-cache TTL value (positive number of seconds or duration/label string such as
+ * `"5m"`, `"1h"`, `"HOT"`). Rejects non-positive numeric durations (`<= 0` or `"0s"`).
+ */
+export function parsePromptCacheTtl(raw: unknown): { ttlSeconds?: number; ttlLabel?: string } {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return {};
+    }
+    const ttlSeconds = parseDurationSeconds(trimmed);
+    if (ttlSeconds !== undefined && ttlSeconds <= 0) {
+      return {};
+    }
+    return {
+      ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+      ttlLabel: trimmed,
+    };
+  }
+  if (typeof raw === 'number') {
+    const ttlSeconds = parseDurationSeconds(raw);
+    if (ttlSeconds === undefined || ttlSeconds <= 0) {
+      return {};
+    }
+    return {
+      ttlSeconds,
+      ttlLabel: formatNumericTtlLabel(ttlSeconds),
+    };
+  }
+  return {};
+}
+
+/**
+ * Normalize a positive Unix epoch timestamp (seconds or ms, number or numeric string) or
+ * ISO-8601 date string into integer epoch milliseconds.
+ */
+export function parseTimestampToEpochMs(raw: unknown): number | undefined {
+  const fromNum = unixSecToEpochMs(raw);
+  if (fromNum !== undefined) {
+    return fromNum;
+  }
+  const str = asString(raw)?.trim();
+  if (!str) {
+    return undefined;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    return unixSecToEpochMs(Number(str));
+  }
+  const parsedMs = Date.parse(str);
+  return Number.isFinite(parsedMs) && parsedMs > 0 ? Math.round(parsedMs) : undefined;
+}
+
 export function asBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }

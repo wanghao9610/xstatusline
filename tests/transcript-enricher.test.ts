@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { claudeAdapter } from '../src/adapters/claude.js';
 import { parseAgyPayload } from '../src/adapters/agy.js';
+import { grokAdapter } from '../src/adapters/grok.js';
+import { getTokenCacheSemantics, setTokenCacheSemantics } from '../src/adapters/shared.js';
 import { enrichTranscript } from '../src/enrichers/transcript.js';
 
 const tempDirs: string[] = [];
@@ -1034,6 +1036,1330 @@ describe('Transcript Enricher Phase 2', () => {
       expect(untouched.promptCache?.warm).toBe(false);
       expect(untouched.promptCache?.expiresAt).toBe(anchorMs - 10_000);
       expect(untouched.promptCache?.ttlLabel).toBe('5m');
+    });
+  });
+
+  describe('cross-harness session cache aggregation & accuracy guards', () => {
+    it('upgrades Claude session hitRatio and session cache volumes when native prompt_cache is absent, excluding sidechain and API errors', async () => {
+      const dir = createTempDir('xsl-transcript-claude-session-cache-');
+      const transcriptPath = path.join(dir, 'session.jsonl');
+
+      writeJsonl(transcriptPath, [
+        { type: 'user', timestamp: '2026-12-05T01:00:00.000Z' },
+        // Turn 1: cold write (10k in + 50k write)
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T01:00:05.000Z',
+          message: {
+            id: 'msg-t1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 10_000,
+              cache_creation_input_tokens: 50_000,
+              cache_read_input_tokens: 0,
+              output_tokens: 300,
+            },
+          },
+        },
+        // Sidechain uncached call must NOT skew main-chain hitRatio or session cache volumes
+        {
+          type: 'assistant',
+          isSidechain: true,
+          timestamp: '2026-12-05T01:00:10.000Z',
+          message: {
+            id: 'msg-side',
+            role: 'assistant',
+            usage: { input_tokens: 90_000, cache_read_input_tokens: 0, output_tokens: 200 },
+          },
+        },
+        // API error entry must NOT skew main-chain usage or move cache anchor
+        {
+          type: 'assistant',
+          isApiErrorMessage: true,
+          timestamp: '2026-12-05T01:00:15.000Z',
+          message: {
+            id: 'msg-err',
+            role: 'assistant',
+            usage: { input_tokens: 80_000, cache_read_input_tokens: 0, output_tokens: 0 },
+          },
+        },
+        // Turn 2: streaming chunks for same message.id where second chunk omits cache_read_input_tokens
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T01:01:00.000Z',
+          message: {
+            id: 'msg-t2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              cache_read_input_tokens: 100_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 100,
+            },
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T01:01:02.000Z',
+          message: {
+            id: 'msg-t2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              output_tokens: 400,
+            },
+          },
+        },
+        // Turn 3: current turn (cache miss/write) — live payload only has this turn!
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T01:02:00.000Z',
+          message: {
+            id: 'msg-t3',
+            role: 'assistant',
+            usage: {
+              input_tokens: 8_000,
+              cache_read_input_tokens: 20_000,
+              cache_creation_input_tokens: 10_000,
+              output_tokens: 250,
+            },
+          },
+        },
+      ]);
+
+      const claudeNoNativePc = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        cost: { total_duration_ms: 120_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 20_000,
+          total_output_tokens: 950,
+          current_usage: {
+            input_tokens: 8_000,
+            output_tokens: 250,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 10_000,
+          },
+        },
+      });
+      // Adapter fallback is turn-only: 20k / (8k + 20k + 10k) = 20/38 ≈ 0.5263
+      expect(claudeNoNativePc.promptCache?.hitRatio).toBeCloseTo(20_000 / 38_000, 5);
+
+      const enriched = await enrichTranscript(claudeNoNativePc, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+      });
+      // Main-chain full-session totals (excluding sidechain & API error):
+      // input = 10k + 2k + 8k = 20k, cacheRead = 0 + 100k + 20k = 120k, cacheWrite = 50k + 0 + 10k = 60k
+      // hitRatio = 120k / (20k + 120k + 60k) = 120k / 200k = 0.60
+      expect(enriched.promptCache?.hitRatio).toBeCloseTo(0.6, 5);
+      expect(enriched.tokens?.cachedRead).toBe(120_000);
+      expect(enriched.tokens?.cachedWrite).toBe(60_000);
+      // Turn-scoped fields stay preserved for scope='turn'
+      expect(enriched.tokens?.turnCachedRead).toBe(20_000);
+      expect(enriched.tokens?.turnCachedWrite).toBe(10_000);
+
+      // Native Claude prompt_cache.hit_ratio must NEVER be overwritten by transcript estimate
+      const claudeWithNativePc = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        cost: { total_duration_ms: 120_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 20_000,
+          total_output_tokens: 950,
+          current_usage: {
+            input_tokens: 8_000,
+            output_tokens: 250,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 10_000,
+          },
+        },
+        prompt_cache: {
+          caching_observed: true,
+          hit_ratio: 0.94,
+          warm: true,
+        },
+      });
+      const preservedNative = await enrichTranscript(claudeWithNativePc, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+      });
+      expect(preservedNative.promptCache?.hitRatio).toBeCloseTo(0.94, 5);
+      expect(preservedNative.tokens?.cachedRead).toBe(120_000);
+      expect(preservedNative.tokens?.cachedWrite).toBe(60_000);
+    });
+
+    it('never clobbers positive live AGY hitRatio with 0 from an unflushed/write-only transcript, and avoids overwriting cachedRead on tail-truncated transcripts', async () => {
+      const dir = createTempDir('xsl-transcript-agy-cache-guard-');
+      const unflushedPath = path.join(dir, 'unflushed.jsonl');
+
+      writeJsonl(unflushedPath, [
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-05T02:00:00.000Z',
+          input_tokens: 10_000,
+          cache_write_tokens: 40_000,
+          output_tokens: 200,
+        },
+      ]);
+
+      const agyLive = parseAgyPayload({
+        cwd: dir,
+        transcript_path: unflushedPath,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 15_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 5_000,
+            cache_read_input_tokens: 45_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      });
+      expect(agyLive.promptCache?.hitRatio).toBeCloseTo(0.9, 5);
+
+      const guarded = await enrichTranscript(agyLive, { needSessionCache: true });
+      // Must keep live 90% instead of clobbering to 0%
+      expect(guarded.promptCache?.hitRatio).toBeCloseTo(0.9, 5);
+      expect(guarded.tokens?.cachedRead).toBe(45_000);
+
+      // Tail-truncated transcript (> maxTailBytes): computes tail hitRatio without replacing cachedRead with truncated sum
+      const largePath = path.join(dir, 'large.jsonl');
+      writeJsonl(largePath, [
+        ...Array.from({ length: 30 }, (_, i) => ({
+          type: 'PLANNER_RESPONSE',
+          created_at: `2026-12-05T02:00:${String(i).padStart(2, '0')}.000Z`,
+          note: 'x'.repeat(200),
+          input_tokens: 1_000,
+          cache_read_tokens: 9_000,
+          output_tokens: 50,
+        })),
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-05T02:01:00.000Z',
+          input_tokens: 10_000,
+          cache_read_tokens: 40_000,
+          cache_write_tokens: 0,
+          output_tokens: 200,
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-05T02:02:00.000Z',
+          input_tokens: 5_000,
+          cache_read_tokens: 45_000,
+          cache_write_tokens: 0,
+          output_tokens: 300,
+        },
+      ]);
+
+      const agyLarge = parseAgyPayload({
+        cwd: dir,
+        transcript_path: largePath,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 45_000,
+          total_output_tokens: 2_000,
+          current_usage: {
+            input_tokens: 5_000,
+            cache_read_input_tokens: 45_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      });
+      const truncated = await enrichTranscript(agyLarge, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        maxTailBytes: 1024,
+      });
+      // Tail hitRatio is computed consistently from tail records (~85%),
+      // while cachedRead stays at turn fallback (45k) because tailOffset > 0
+      expect(truncated.promptCache?.hitRatio).toBeGreaterThan(0.8);
+      expect(truncated.promptCache?.hitRatio).toBeLessThan(0.9);
+      expect(truncated.tokens?.cachedRead).toBe(45_000);
+    });
+
+    it('computes accurate inclusive and official additive cache ratios on Grok and Gemini usageMetadata transcripts', async () => {
+      const dir = createTempDir('xsl-transcript-inclusive-cache-');
+      const grokInclusivePath = path.join(dir, 'grok-inclusive.jsonl');
+      writeJsonl(grokInclusivePath, [
+        {
+          timestamp: '2026-12-05T03:00:00.000Z',
+          usage: {
+            prompt_tokens: 100_000,
+            cached_prompt_text_tokens: 80_000,
+            completion_tokens: 500,
+          },
+        },
+        {
+          timestamp: '2026-12-05T03:01:00.000Z',
+          usage: {
+            input_tokens: 100_000,
+            cached_input_tokens: 90_000,
+            output_tokens: 500,
+          },
+        },
+      ]);
+
+      const grokInclusiveCtx = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: grokInclusivePath,
+        context_window: { context_window_size: 256_000 },
+      });
+      const enrichedGrokInclusive = await enrichTranscript(grokInclusiveCtx);
+      // Explicit inclusive: (80k + 90k) / (100k + 100k) = 170k / 200k = 0.85 (NOT 170k / 370k = 0.459!)
+      expect(enrichedGrokInclusive.promptCache?.hitRatio).toBeCloseTo(0.85, 5);
+      // Latest context window is 100k (NOT double-counted 190k!)
+      expect(enrichedGrokInclusive.contextWindow?.usedTokens).toBe(100_000);
+      expect(enrichedGrokInclusive.tokens?.total).toBe(201_000);
+
+      // Official Grok CLI headless/update additive usage (14-headless-mode.md):
+      // camelCase `{ inputTokens (uncached), outputTokens, cacheReadTokens, cacheWriteTokens }`
+      // and snake_case `{ input_tokens (uncached), output_tokens, cache_read_input_tokens }`
+      // MUST resolve as additive even at low hit rates (`inputTokens >= cacheReadTokens`)
+      const grokAdditivePath = path.join(dir, 'grok-additive.jsonl');
+      writeJsonl(grokAdditivePath, [
+        {
+          timestamp: '2026-12-05T03:02:00.000Z',
+          usage: {
+            inputTokens: 80_000,
+            outputTokens: 500,
+            cacheReadTokens: 20_000,
+            cacheWriteTokens: 0,
+          },
+        },
+        {
+          timestamp: '2026-12-05T03:03:00.000Z',
+          usage: {
+            input_tokens: 80_000,
+            output_tokens: 500,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 0,
+            total_tokens: 100_500,
+          },
+        },
+      ]);
+      const grokAdditiveCtx = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: grokAdditivePath,
+        context_window: { context_window_size: 256_000 },
+      });
+      const enrichedGrokAdditive = await enrichTranscript(grokAdditiveCtx);
+      // Additive: (20k + 20k) / (100k + 100k) = 0.20 (NOT inclusive 20k / 80k = 0.25!)
+      expect(enrichedGrokAdditive.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+      expect(enrichedGrokAdditive.contextWindow?.usedTokens).toBe(100_000);
+      expect(enrichedGrokAdditive.tokens?.cachedRead).toBe(40_000);
+      expect(enrichedGrokAdditive.tokens?.total).toBe(201_000);
+
+      // Gemini usageMetadata inside AGY transcript is inclusive (`promptTokenCount` includes `cachedContentTokenCount`)
+      const geminiPath = path.join(dir, 'gemini.jsonl');
+      writeJsonl(geminiPath, [
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-05T03:05:00.000Z',
+          usageMetadata: {
+            promptTokenCount: 200_000,
+            cachedContentTokenCount: 160_000,
+            candidatesTokenCount: 400,
+          },
+        },
+      ]);
+      const agyGeminiCtx = parseAgyPayload({
+        cwd: dir,
+        transcript_path: geminiPath,
+        context_window: { context_window_size: 1_000_000 },
+      });
+      const enrichedGemini = await enrichTranscript(agyGeminiCtx, { needSessionCache: true });
+      // Inclusive: 160k / 200k = 0.80 (NOT 160k / 360k = 0.444!)
+      expect(enrichedGemini.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+      expect(enrichedGemini.contextWindow?.usedTokens).toBe(200_000);
+      expect(enrichedGemini.tokens?.total).toBe(200_400);
+    });
+
+    it('preserves streaming chunk context/cache across zero-filled chunks, infers 1h ephemeral TTL, isolates sidechains when tokens are absent, and skips unnecessary disk reads when cachedWrite is omitted', async () => {
+      const dir = createTempDir('xsl-transcript-stream-1h-');
+      const streamPath = path.join(dir, 'stream.jsonl');
+      const chunk1Ms = Date.parse('2026-12-05T05:00:00.000Z');
+      const chunk2Ms = Date.parse('2026-12-05T05:00:10.000Z');
+
+      writeJsonl(streamPath, [
+        // Streaming chunk 1 with 1h ephemeral cache creation + large cache read
+        {
+          type: 'assistant',
+          timestamp: new Date(chunk1Ms).toISOString(),
+          message: {
+            id: 'msg-stream-1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              cache_read_input_tokens: 100_000,
+              cache_creation_input_tokens: 0,
+              cache_creation: {
+                ephemeral_1h_input_tokens: 18_000,
+              },
+              output_tokens: 50,
+            },
+          },
+        },
+        // Streaming chunk 2 (zero-filled serializer defaults) for SAME message.id
+        {
+          type: 'assistant',
+          timestamp: new Date(chunk2Ms).toISOString(),
+          message: {
+            id: 'msg-stream-1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 450,
+            },
+          },
+        },
+        // Sidechain record with huge cache read must NOT leak into tokens.cachedRead when payload lacks tokens
+        {
+          type: 'assistant',
+          isSidechain: true,
+          timestamp: new Date(chunk2Ms + 2_000).toISOString(),
+          message: {
+            id: 'msg-side-only',
+            role: 'assistant',
+            usage: {
+              input_tokens: 5_000,
+              cache_read_input_tokens: 999_000,
+              cache_creation_input_tokens: 88_000,
+              output_tokens: 100,
+            },
+          },
+        },
+      ]);
+
+      const ctx = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: streamPath,
+        context_window: { context_window_size: 200_000 },
+      });
+      const enriched = await enrichTranscript(ctx, {
+        needCompactions: true,
+        needSessionCache: true,
+        needCacheAnchor: true,
+        now: chunk2Ms + 600_000, // 10 minutes after chunk 2 -> STILL WARM on 1h TTL!
+      });
+
+      // Zero-filled chunk 2 must NOT wipe chunk 1's input/cache counts, corrupt contextWindow, or trigger false compaction
+      expect(enriched.tokens?.cachedRead).toBe(100_000);
+      expect(enriched.tokens?.cachedWrite).toBe(18_000);
+      expect(enriched.contextWindow?.usedTokens).toBe(120_000);
+      expect(enriched.session.compactionCount).toBe(0);
+      expect(enriched.promptCache?.hitRatio).toBeCloseTo(100_000 / 120_000, 5);
+      // Anchor advances to final chunk timestamp (chunk2Ms) and infers 3600s (1h) from ephemeral_1h_input_tokens
+      expect(enriched.promptCache?.ttlSeconds).toBe(3_600);
+      expect(enriched.promptCache?.expiresAt).toBe(chunk2Ms + 3_600_000);
+      expect(enriched.promptCache?.warm).toBe(true);
+
+      // Explicit fallbackCacheTtlSeconds still takes precedence over observed 1h hint
+      const overriddenTtl = await enrichTranscript(ctx, {
+        needCacheAnchor: true,
+        fallbackCacheTtlSeconds: 300,
+        now: chunk2Ms + 600_000,
+      });
+      expect(overriddenTtl.promptCache?.ttlSeconds).toBe(300);
+      expect(overriddenTtl.promptCache?.warm).toBe(false);
+
+      // Grok payload with input, output, cachedRead, duration, and contextWindow (omitting cachedWrite)
+      // must skip transcript enrichment when no need* flags are set
+      const grokCompleteNoWrite = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: streamPath,
+        cost: { total_duration_ms: 10_000 },
+        context_window: {
+          context_window_size: 256_000,
+          context_tokens: 50_000,
+          session_input_tokens: 80_000,
+          session_output_tokens: 4_000,
+          session_usage: {
+            prompt_tokens: 80_000,
+            cached_prompt_text_tokens: 60_000,
+          },
+        },
+      });
+      const skipped = await enrichTranscript(grokCompleteNoWrite);
+      expect(skipped).toBe(grokCompleteNoWrite);
+    });
+
+    it('accurately aggregates full-session cache rate, volumes, and 1h TTL on >128KB Claude & AGY transcripts with incremental caching and safety-cap fallback', async () => {
+      const dir = createTempDir('xsl-transcript-large-session-');
+      const cacheDir = createTempDir('xsl-transcript-scan-cache-');
+      const claudeLargePath = path.join(dir, 'claude-large.jsonl');
+      const t0 = Date.parse('2026-12-05T06:00:00.000Z');
+      const tLast = t0 + 60_000;
+
+      // Turn 1 sits BEFORE the 128 KB tail window and carries the initial 20k 1h ephemeral write
+      const paddingBlob = 'p'.repeat(4096);
+      const initialClaudeRecords: unknown[] = [
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'start large session' },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 2_000).toISOString(),
+          message: {
+            id: 'cc-big-1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              cache_creation_input_tokens: 20_000,
+              cache_creation: {
+                ephemeral_1h_input_tokens: 20_000,
+                ephemeral_5m_input_tokens: 0,
+              },
+              cache_read_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        },
+        // >160 KB of tool_result / attachment records push Turn 1 well before the 128 KB tail
+        ...Array.from({ length: 42 }, (_, idx) => ({
+          type: 'attachment',
+          timestamp: new Date(t0 + 3_000 + idx * 500).toISOString(),
+          blob: paddingBlob,
+        })),
+        // Recent turns inside the 128 KB tail have 0 new writes (pure cache hits)
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 50_000).toISOString(),
+          message: {
+            id: 'cc-big-2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 1_000,
+              cache_creation_input_tokens: 0,
+              cache_creation: {
+                ephemeral_1h_input_tokens: 0,
+                ephemeral_5m_input_tokens: 0,
+              },
+              cache_read_input_tokens: 22_000,
+              output_tokens: 150,
+            },
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(tLast).toISOString(),
+          message: {
+            id: 'cc-big-3',
+            role: 'assistant',
+            usage: {
+              input_tokens: 1_000,
+              cache_creation_input_tokens: 0,
+              cache_creation: {
+                ephemeral_1h_input_tokens: 0,
+                ephemeral_5m_input_tokens: 0,
+              },
+              cache_read_input_tokens: 22_000,
+              output_tokens: 150,
+            },
+          },
+        },
+      ];
+      writeJsonl(claudeLargePath, initialClaudeRecords);
+      expect(fs.statSync(claudeLargePath).size).toBeGreaterThan(160 * 1024);
+
+      const claudeLive = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: claudeLargePath,
+        cost: { total_duration_ms: 60_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 4_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 1_000,
+            output_tokens: 150,
+            cache_read_input_tokens: 22_000,
+            cache_creation_input_tokens: 0,
+            cache_creation: {
+              ephemeral_1h_input_tokens: 0,
+              ephemeral_5m_input_tokens: 0,
+            },
+          },
+        },
+      });
+
+      const nowWarm1h = tLast + 10 * 60_000; // 10m after last turn: expired under 5m, warm under 1h!
+      const enriched1 = await enrichTranscript(claudeLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        needCacheAnchor: true,
+        cacheDir,
+        now: nowWarm1h,
+      });
+
+      // Full-session totals: input=4k, read=44k, write=20k -> denom=68k, hitRatio=44/68 ≈ 0.6471
+      // (128 KB tail alone would wrongly report 44/46 ≈ 0.9565 and drop 1h TTL to 300s!)
+      expect(enriched1.promptCache?.hitRatio).toBeCloseTo(44_000 / 68_000, 5);
+      expect(enriched1.tokens?.cachedRead).toBe(44_000);
+      expect(enriched1.tokens?.cachedWrite).toBe(20_000);
+      expect(getTokenCacheSemantics(enriched1.tokens)?.cacheScope).toBe('session');
+      expect(getTokenCacheSemantics(enriched1.tokens)?.sessionCacheTotalInput).toBe(68_000);
+      expect(enriched1.promptCache?.ttlSeconds).toBe(3_600);
+      expect(enriched1.promptCache?.warm).toBe(true);
+      expect(enriched1.promptCache?.expiresAt).toBe(tLast + 3_600_000);
+
+      // Warm cache hit on unchanged file produces identical exact totals
+      const enrichedCached = await enrichTranscript(claudeLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        needCacheAnchor: true,
+        cacheDir,
+        now: nowWarm1h + 5_000,
+      });
+      expect(enrichedCached.promptCache?.hitRatio).toBeCloseTo(44_000 / 68_000, 5);
+      expect(enrichedCached.tokens?.cachedRead).toBe(44_000);
+      expect(enrichedCached.tokens?.cachedWrite).toBe(20_000);
+      expect(enrichedCached.promptCache?.ttlSeconds).toBe(3_600);
+
+      // Incremental append: streaming chunk 1 + chunk 2 across two appends (plus non-newline-terminated line)
+      const chunk1Line = JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(tLast + 10_000).toISOString(),
+        message: {
+          id: 'cc-big-4',
+          role: 'assistant',
+          usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 21_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 40,
+          },
+        },
+      });
+      fs.appendFileSync(claudeLargePath, `${chunk1Line}\n`, 'utf8');
+      const afterChunk1 = await enrichTranscript(claudeLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        needCacheAnchor: true,
+        cacheDir,
+        now: nowWarm1h + 15_000,
+      });
+      expect(afterChunk1.tokens?.cachedRead).toBe(65_000);
+      expect(afterChunk1.promptCache?.hitRatio).toBeCloseTo(65_000 / 90_000, 5);
+
+      // Append streaming chunk 2 for SAME message.id without trailing newline -> must merge, never double-count!
+      const chunk2Line = JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(tLast + 12_000).toISOString(),
+        message: {
+          id: 'cc-big-4',
+          role: 'assistant',
+          usage: {
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      });
+      fs.appendFileSync(claudeLargePath, chunk2Line, 'utf8');
+      const afterChunk2 = await enrichTranscript(claudeLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        needCacheAnchor: true,
+        cacheDir,
+        now: nowWarm1h + 20_000,
+      });
+      expect(afterChunk2.tokens?.cachedRead).toBe(65_000);
+      expect(afterChunk2.tokens?.cachedWrite).toBe(20_000);
+      expect(afterChunk2.promptCache?.hitRatio).toBeCloseTo(65_000 / 90_000, 5);
+
+      // File overwrite/truncation at same path invalidates cached offset cleanly via head/end fingerprint
+      writeJsonl(claudeLargePath, [
+        ...Array.from({ length: 42 }, (_, idx) => ({
+          type: 'attachment',
+          timestamp: new Date(t0 + idx * 100).toISOString(),
+          blob: 'q'.repeat(4096),
+        })),
+        {
+          type: 'assistant',
+          timestamp: new Date(tLast + 20_000).toISOString(),
+          message: {
+            id: 'cc-rewritten-1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 5_000,
+              cache_read_input_tokens: 45_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        },
+      ]);
+      const afterRewrite = await enrichTranscript(claudeLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        cacheDir,
+        now: nowWarm1h + 30_000,
+      });
+      expect(afterRewrite.tokens?.cachedRead).toBe(45_000);
+      expect(afterRewrite.tokens?.cachedWrite).toBe(0);
+      expect(afterRewrite.promptCache?.hitRatio).toBeCloseTo(45_000 / 50_000, 5);
+
+      // Large (>128 KB) AGY transcript upgrades full-session hitRatio and cachedRead cleanly
+      const agyLargePath = path.join(dir, 'agy-large.jsonl');
+      writeJsonl(agyLargePath, [
+        // Cold early steps before tailOffset
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0).toISOString(),
+          input_tokens: 30_000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+        },
+        ...Array.from({ length: 40 }, (_, idx) => ({
+          type: 'GENERIC',
+          created_at: new Date(t0 + 1_000 + idx * 500).toISOString(),
+          payload: 'a'.repeat(4096),
+        })),
+        // Warm tail steps inside last 128 KB
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(tLast).toISOString(),
+          input_tokens: 10_000,
+          cache_read_tokens: 60_000,
+          output_tokens: 300,
+        },
+      ]);
+      expect(fs.statSync(agyLargePath).size).toBeGreaterThan(160 * 1024);
+      const agyLive = parseAgyPayload({
+        cwd: dir,
+        transcript_path: agyLargePath,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 40_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 10_000,
+            cache_read_input_tokens: 60_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      });
+      const agyEnriched = await enrichTranscript(agyLive, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        cacheDir,
+        now: tLast + 5_000,
+      });
+      // Full session: 60k / (30k + 10k + 60k) = 60% (NOT tail-only 60k / 70k = 85.7%!)
+      expect(agyEnriched.promptCache?.hitRatio).toBeCloseTo(0.6, 5);
+      expect(agyEnriched.tokens?.cachedRead).toBe(60_000);
+      expect(getTokenCacheSemantics(agyEnriched.tokens)?.cacheScope).toBe('session');
+      expect(getTokenCacheSemantics(agyEnriched.tokens)?.sessionCacheTotalInput).toBe(100_000);
+
+      // Safety-cap fallback (`stat.size > maxSessionScanBytes`): MUST NOT stamp partial-tail volumes as `cacheScope: 'session'`
+      const agyNoTokens = parseAgyPayload({
+        cwd: dir,
+        transcript_path: agyLargePath,
+        context_window: { context_window_size: 1_000_000 },
+      });
+      const cappedNoTokens = await enrichTranscript(agyNoTokens, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        maxSessionScanBytes: 4096,
+        cacheDir,
+        now: tLast + 5_000,
+      });
+      expect(getTokenCacheSemantics(cappedNoTokens.tokens)?.cacheScope).toBeUndefined();
+      expect(getTokenCacheSemantics(cappedNoTokens.tokens)?.sessionCacheTotalInput).toBeUndefined();
+
+      // Safety-cap fallback when live payload has cumulative `total_input_tokens` but NO `current_usage`:
+      // MUST NOT mix partial-tail `cachedRead` next to full-session `tokens.input`
+      const agySessionInputOnly = parseAgyPayload({
+        cwd: dir,
+        transcript_path: agyLargePath,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 40_000,
+          total_output_tokens: 500,
+        },
+      });
+      const cappedWithSessionIn = await enrichTranscript(agySessionInputOnly, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        maxSessionScanBytes: 4096,
+        cacheDir,
+        now: tLast + 5_000,
+      });
+      expect(cappedWithSessionIn.tokens?.cachedRead).toBeUndefined();
+      expect(cappedWithSessionIn.tokens?.cachedWrite).toBeUndefined();
+      expect(getTokenCacheSemantics(cappedWithSessionIn.tokens)?.cacheScope).toBe('turn');
+    });
+
+    it('never mixes single-turn cachedRead with multi-turn cachedWrite and computes additive tokens.total accurately', async () => {
+      const dir = createTempDir('xsl-transcript-mixed-scope-');
+      const transcriptPath = path.join(dir, 'claude-mixed.jsonl');
+      writeJsonl(transcriptPath, [
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T07:00:00.000Z',
+          message: {
+            id: 'm1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 5_000,
+              cache_creation_input_tokens: 50_000,
+              cache_read_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: '2026-12-05T07:01:00.000Z',
+          message: {
+            id: 'm2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              cache_creation_input_tokens: 10_000,
+              cache_read_input_tokens: 55_000,
+              output_tokens: 300,
+            },
+          },
+        },
+      ]);
+
+      // Live Claude payload has turn-scoped `cachedRead` set while `cachedWrite` is undefined.
+      // When `needSessionCache`/`needSessionCacheVolumes` are NOT requested (`canUpgradeSessionCacheVolumes === false`),
+      // `cachedWrite` MUST stay `undefined` instead of pulling multi-turn 60k!
+      const liveReadOnly = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 7_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 2_000,
+            output_tokens: 300,
+            cache_read_input_tokens: 55_000,
+          },
+        },
+      });
+      const enrichedReadOnly = await enrichTranscript(liveReadOnly, { needTurns: true });
+      expect(enrichedReadOnly.tokens?.cachedRead).toBe(55_000);
+      expect(enrichedReadOnly.tokens?.cachedWrite).toBeUndefined();
+
+      // Symmetric case: cold-write turn has `cachedWrite` set while `cachedRead` is undefined.
+      // Must NOT pull multi-turn 55k `cachedRead` when `canUpgradeSessionCacheVolumes === false`!
+      const liveWriteOnly = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 7_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 2_000,
+            output_tokens: 300,
+            cache_creation_input_tokens: 10_000,
+          },
+        },
+      });
+      const enrichedWriteOnly = await enrichTranscript(liveWriteOnly, { needTurns: true });
+      expect(enrichedWriteOnly.tokens?.cachedWrite).toBe(10_000);
+      expect(enrichedWriteOnly.tokens?.cachedRead).toBeUndefined();
+
+      // Additive AGY transcript with missing `status.tokens`: `tokens.total` includes cachedRead + cachedWrite
+      const agyAdditivePath = path.join(dir, 'agy-additive.jsonl');
+      writeJsonl(agyAdditivePath, [
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-05T07:05:00.000Z',
+          input_tokens: 10_000,
+          cache_read_tokens: 80_000,
+          cache_write_tokens: 5_000,
+          output_tokens: 1_000,
+        },
+      ]);
+      const agyNoTokens = parseAgyPayload({
+        cwd: dir,
+        transcript_path: agyAdditivePath,
+        context_window: { context_window_size: 1_000_000 },
+      });
+      const agyAdditiveEnriched = await enrichTranscript(agyNoTokens);
+      expect(agyAdditiveEnriched.tokens).toEqual({
+        input: 10_000,
+        output: 1_000,
+        cachedRead: 80_000,
+        cachedWrite: 5_000,
+        total: 96_000,
+      });
+    });
+
+    it('handles Grok streaming-json/messages-json terminal summaries without double-counting, ACP _meta.usage inclusive tokens, UTF-8 chunk boundaries, midpoint cache invalidation, straddling streaming chunks, and session-scoped total derivation', async () => {
+      const dir = createTempDir('xsl-transcript-hardening-');
+      const cacheDir = createTempDir('xsl-transcript-hardening-cache-');
+      const t0 = Date.parse('2026-12-05T08:00:00.000Z');
+
+      // 1. Grok streaming-json: per-response `type: "usage"` + terminal `type: "end"` summary must NOT double-count!
+      const streamingJsonPath = path.join(dir, 'grok-streaming-json.jsonl');
+      writeJsonl(streamingJsonPath, [
+        {
+          type: 'usage',
+          messageId: 'resp_1',
+          timestamp: new Date(t0).toISOString(),
+          usage: {
+            input_tokens: 800,
+            cache_read_input_tokens: 4_000,
+            cache_creation_input_tokens: 200,
+            output_tokens: 100,
+          },
+        },
+        {
+          type: 'usage',
+          messageId: 'resp_2',
+          timestamp: new Date(t0 + 5_000).toISOString(),
+          usage: {
+            input_tokens: 200,
+            cache_read_input_tokens: 4_800,
+            cache_creation_input_tokens: 0,
+            output_tokens: 50,
+          },
+        },
+        {
+          type: 'end',
+          requestId: 'req_final',
+          timestamp: new Date(t0 + 6_000).toISOString(),
+          usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 8_800,
+            cache_creation_input_tokens: 200,
+            output_tokens: 150,
+            total_tokens: 10_150,
+          },
+        },
+      ]);
+      const grokStreamCtx = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: streamingJsonPath,
+        context_window: { context_window_size: 256_000 },
+      });
+      const enrichedStreamJson = await enrichTranscript(grokStreamCtx, {
+        cacheDir,
+        now: t0 + 7_000,
+      });
+      expect(enrichedStreamJson.tokens).toEqual({
+        input: 1_000,
+        output: 150,
+        cachedRead: 8_800,
+        cachedWrite: 200,
+        total: 10_150,
+      });
+      expect(enrichedStreamJson.promptCache?.hitRatio).toBeCloseTo(8_800 / 10_000, 5);
+
+      // 1b. Large (>128 KB) streaming-json with `type: "usage"` before tailOffset and cumulative `type: "end"`
+      //     appended incrementally MUST persist `sawPerStepUsage` in scan cache and never double-count!
+      const largeStreamingJsonPath = path.join(dir, 'grok-large-streaming-json.jsonl');
+      writeJsonl(largeStreamingJsonPath, [
+        {
+          type: 'usage',
+          messageId: 'resp_lg_1',
+          timestamp: new Date(t0).toISOString(),
+          usage: {
+            input_tokens: 4_000,
+            cache_read_input_tokens: 16_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+        ...Array.from({ length: 42 }, (_, idx) => ({
+          type: 'text',
+          timestamp: new Date(t0 + 1_000 + idx * 100).toISOString(),
+          data: 'x'.repeat(4096),
+        })),
+      ]);
+      const largeStreamCtx = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: largeStreamingJsonPath,
+        context_window: { context_window_size: 256_000 },
+      });
+      const beforeEnd = await enrichTranscript(largeStreamCtx, { cacheDir, now: t0 + 10_000 });
+      expect(beforeEnd.tokens?.cachedRead).toBe(16_000);
+      expect(beforeEnd.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+      // Append terminal `type: "end"` summary line after cache checkpoint
+      fs.appendFileSync(
+        largeStreamingJsonPath,
+        `${JSON.stringify({
+          type: 'end',
+          requestId: 'req_lg_final',
+          timestamp: new Date(t0 + 12_000).toISOString(),
+          usage: {
+            input_tokens: 4_000,
+            cache_read_input_tokens: 16_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+            total_tokens: 20_300,
+          },
+        })}\n`,
+        'utf8',
+      );
+      const afterEnd = await enrichTranscript(largeStreamCtx, { cacheDir, now: t0 + 13_000 });
+      expect(afterEnd.tokens).toEqual({
+        input: 4_000,
+        output: 300,
+        cachedRead: 16_000,
+        cachedWrite: 0,
+        total: 20_300,
+      });
+      expect(afterEnd.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+      // 2. Grok streaming-messages-json: per-message `assistant` + terminal `result` summary must NOT double-count,
+      //    while `stream-json` (assistant has NO usage, ONLY `result` carries usage) IS counted accurately!
+      const messagesJsonPath = path.join(dir, 'grok-messages-json.jsonl');
+      writeJsonl(messagesJsonPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0).toISOString(),
+          message: {
+            id: 'msg_0',
+            role: 'assistant',
+            usage: {
+              input_tokens: 8_000,
+              cache_read_input_tokens: 2_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 200,
+            },
+          },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          timestamp: new Date(t0 + 2_000).toISOString(),
+          usage: {
+            input_tokens: 8_000,
+            cache_read_input_tokens: 2_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 200,
+          },
+        },
+      ]);
+      const enrichedMessagesJson = await enrichTranscript(
+        grokAdapter.parse({
+          trigger: 'state',
+          cwd: dir,
+          transcript_path: messagesJsonPath,
+          context_window: { context_window_size: 256_000 },
+        }),
+        { cacheDir, now: t0 + 3_000 },
+      );
+      expect(enrichedMessagesJson.tokens?.cachedRead).toBe(2_000);
+      expect(enrichedMessagesJson.tokens?.total).toBe(10_200);
+      expect(enrichedMessagesJson.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+
+      const resultOnlyPath = path.join(dir, 'grok-stream-json-result-only.jsonl');
+      writeJsonl(resultOnlyPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Done' }] },
+        },
+        {
+          type: 'result',
+          subtype: 'success',
+          timestamp: new Date(t0 + 2_000).toISOString(),
+          usage: {
+            inputTokens: 30_000,
+            outputTokens: 700,
+            cacheReadTokens: 60_000,
+            cacheWriteTokens: 10_000,
+          },
+        },
+      ]);
+      const enrichedResultOnly = await enrichTranscript(
+        grokAdapter.parse({
+          trigger: 'state',
+          cwd: dir,
+          transcript_path: resultOnlyPath,
+          context_window: { context_window_size: 256_000 },
+        }),
+        { cacheDir, now: t0 + 3_000 },
+      );
+      expect(enrichedResultOnly.tokens).toEqual({
+        input: 30_000,
+        output: 700,
+        cachedRead: 60_000,
+        cachedWrite: 10_000,
+        total: 100_700,
+      });
+      expect(enrichedResultOnly.promptCache?.hitRatio).toBeCloseTo(0.6, 5);
+
+      // 3. Grok ACP `_meta.usage` (`14-headless-mode.md:312`): `inputTokens` is the full inclusive prompt sum!
+      const acpUpdatesPath = path.join(dir, 'grok-acp-updates.jsonl');
+      writeJsonl(acpUpdatesPath, [
+        {
+          method: 'session/update',
+          timestamp: new Date(t0).toISOString(),
+          params: {
+            update: {
+              sessionUpdate: 'usage',
+              _meta: {
+                usage: {
+                  inputTokens: 100_000,
+                  outputTokens: 500,
+                  cacheReadTokens: 20_000,
+                  cacheWriteTokens: 0,
+                },
+              },
+            },
+          },
+        },
+      ]);
+      const enrichedAcp = await enrichTranscript(
+        grokAdapter.parse({
+          trigger: 'state',
+          cwd: dir,
+          transcript_path: acpUpdatesPath,
+          context_window: { context_window_size: 256_000 },
+        }),
+        { cacheDir, now: t0 + 3_000 },
+      );
+      expect(enrichedAcp.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+      expect(enrichedAcp.contextWindow?.usedTokens).toBe(100_000);
+      expect(enrichedAcp.tokens?.total).toBe(100_500);
+
+      // 4. Multi-byte UTF-8 split across 256 KiB chunk boundary + midpoint in-place rewrite invalidation
+      const utf8LargePath = path.join(dir, 'claude-utf8-256k.jsonl');
+      const padLine = JSON.stringify({ type: 'attachment', blob: 'a'.repeat(4000) });
+      // Build >260 KiB so multi-byte CJK/emoji line straddles the 256 KiB (262144-byte) chunk boundary
+      const preLines = Array.from({ length: 64 }, () => padLine);
+      const midUsageLine = JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(t0 + 10_000).toISOString(),
+        message: {
+          id: 'utf8-mid',
+          role: 'assistant',
+          content: '测试缓存计算🔥'.repeat(500),
+          usage: {
+            input_tokens: 10_000,
+            cache_read_input_tokens: 30_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 200,
+          },
+        },
+      });
+      const tailLine = JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(t0 + 20_000).toISOString(),
+        message: {
+          id: 'utf8-tail',
+          role: 'assistant',
+          usage: {
+            input_tokens: 10_000,
+            cache_read_input_tokens: 50_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 200,
+          },
+        },
+      });
+      const fullContent1 = `${[...preLines, midUsageLine, ...Array.from({ length: 34 }, () => padLine), tailLine].join('\n')}\n`;
+      fs.writeFileSync(utf8LargePath, fullContent1, 'utf8');
+      expect(fs.statSync(utf8LargePath).size).toBeGreaterThan(262_144);
+
+      const claudeUtf8Ctx = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: utf8LargePath,
+        context_window: { context_window_size: 200_000 },
+      });
+      const utf8Res1 = await enrichTranscript(claudeUtf8Ctx, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        cacheDir,
+        now: t0 + 25_000,
+      });
+      // (30k + 50k) / (10k + 30k + 10k + 50k) = 80k / 100k = 0.80
+      expect(utf8Res1.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+      expect(utf8Res1.tokens?.cachedRead).toBe(80_000);
+
+      // Mutate middle record IN PLACE with exact same byte length (preserving head 4KB, end 1KB, size, and ino)
+      const mutatedContent = fullContent1.replace(
+        '"cache_read_input_tokens":30000',
+        '"cache_read_input_tokens":10000',
+      );
+      expect(Buffer.byteLength(mutatedContent, 'utf8')).toBe(
+        Buffer.byteLength(fullContent1, 'utf8'),
+      );
+      const fd = fs.openSync(utf8LargePath, 'r+');
+      try {
+        fs.writeSync(
+          fd,
+          Buffer.from(mutatedContent, 'utf8'),
+          0,
+          Buffer.byteLength(mutatedContent, 'utf8'),
+          0,
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      const futureSec = (Date.now() + 5_000) / 1000;
+      fs.utimesSync(utf8LargePath, futureSec, futureSec);
+
+      const utf8Res2 = await enrichTranscript(claudeUtf8Ctx, {
+        needSessionCache: true,
+        needSessionCacheVolumes: true,
+        cacheDir,
+        now: t0 + 30_000,
+      });
+      // (10k + 50k) / (10k + 10k + 10k + 50k) = 60k / 80k = 0.75
+      expect(utf8Res2.promptCache?.hitRatio).toBeCloseTo(0.75, 5);
+      expect(utf8Res2.tokens?.cachedRead).toBe(60_000);
+
+      // 5. Streaming message straddling `tailOffset` recovers exact `lastCacheAnchorMs` and `latestContextTokens`
+      const straddlePath = path.join(dir, 'claude-straddle.jsonl');
+      const tTailEarlier = t0 + 30_000;
+      const tSplitFinal = t0 + 60_000;
+      writeJsonl(straddlePath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0).toISOString(),
+          message: {
+            id: 'msg-split',
+            role: 'assistant',
+            usage: {
+              input_tokens: 2_000,
+              cache_read_input_tokens: 100_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 20,
+            },
+          },
+        },
+        ...Array.from({ length: 42 }, (_, idx) => ({
+          type: 'attachment',
+          timestamp: new Date(t0 + 1_000 + idx * 100).toISOString(),
+          blob: 's'.repeat(4096),
+        })),
+        {
+          type: 'assistant',
+          timestamp: new Date(tTailEarlier).toISOString(),
+          message: {
+            id: 'msg-mid-tail',
+            role: 'assistant',
+            usage: {
+              input_tokens: 1_000,
+              cache_read_input_tokens: 50_000,
+              cache_creation_input_tokens: 0,
+              output_tokens: 100,
+            },
+          },
+        },
+        // Final streaming chunk of `msg-split` with zeroed cache counts lands inside tail
+        {
+          type: 'assistant',
+          timestamp: new Date(tSplitFinal).toISOString(),
+          message: {
+            id: 'msg-split',
+            role: 'assistant',
+            usage: {
+              input_tokens: 10,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 400,
+            },
+          },
+        },
+      ]);
+      const straddleRes = await enrichTranscript(
+        claudeAdapter.parse({
+          cwd: dir,
+          transcript_path: straddlePath,
+          context_window: { context_window_size: 200_000 },
+        }),
+        {
+          needSessionCache: true,
+          needCacheAnchor: true,
+          cacheDir,
+          now: tSplitFinal + 60_000,
+        },
+      );
+      expect(straddleRes.contextWindow?.usedTokens).toBe(102_000);
+      expect(straddleRes.promptCache?.expiresAt).toBe(tSplitFinal + 300_000);
+
+      // 6. Existing additive session-scoped tokens with `total: undefined` keeps cachedRead in derived total
+      const smallPath = path.join(dir, 'small-session-total.jsonl');
+      writeJsonl(smallPath, [
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'hi' },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'st-1',
+            role: 'assistant',
+            usage: { input_tokens: 20_000, output_tokens: 1_000, cache_read_input_tokens: 80_000 },
+          },
+        },
+      ]);
+      const sessionTokensNoTotal = {
+        input: 20_000,
+        output: 1_000,
+        cachedRead: 80_000,
+      };
+      setTokenCacheSemantics(sessionTokensNoTotal, {
+        cacheScope: 'session',
+        inputIncludesCache: false,
+      });
+      const baseNoTotal = {
+        ...claudeAdapter.parse({ cwd: dir, transcript_path: smallPath }),
+        tokens: sessionTokensNoTotal,
+      };
+      const enrichedNoTotal = await enrichTranscript(baseNoTotal, { needTurns: true });
+      expect(enrichedNoTotal.tokens?.total).toBe(101_000);
+
+      // 7. Large Grok transcript with complete native tokens/hitRatio does NOT run unnecessary full-file scan
+      const grokSkipCacheDir = createTempDir('xsl-grok-skip-scan-cache-');
+      const grokCompleteLarge = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: utf8LargePath,
+        cost: { total_duration_ms: 10_000 },
+        context_window: {
+          context_window_size: 256_000,
+          context_tokens: 50_000,
+          session_input_tokens: 100_000,
+          session_output_tokens: 5_000,
+          session_usage: {
+            input_tokens: 20_000,
+            cache_read_input_tokens: 80_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 5_000,
+          },
+        },
+      });
+      await enrichTranscript(grokCompleteLarge, {
+        needTurns: true,
+        needSessionCache: true,
+        cacheDir: grokSkipCacheDir,
+        now: t0 + 30_000,
+      });
+      expect(
+        fs.readdirSync(grokSkipCacheDir).some((f) => f.startsWith('transcript-session-cache-')),
+      ).toBe(false);
     });
   });
 });

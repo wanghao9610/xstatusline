@@ -17,6 +17,7 @@ import {
   parsePayload,
 } from '../src/adapters/registry.js';
 import {
+  getTokenCacheSemantics,
   inferModelContextWindow,
   parseContextWindowOverride,
   parseDurationSeconds,
@@ -1413,7 +1414,8 @@ describe('Enrichers (cache, git, transcript)', () => {
       output: 1000,
       cachedRead: 18000,
       cachedWrite: 1200,
-      total: 4000,
+      // Additive Claude transcript: input (3000) + output (1000) + cachedRead (18000) + cachedWrite (1200)
+      total: 23200,
     });
     // Latest assistant context window: 1800 + 10000 + 200 = 12000
     expect(enriched.contextWindow?.usedTokens).toBe(12000);
@@ -2151,5 +2153,734 @@ describe('Enrichers (cache, git, transcript)', () => {
       { cacheDir: protoCacheDir, now: 501_000 },
     );
     expect(hydratedProto.contextWindow).toBeUndefined();
+  });
+
+  it('computes accurate prompt cache metrics across Claude, AGY, Grok, Codex, and Generic edge cases', () => {
+    // 1. Claude: hit_ratio accepted when caching_observed is omitted, rejected when false,
+    //    nested ephemeral cache_creation supported, cold-write hitRatio=0, ISO expires_at, negative guard
+    const claudeImplicitObserved = claudeAdapter.parse({
+      cwd: '/repo',
+      prompt_cache: {
+        hit_ratio: 0.91,
+        expires_at: '2026-12-05T04:00:00Z',
+        warm: true,
+      },
+    });
+    expect(claudeImplicitObserved.promptCache?.hitRatio).toBeCloseTo(0.91, 5);
+    expect(claudeImplicitObserved.promptCache?.expiresAt).toBe(Date.parse('2026-12-05T04:00:00Z'));
+
+    const claudeObservedFalse = claudeAdapter.parse({
+      cwd: '/repo',
+      prompt_cache: { caching_observed: false, hit_ratio: 0.99 },
+      context_window: { current_usage: { input_tokens: 1_000 } },
+    });
+    expect(claudeObservedFalse.promptCache?.hitRatio).toBeUndefined();
+
+    const claudeNestedCreation = claudeAdapter.parse({
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        current_usage: {
+          input_tokens: 2_000,
+          cache_read_input_tokens: 38_000,
+          cache_creation: {
+            ephemeral_5m_input_tokens: 4_000,
+            ephemeral_1h_input_tokens: 6_000,
+          },
+        },
+      },
+    });
+    expect(claudeNestedCreation.tokens?.turnCachedWrite).toBe(10_000);
+    expect(claudeNestedCreation.contextWindow?.usedTokens).toBe(50_000);
+    expect(claudeNestedCreation.promptCache?.hitRatio).toBeCloseTo(38_000 / 50_000, 5);
+    // Preserves 1h ephemeral TTL hint when prompt_cache.ttl is omitted, without fabricating warm/expiresAt/ttlLabel
+    expect(claudeNestedCreation.promptCache?.ttlSeconds).toBe(3_600);
+    expect(claudeNestedCreation.promptCache?.ttlLabel).toBeUndefined();
+    expect(claudeNestedCreation.promptCache?.warm).toBeUndefined();
+    expect(claudeNestedCreation.promptCache?.expiresAt).toBeUndefined();
+
+    const claudeEphemeral5mHint = claudeAdapter.parse({
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 9_000,
+          cache_creation: {
+            ephemeral_1h_input_tokens: 0,
+            ephemeral_5m_input_tokens: 5_000,
+          },
+        },
+      },
+    });
+    expect(claudeEphemeral5mHint.promptCache?.ttlSeconds).toBe(300);
+    expect(claudeEphemeral5mHint.promptCache?.warm).toBeUndefined();
+    expect(claudeEphemeral5mHint.promptCache?.expiresAt).toBeUndefined();
+    expect(claudeEphemeral5mHint.promptCache?.ttlLabel).toBeUndefined();
+
+    // Explicit prompt_cache.ttl always wins over current_usage.cache_creation hint
+    const claudeExplicitTtlWins = claudeAdapter.parse({
+      cwd: '/repo',
+      prompt_cache: { ttl: '5m', warm: true },
+      context_window: {
+        current_usage: {
+          input_tokens: 1_000,
+          cache_creation: { ephemeral_1h_input_tokens: 10_000 },
+        },
+      },
+    });
+    expect(claudeExplicitTtlWins.promptCache?.ttlSeconds).toBe(300);
+    expect(claudeExplicitTtlWins.promptCache?.ttlLabel).toBe('5m');
+
+    const claudeColdWrite = claudeAdapter.parse({
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 5_000,
+          cache_creation_input_tokens: 15_000,
+        },
+      },
+    });
+    expect(claudeColdWrite.promptCache?.hitRatio).toBe(0);
+
+    // 2. AGY: cold cache write turn (omitted cache_read_input_tokens) -> 0%, negative guard, alt field names
+    const agyColdWrite = parseAgyPayload({
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 4_000,
+          cache_write_tokens: 16_000,
+        },
+      },
+    });
+    expect(agyColdWrite.tokens?.turnCachedWrite).toBe(16_000);
+    expect(agyColdWrite.promptCache?.hitRatio).toBe(0);
+
+    const agyNegativeIgnored = parseAgyPayload({
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 2_000,
+          cache_read_input_tokens: 8_000,
+          cache_creation_input_tokens: -100,
+        },
+      },
+    });
+    expect(agyNegativeIgnored.tokens?.turnCachedWrite).toBeUndefined();
+    expect(agyNegativeIgnored.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    // 3. Grok: session_usage.input_tokens=0 with positive session_input_tokens must NOT report bogus 100%,
+    //    session_input_tokens > additiveDenom aligns denominator with tokens.input, xAI cached_prompt_text_tokens, cold write
+    const grokZeroUsageInput = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 200_000,
+        session_usage: {
+          input_tokens: 0,
+          cache_read_input_tokens: 100_000,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    });
+    expect(grokZeroUsageInput.promptCache?.hitRatio).toBeCloseTo(0.5, 5);
+
+    const grokCwInputFallback = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 0,
+        input_tokens: 50_000,
+        session_usage: {
+          input_tokens: 0,
+          cache_read_input_tokens: 40_000,
+        },
+      },
+    });
+    expect(grokCwInputFallback.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    const grokLargerSessionInput = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 500_000,
+        session_usage: {
+          input_tokens: 200_000,
+          cache_read_input_tokens: 120_000,
+          cache_creation_input_tokens: 30_000,
+        },
+      },
+    });
+    expect(grokLargerSessionInput.promptCache?.hitRatio).toBeCloseTo(120_000 / 500_000, 5);
+
+    const grokXaiNative = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_usage: {
+          prompt_tokens: 80_000,
+          cached_prompt_text_tokens: 60_000,
+        },
+      },
+    });
+    expect(grokXaiNative.tokens?.cachedRead).toBe(60_000);
+    expect(grokXaiNative.promptCache?.hitRatio).toBeCloseTo(0.75, 5);
+
+    const grokColdWrite = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 40_000,
+        session_usage: {
+          input_tokens: 40_000,
+          cache_creation_input_tokens: 10_000,
+        },
+      },
+    });
+    expect(grokColdWrite.promptCache?.hitRatio).toBe(0);
+
+    // 4. Codex: missing total_input_tokens derived from other_input + cache_read + cache_write,
+    //    denominator guards r+w > total_input_tokens, cached_input_tokens fallback, cold write
+    const codexDerivedTotal = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_derived',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            other_input_tokens: 20_000,
+            cache_read_input_tokens: 70_000,
+            cache_write_input_tokens: 10_000,
+            output_tokens: 5_000,
+          },
+        },
+      },
+    });
+    expect(codexDerivedTotal.tokens?.input).toBe(100_000);
+    expect(codexDerivedTotal.promptCache?.hitRatio).toBeCloseTo(0.7, 5);
+
+    const codexOverflowGuard = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_overflow',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            total_input_tokens: 100_000,
+            cache_read_input_tokens: 80_000,
+            cache_write_input_tokens: 40_000,
+          },
+        },
+      },
+    });
+    expect(codexOverflowGuard.promptCache?.hitRatio).toBeCloseTo(80_000 / 120_000, 5);
+
+    const codexColdWrite = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_cold',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            input_tokens: 50_000,
+            cache_creation_input_tokens: 10_000,
+          },
+        },
+      },
+    });
+    expect(codexColdWrite.promptCache?.hitRatio).toBe(0);
+
+    // 5. Generic: computes promptCache.hitRatio from tokens, current_usage, and native prompt_cache
+    const genericFromTokens = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { input: 2_000, output: 500, cachedRead: 6_000, cachedWrite: 2_000 },
+    });
+    expect(genericFromTokens.promptCache?.hitRatio).toBeCloseTo(0.6, 5);
+
+    const genericFromCurrentUsage = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 9_000,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    });
+    expect(genericFromCurrentUsage.promptCache?.hitRatio).toBeCloseTo(0.9, 5);
+
+    const genericNativeCache = genericAdapter.parse({
+      cwd: '/work',
+      prompt_cache: {
+        hit_ratio: 0.88,
+        warm: true,
+        ttl: '5m',
+        expires_at: '2026-12-05T04:00:00Z',
+      },
+    });
+    expect(genericNativeCache.promptCache).toEqual({
+      hitRatio: 0.88,
+      warm: true,
+      ttlSeconds: 300,
+      ttlLabel: '5m',
+      expiresAt: Date.parse('2026-12-05T04:00:00Z'),
+    });
+
+    // 6. Adversarial edge cases across all 5 adapters:
+    //    - Claude: caching_observed=false with zero cache counters stays undefined;
+    //      negative hit_ratio falls back to current_usage; ttl=0 is rejected;
+    //      zero cache_creation_input_tokens recovers positive nested ephemeral breakdown
+    const claudeUnobservedZeros = claudeAdapter.parse({
+      cwd: '/repo',
+      prompt_cache: { caching_observed: false, hit_ratio: 0.99, ttl: 0 },
+      context_window: {
+        current_usage: {
+          input_tokens: 5_000,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    });
+    expect(claudeUnobservedZeros.promptCache).toBeUndefined();
+
+    const claudeNegativeHitFallback = claudeAdapter.parse({
+      cwd: '/repo',
+      prompt_cache: { hit_ratio: -1, ttl: '0s' },
+      context_window: {
+        current_usage: {
+          input_tokens: 2_000,
+          cache_read_input_tokens: 8_000,
+          cache_creation_input_tokens: 0,
+          cache_creation: {
+            ephemeral_5m_input_tokens: 3_000,
+            ephemeral_1h_input_tokens: 7_000,
+          },
+        },
+      },
+    });
+    expect(claudeNegativeHitFallback.tokens?.turnCachedWrite).toBe(10_000);
+    expect(claudeNegativeHitFallback.promptCache?.hitRatio).toBeCloseTo(8_000 / 20_000, 5);
+    expect(claudeNegativeHitFallback.promptCache?.ttlSeconds).toBeUndefined();
+    expect(claudeNegativeHitFallback.promptCache?.ttlLabel).toBeUndefined();
+
+    //    - AGY: cache_write_input_tokens fallback + inclusive Gemini/OpenAI current_usage (no double-count)
+    const agyGeminiCurrentUsage = parseAgyPayload({
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 1_000_000,
+        current_usage: {
+          promptTokenCount: 200_000,
+          cachedContentTokenCount: 160_000,
+          candidatesTokenCount: 500,
+        },
+      },
+    });
+    expect(agyGeminiCurrentUsage.contextWindow?.usedTokens).toBe(200_000);
+    expect(agyGeminiCurrentUsage.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    const agyCacheWriteInputField = parseAgyPayload({
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 5_000,
+          cache_read_input_tokens: 10_000,
+          cache_write_input_tokens: 5_000,
+        },
+      },
+    });
+    expect(agyCacheWriteInputField.tokens?.turnCachedWrite).toBe(5_000);
+    expect(agyCacheWriteInputField.promptCache?.hitRatio).toBeCloseTo(0.5, 5);
+
+    //    - Grok: turn-only current_usage never divided by cumulative session_input_tokens;
+    //      additive session_usage sets tokens.total >= total session input + output;
+    //      turnInput never inflates session denominator; OpenAI/xAI current_usage & cached_input_tokens
+    const grokTurnOnlyCurrentUsage = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 300_000,
+        session_output_tokens: 20_000,
+        current_usage: {
+          prompt_tokens: 100_000,
+          prompt_tokens_details: { cached_tokens: 80_000 },
+        },
+      },
+    });
+    expect(grokTurnOnlyCurrentUsage.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+    expect(grokTurnOnlyCurrentUsage.tokens?.total).toBe(320_000);
+
+    const grokAdditiveTotal = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 20_000,
+        session_output_tokens: 5_000,
+        session_usage: {
+          input_tokens: 20_000,
+          output_tokens: 5_000,
+          cache_read_input_tokens: 180_000,
+          cache_creation_input_tokens: 10_000,
+        },
+      },
+    });
+    expect(grokAdditiveTotal.promptCache?.hitRatio).toBeCloseTo(180_000 / 210_000, 5);
+    expect(grokAdditiveTotal.tokens?.total).toBe(215_000);
+
+    const grokSessionNotInflatedByTurn = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_usage: {
+          input_tokens: 50_000,
+          cached_input_tokens: 40_000,
+        },
+        current_usage: {
+          input_tokens: 120_000,
+        },
+      },
+    });
+    expect(grokSessionNotInflatedByTurn.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    //    - Codex: OpenAI Responses input_tokens_details.cached_tokens, non-inclusive proxy guard with other_input_tokens,
+    //      and tokens.total >= cacheSum + output
+    const codexResponsesApi = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_resp',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            input_tokens: 100_000,
+            input_tokens_details: { cached_tokens: 75_000 },
+            output_tokens: 4_000,
+          },
+        },
+      },
+    });
+    expect(codexResponsesApi.tokens?.cachedRead).toBe(75_000);
+    expect(codexResponsesApi.promptCache?.hitRatio).toBeCloseTo(0.75, 5);
+
+    const codexNonInclusiveProxy = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_proxy',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            total_input_tokens: 50_000,
+            other_input_tokens: 50_000,
+            cache_read_input_tokens: 80_000,
+            cache_write_input_tokens: 10_000,
+            output_tokens: 5_000,
+          },
+        },
+      },
+    });
+    expect(codexNonInclusiveProxy.tokens?.input).toBe(140_000);
+    expect(codexNonInclusiveProxy.tokens?.total).toBe(145_000);
+    expect(codexNonInclusiveProxy.promptCache?.hitRatio).toBeCloseTo(80_000 / 140_000, 5);
+    expect(codexOverflowGuard.tokens?.total).toBe(120_000);
+
+    //    - Generic: inclusive OpenAI cached_input_tokens avoids double-counting;
+    //      contextWindow.usedTokens derives from current_usage; session tokens win over current_usage
+    const genericOpenAiInclusive = genericAdapter.parse({
+      cwd: '/work',
+      tokens: {
+        input_tokens: 100_000,
+        cached_input_tokens: 80_000,
+      },
+    });
+    expect(genericOpenAiInclusive.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+
+    const genericBothSessionAndTurn = genericAdapter.parse({
+      cwd: '/work',
+      tokens: {
+        input: 10_000,
+        cachedRead: 90_000,
+      },
+      context_window: {
+        context_window_size: 200_000,
+        current_usage: {
+          input_tokens: 5_000,
+          cache_read_input_tokens: 5_000,
+        },
+      },
+    });
+    expect(genericBothSessionAndTurn.promptCache?.hitRatio).toBeCloseTo(0.9, 5);
+    expect(genericBothSessionAndTurn.contextWindow?.usedTokens).toBe(10_000);
+
+    // 7. Official Grok CLI contract (25-status-line.md):
+    //    - Additive session_usage without session_input_tokens at low hit rate (80k in + 20k read -> 20%, NOT 25%)
+    //    - Additive current_usage at low hit rate (80k in + 20k read -> 20%, NOT 25%)
+    //    - Official session_input_tokens (inclusive sum) + additive session_usage
+    //    - CamelCase usage keys inside session_usage / current_usage
+    const grokAdditiveLowHitNoSessionIn = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_usage: {
+          input_tokens: 80_000,
+          cache_read_input_tokens: 20_000,
+          cache_creation_input_tokens: 0,
+          output_tokens: 3_000,
+        },
+      },
+    });
+    expect(grokAdditiveLowHitNoSessionIn.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+    expect(grokAdditiveLowHitNoSessionIn.tokens?.total).toBe(103_000);
+
+    const grokAdditiveCurrentLowHit = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        current_usage: {
+          input_tokens: 80_000,
+          cache_read_input_tokens: 20_000,
+          output_tokens: 1_500,
+        },
+      },
+    });
+    expect(grokAdditiveCurrentLowHit.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+    expect(grokAdditiveCurrentLowHit.tokens?.total).toBe(101_500);
+
+    const grokOfficialPair = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 100_000,
+        session_output_tokens: 4_000,
+        session_usage: {
+          input_tokens: 80_000,
+          cache_read_input_tokens: 20_000,
+          cache_creation_input_tokens: 0,
+          output_tokens: 4_000,
+        },
+      },
+    });
+    expect(grokOfficialPair.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+    expect(grokOfficialPair.tokens?.input).toBe(100_000);
+    expect(grokOfficialPair.tokens?.total).toBe(104_000);
+
+    const grokCamelSessionUsage = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_usage: {
+          inputTokens: 80_000,
+          cacheReadTokens: 20_000,
+          cacheWriteTokens: 0,
+          outputTokens: 2_000,
+        },
+      },
+    });
+    expect(grokCamelSessionUsage.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+    expect(grokCamelSessionUsage.tokens?.total).toBe(102_000);
+
+    // 8. Codex optional turn-level usage (`usage.last` / `usage.last_token_usage` / `usage.current`)
+    const codexWithLast = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_turn',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            total_input_tokens: 225_400,
+            cache_read_input_tokens: 134_000,
+            cache_write_input_tokens: 12_800,
+            other_input_tokens: 78_600,
+            output_tokens: 27_900,
+          },
+          last: {
+            input_tokens: 50_000,
+            cached_input_tokens: 40_000,
+            cache_write_input_tokens: 2_000,
+            output_tokens: 400,
+          },
+        },
+      },
+    });
+    expect(codexWithLast.tokens).toEqual({
+      input: 225_400,
+      output: 27_900,
+      cachedRead: 134_000,
+      cachedWrite: 12_800,
+      total: 253_300,
+      turnInput: 50_000,
+      turnOutput: 400,
+      turnCachedRead: 40_000,
+      turnCachedWrite: 2_000,
+    });
+    expect(codexWithLast.promptCache?.hitRatio).toBeCloseTo(134_000 / 225_400, 5);
+
+    // Codex rollout-style `total_token_usage` + `last_token_usage` and turn-only `usage.current`
+    const codexRolloutShape = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_rollout',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total_token_usage: {
+            input_tokens: 100_000,
+            cached_input_tokens: 60_000,
+            cache_write_input_tokens: 0,
+            output_tokens: 1_200,
+          },
+          last_token_usage: {
+            input_tokens: 30_790,
+            cached_input_tokens: 14_976,
+            cache_write_input_tokens: 0,
+            output_tokens: 60,
+          },
+        },
+      },
+    });
+    expect(codexRolloutShape.tokens?.input).toBe(100_000);
+    expect(codexRolloutShape.tokens?.cachedRead).toBe(60_000);
+    expect(codexRolloutShape.tokens?.turnInput).toBe(30_790);
+    expect(codexRolloutShape.tokens?.turnCachedRead).toBe(14_976);
+    expect(codexRolloutShape.promptCache?.hitRatio).toBeCloseTo(0.6, 5);
+
+    const codexCurrentOnly = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_current',
+        workspace: { cwd: '/repo' },
+        usage: {
+          current: {
+            input_tokens: 40_000,
+            cached_input_tokens: 30_000,
+            output_tokens: 500,
+          },
+        },
+      },
+    });
+    expect(codexCurrentOnly.tokens?.turnInput).toBe(40_000);
+    expect(codexCurrentOnly.tokens?.turnCachedRead).toBe(30_000);
+    expect(codexCurrentOnly.tokens?.total).toBe(40_500);
+    expect(codexCurrentOnly.promptCache?.hitRatio).toBeCloseTo(0.75, 5);
+
+    // 9. Strict scope isolation & edge-case guards across Grok, Codex, Generic, and AGY:
+    //    - Session read + turn write must NEVER produce mixed-scope tokens.cachedRead/cachedWrite
+    const grokNoMixedScope = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_usage: {
+          input_tokens: 10_000,
+          cache_read_input_tokens: 90_000,
+          output_tokens: 1_000,
+        },
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 20_000,
+          cache_creation_input_tokens: 5_000,
+        },
+      },
+    });
+    expect(grokNoMixedScope.tokens?.cachedRead).toBe(90_000);
+    expect(grokNoMixedScope.tokens?.cachedWrite).toBeUndefined();
+    expect(grokNoMixedScope.tokens?.turnCachedWrite).toBe(5_000);
+
+    const codexNoMixedScope = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      thread: {
+        id: 'thr_nomix',
+        workspace: { cwd: '/repo' },
+        usage: {
+          total: {
+            total_input_tokens: 200_000,
+            cached_input_tokens: 100_000,
+            output_tokens: 10_000,
+          },
+          last: {
+            input_tokens: 50_000,
+            cached_input_tokens: 40_000,
+            cache_write_input_tokens: 2_000,
+            output_tokens: 500,
+          },
+        },
+      },
+    });
+    expect(codexNoMixedScope.tokens?.cachedRead).toBe(100_000);
+    expect(codexNoMixedScope.tokens?.cachedWrite).toBeUndefined();
+    expect(codexNoMixedScope.tokens?.turnCachedWrite).toBe(2_000);
+
+    const genericNoMixedScope = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { input: 100_000, cachedRead: 80_000 },
+      context_window: {
+        current_usage: {
+          input_tokens: 5_000,
+          cache_read_input_tokens: 15_000,
+          cache_creation_input_tokens: 4_000,
+        },
+      },
+    });
+    expect(genericNoMixedScope.tokens?.cachedRead).toBe(80_000);
+    expect(genericNoMixedScope.tokens?.cachedWrite).toBeUndefined();
+    expect(genericNoMixedScope.tokens?.turnCachedWrite).toBe(4_000);
+
+    //    - Grok lagging session_input_tokens (120k) alongside official additive session_usage (80k + 60k = 140k)
+    //      resolves as additive (60/140), NOT legacy inclusive (60/120)!
+    const grokLaggingAdditive = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 120_000,
+        session_output_tokens: 2_000,
+        session_usage: {
+          input_tokens: 80_000,
+          cache_read_input_tokens: 60_000,
+          cache_creation_input_tokens: 0,
+          output_tokens: 2_000,
+        },
+      },
+    });
+    expect(grokLaggingAdditive.promptCache?.hitRatio).toBeCloseTo(60_000 / 140_000, 5);
+    expect(grokLaggingAdditive.tokens?.total).toBe(142_000);
+
+    //    - Grok session_input_tokens: 0 + additive current_usage includes turn cache in tokens.total
+    const grokZeroSessionInTurnOnly = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        session_input_tokens: 0,
+        current_usage: {
+          input_tokens: 80_000,
+          cache_read_input_tokens: 20_000,
+          output_tokens: 1_000,
+        },
+      },
+    });
+    expect(grokZeroSessionInTurnOnly.promptCache?.hitRatio).toBeCloseTo(0.2, 5);
+    expect(grokZeroSessionInTurnOnly.tokens?.total).toBe(101_000);
+
+    //    - Generic turn-only inclusive current_usage and AGY negative total_input_tokens preserve inputIncludesCache=true
+    const genericTurnInclusiveGemini = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        current_usage: {
+          promptTokenCount: 200_000,
+          cachedContentTokenCount: 160_000,
+          candidatesTokenCount: 500,
+        },
+      },
+    });
+    expect(genericTurnInclusiveGemini.promptCache?.hitRatio).toBeCloseTo(0.8, 5);
+    expect(getTokenCacheSemantics(genericTurnInclusiveGemini.tokens)?.inputIncludesCache).toBe(
+      true,
+    );
+
+    const agyNegTotalWithGeminiTurn = parseAgyPayload({
+      cwd: '/repo',
+      context_window: {
+        total_input_tokens: -1,
+        current_usage: {
+          promptTokenCount: 200_000,
+          cachedContentTokenCount: 160_000,
+          candidatesTokenCount: 500,
+        },
+      },
+    });
+    expect(getTokenCacheSemantics(agyNegTotalWithGeminiTurn.tokens)?.inputIncludesCache).toBe(true);
   });
 });

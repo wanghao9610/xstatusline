@@ -10,14 +10,19 @@ import type {
 import { detectLiveTerminalWidth, probeTmuxPaneWidth } from '../render/width.js';
 import {
   asBoolean,
+  asNonNegNumber,
   asNumber,
   asString,
   clamp,
+  computeAdditiveCacheHitRatio,
+  computeInclusiveCacheHitRatio,
   deriveContextWindow,
   detectModelFamily,
+  extractAnthropicCacheCreationTokens,
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
+  setTokenCacheSemantics,
   type ModelFamily,
 } from './shared.js';
 
@@ -319,16 +324,51 @@ export function parseAgyPayload(
       }
     : undefined;
 
-  // Context window
+  // Context window & current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
   const maxTokens = asNumber(cwRaw?.context_window_size);
+  const currentPromptDetails =
+    currentUsageRaw && isRecord(currentUsageRaw.prompt_tokens_details)
+      ? currentUsageRaw.prompt_tokens_details
+      : undefined;
+  const currentInputDetails =
+    currentUsageRaw && isRecord(currentUsageRaw.input_tokens_details)
+      ? currentUsageRaw.input_tokens_details
+      : undefined;
+  const additiveTurnInput = asNonNegNumber(currentUsageRaw?.input_tokens);
+  const inclusiveTurnInput =
+    asNonNegNumber(currentUsageRaw?.prompt_tokens) ??
+    asNonNegNumber(currentUsageRaw?.promptTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.prompt_token_count);
+  const turnInput = additiveTurnInput ?? inclusiveTurnInput;
+  const turnOutput =
+    asNonNegNumber(currentUsageRaw?.output_tokens) ??
+    asNonNegNumber(currentUsageRaw?.completion_tokens) ??
+    asNonNegNumber(currentUsageRaw?.candidatesTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.candidates_token_count);
+  const additiveTurnCachedRead =
+    asNonNegNumber(currentUsageRaw?.cache_read_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_read_tokens);
+  const inclusiveTurnCachedRead =
+    asNonNegNumber(currentUsageRaw?.cached_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cached_prompt_text_tokens) ??
+    asNonNegNumber(currentPromptDetails?.cached_tokens) ??
+    asNonNegNumber(currentInputDetails?.cached_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cachedContentTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.cached_content_token_count);
+  const turnCachedRead = additiveTurnCachedRead ?? inclusiveTurnCachedRead;
+  const turnCachedWrite =
+    extractAnthropicCacheCreationTokens(currentUsageRaw) ??
+    asNonNegNumber(currentUsageRaw?.cache_write_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_write_tokens);
+  const turnInputIncludesCache =
+    (additiveTurnInput === undefined && inclusiveTurnInput !== undefined) ||
+    (additiveTurnCachedRead === undefined && inclusiveTurnCachedRead !== undefined);
+
   let usedTokens: number | undefined;
-  if (currentUsageRaw) {
-    const inp = asNumber(currentUsageRaw.input_tokens);
-    const cacheCreate = asNumber(currentUsageRaw.cache_creation_input_tokens);
-    const cacheRead = asNumber(currentUsageRaw.cache_read_input_tokens);
-    if (inp !== undefined || cacheCreate !== undefined || cacheRead !== undefined) {
-      usedTokens = (inp ?? 0) + (cacheCreate ?? 0) + (cacheRead ?? 0);
-    }
+  if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {
+    usedTokens = turnInputIncludesCache
+      ? Math.max(turnInput ?? 0, (turnCachedWrite ?? 0) + (turnCachedRead ?? 0))
+      : (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
   }
 
   const cwEnv = parseContextWindowOverride(options?.env);
@@ -342,13 +382,9 @@ export function parseAgyPayload(
   });
 
   // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
-  const turnInput = asNumber(currentUsageRaw?.input_tokens);
-  const turnOutput = asNumber(currentUsageRaw?.output_tokens);
-  const turnCachedRead = asNumber(currentUsageRaw?.cache_read_input_tokens);
-  const turnCachedWrite = asNumber(currentUsageRaw?.cache_creation_input_tokens);
-
-  const tokensInput = asNumber(cwRaw?.total_input_tokens) ?? turnInput;
-  const tokensOutput = asNumber(cwRaw?.total_output_tokens) ?? turnOutput;
+  const totalInputTokens = asNonNegNumber(cwRaw?.total_input_tokens);
+  const tokensInput = totalInputTokens ?? turnInput;
+  const tokensOutput = asNonNegNumber(cwRaw?.total_output_tokens) ?? turnOutput;
   const cachedRead = turnCachedRead;
   const cachedWrite = turnCachedWrite;
   const tokensTotal =
@@ -374,16 +410,18 @@ export function parseAgyPayload(
         }
       : undefined;
 
-  // Prompt cache hit ratio (AGY `current_usage` is additive: cacheRead / (input + cacheRead + cacheWrite))
-  let promptCache: NormalizedStatusContext['promptCache'];
-  if (turnCachedRead !== undefined) {
-    const denom = (turnInput ?? 0) + turnCachedRead + (turnCachedWrite ?? 0);
-    if (denom > 0) {
-      promptCache = {
-        hitRatio: clamp(turnCachedRead / denom, 0, 1),
-      };
-    }
-  }
+  setTokenCacheSemantics(tokens, {
+    cacheScope: 'turn',
+    inputIncludesCache: totalInputTokens === undefined ? turnInputIncludesCache : false,
+    turnInputIncludesCache,
+  });
+
+  // Prompt cache hit ratio (additive by default for AGY `current_usage`, inclusive if Gemini/OpenAI schema)
+  const hitRatio = turnInputIncludesCache
+    ? computeInclusiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite)
+    : computeAdditiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite);
+  const promptCache: NormalizedStatusContext['promptCache'] =
+    hitRatio !== undefined ? { hitRatio } : undefined;
 
   // Cost: AGY uses `cost.total_usd`, optional `subagent_usd`, `estimated`
   const totalUsd = asNumber(costRaw?.total_usd);

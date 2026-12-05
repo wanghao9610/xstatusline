@@ -132,7 +132,7 @@ function resolveFallbackCacheTtlSeconds(config: ResolvedStatuslineConfig): numbe
   for (const line of config.lines) {
     for (const widget of line) {
       if (
-        widget.type === 'cache-timer' &&
+        (widget.type === 'cache-timer' || widget.type === 'cache-rate') &&
         typeof widget.fallbackTtl === 'number' &&
         Number.isFinite(widget.fallbackTtl) &&
         widget.fallbackTtl > 0
@@ -405,8 +405,19 @@ export async function runPipeline(
       activeWidgets.has('compaction-count') || activeWidgets.has('turn-count');
     const needSpeed = activeWidgets.has('token-speed') || activeWidgets.has('api-duration');
     const speedWindowSeconds = resolveMaxTokenSpeedWindowSeconds(resolvedConfig);
-    const needSessionCache = activeWidgets.has('cache-rate') || activeWidgets.has('cache-io');
-    const needCacheAnchor = activeWidgets.has('cache-timer');
+    const hasCacheRateSession = resolvedConfig.lines.some((line) =>
+      line.some((w) => w.type === 'cache-rate' && w.scope !== 'turn'),
+    );
+    const hasCacheRateWithTtl = resolvedConfig.lines.some((line) =>
+      line.some((w) => w.type === 'cache-rate' && w.showTtl !== false),
+    );
+    const hasCacheIoSession = resolvedConfig.lines.some((line) =>
+      line.some((w) => w.type === 'cache-io' && w.scope === 'session'),
+    );
+    const needSessionCacheVolumes = hasCacheIoSession || activeWidgets.has('tokens-cached');
+    const needSessionCache = hasCacheRateSession || needSessionCacheVolumes;
+    const needCacheAnchor =
+      status.harness.id === 'claude' && (activeWidgets.has('cache-timer') || hasCacheRateWithTtl);
     const fallbackCacheTtlSeconds = resolveFallbackCacheTtlSeconds(resolvedConfig);
     const needGrokUsage =
       status.harness.id === 'grok' &&
@@ -458,8 +469,10 @@ export async function runPipeline(
           needSpeed,
           ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
           needSessionCache,
+          needSessionCacheVolumes,
           needCacheAnchor,
           ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
+          ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
           now,
         }),
         needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),

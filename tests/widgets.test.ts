@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { parsePayload } from '../src/adapters/registry.js';
+import { setTokenCacheSemantics } from '../src/adapters/shared.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { WIDGET_TYPES, type LineConfig, type WidgetConfig } from '../src/config/schema.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
@@ -3325,5 +3327,544 @@ describe('Phase 2b: Final 9 Widgets (76 total) & quota-timer forecast/ETA', () =
     expect(
       await evalOne({ id: 'vr5', type: 'vcs-revision' }, makeCtx({ vcs: { type: 'git' } })),
     ).toBeNull();
+  });
+
+  it('keeps cache-io, cache-rate, cache-timer, tokens-cached, and tokens-total mathematically consistent across all harnesses', async () => {
+    // 1. Claude turn-only cache fallback (un-enriched payload): cache-io scope='session' MUST NOT
+    //    divide single-turn cachedRead/cachedWrite by cumulative session tokens.input!
+    const claudeTurnOnlyCtx = makeCtx({
+      harness: { id: 'claude', displayName: 'Claude' },
+      tokens: {
+        input: 118_400,
+        output: 19_250,
+        cachedRead: 60_000,
+        cachedWrite: 9_200,
+        total: 137_650,
+        turnInput: 14_800,
+        turnOutput: 3_120,
+        turnCachedRead: 60_000,
+        turnCachedWrite: 9_200,
+      },
+      promptCache: {
+        hitRatio: 0.928,
+        cacheWriteTokens: 45_000,
+      },
+    });
+    // Both scope='turn' and scope='session' compute share against turnInput (14.8k + 60k + 9.2k = 84k -> 82%)
+    // instead of bogus 69.2k / (118.4k + 69.2k) = 37%
+    expect(
+      (await evalOne({ id: 'cc-io-t', type: 'cache-io', scope: 'turn' }, claudeTurnOnlyCtx))?.text,
+    ).toBe('💾 R:60k W:9.2k (82%)');
+    expect(
+      (await evalOne({ id: 'cc-io-s', type: 'cache-io', scope: 'session' }, claudeTurnOnlyCtx))
+        ?.text,
+    ).toBe('💾 R:60k W:9.2k (82%)');
+    // mode='write' with scope='session' surfaces native promptCache.cacheWriteTokens (45k) without a bogus share %
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-io-sw', type: 'cache-io', scope: 'session', mode: 'write' },
+          claudeTurnOnlyCtx,
+        )
+      )?.text,
+    ).toBe('💾 W:45k');
+
+    // 2. HOT active turn past TTL expiry: cache-timer renders 🔥 HOT (and 'HOT' in text style),
+    //    cache-rate renders 🔥 90% (HOT) — NOT cold!
+    const hotPastTtlCtx = makeCtx({
+      promptCache: {
+        hitRatio: 0.9,
+        warm: true,
+        ttlSeconds: 300,
+        ttlLabel: 'HOT',
+        expiresAt: NOW - 120_000, // expired 2m ago, but turn is actively running
+      },
+    });
+    const hotTimer = await evalOne({ id: 'ht1', type: 'cache-timer' }, hotPastTtlCtx);
+    expect(hotTimer?.text).toBe('🔥 HOT');
+    expect(hotTimer?.fg).toBe('success');
+    expect(hotTimer?.meta?.warm).toBe(true);
+    expect(
+      (await evalOne({ id: 'ht2', type: 'cache-timer' }, makeCtx(hotPastTtlCtx.status, 'text')))
+        ?.text,
+    ).toBe('HOT');
+    const hotRate = await evalOne({ id: 'hr1', type: 'cache-rate' }, hotPastTtlCtx);
+    expect(hotRate?.text).toBe('🔥 90% (HOT)');
+    expect(hotRate?.fg).toBe('success');
+
+    // Unix-second expiresAt is normalized identically by cache-timer and cache-rate
+    const unixSecExpiresCtx = makeCtx({
+      promptCache: {
+        hitRatio: 0.85,
+        warm: true,
+        expiresAt: Math.floor((NOW + 180_000) / 1000),
+      },
+    });
+    expect((await evalOne({ id: 'us1', type: 'cache-timer' }, unixSecExpiresCtx))?.text).toBe(
+      '🔥 3m',
+    );
+    expect((await evalOne({ id: 'us2', type: 'cache-rate' }, unixSecExpiresCtx))?.text).toBe(
+      '🔥 85% (3m)',
+    );
+
+    // 3. cache-rate scope='turn' cold cache-write turn returns 0% (does NOT leak session hitRatio),
+    //    and inclusive Grok turn input matches cache-io
+    const coldWriteTurnCtx = makeCtx({
+      tokens: {
+        input: 50_000,
+        turnInput: 10_000,
+        turnCachedRead: undefined,
+        turnCachedWrite: 40_000,
+      },
+      promptCache: { hitRatio: 0.92 },
+    });
+    expect(
+      (await evalOne({ id: 'cw1', type: 'cache-rate', scope: 'turn' }, coldWriteTurnCtx))?.text,
+    ).toBe('🧊 0%');
+
+    const grokInclusiveTurnCtx = makeCtx({
+      harness: { id: 'grok', displayName: 'Grok' },
+      tokens: {
+        input: 100_000,
+        cachedRead: 80_000,
+        turnInput: 100_000,
+        turnCachedRead: 80_000,
+        turnCachedWrite: 0,
+      },
+      promptCache: { hitRatio: 0.8 },
+    });
+    expect(
+      (await evalOne({ id: 'gt1', type: 'cache-rate', scope: 'turn' }, grokInclusiveTurnCtx))?.text,
+    ).toBe('🔥 80%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gt2', type: 'cache-io', scope: 'turn', mode: 'read' },
+          grokInclusiveTurnCtx,
+        )
+      )?.text,
+    ).toBe('💾 R:80k (80%)');
+
+    // 4. tokens-total fallback avoids double-counting cachedRead/cachedWrite on Codex and inclusive Grok
+    const codexNoTotalCtx = makeCtx({
+      harness: { id: 'codex', displayName: 'Codex' },
+      tokens: { input: 200_000, output: 20_000, cachedRead: 150_000, cachedWrite: 10_000 },
+    });
+    expect(
+      (await evalOne({ id: 'tt-cdx', type: 'tokens-total', rawValue: true }, codexNoTotalCtx))
+        ?.text,
+    ).toBe('220k');
+    const grokNoTotalCtx = makeCtx({
+      harness: { id: 'grok', displayName: 'Grok' },
+      tokens: { input: 100_000, output: 10_000, cachedRead: 80_000, cachedWrite: 5_000 },
+    });
+    expect(
+      (await evalOne({ id: 'tt-grk', type: 'tokens-total', rawValue: true }, grokNoTotalCtx))?.text,
+    ).toBe('110k');
+
+    // 5. tokens-cached falls back to promptCache.cacheWriteTokens and ignores negative sentinels
+    //    (including negative cachedWrite!)
+    const fallbackWriteCachedCtx = makeCtx({
+      tokens: { input: 10_000, cachedRead: -50, cachedWrite: -10 },
+      promptCache: { cacheWriteTokens: 12_000 },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-fb', type: 'tokens-cached', rawValue: true },
+          fallbackWriteCachedCtx,
+        )
+      )?.text,
+    ).toBe('12k');
+
+    // 6. Claude mode='both', scope='session' without session cachedRead must NOT fabricate a
+    //    bogus share % from promptCache.cacheWriteTokens alone
+    const claudeNativeWriteBothCtx = makeCtx({
+      tokens: { input: 118_400, output: 19_250 },
+      promptCache: { cacheWriteTokens: 45_000 },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-both-nw', type: 'cache-io', scope: 'session', mode: 'both' },
+          claudeNativeWriteBothCtx,
+        )
+      )?.text,
+    ).toBe('💾 R:0 W:45k');
+
+    // 7. Claude current_usage with omitted input_tokens: cache-io scope='turn' and scope='session'
+    //    must NOT divide turn cache tokens by cumulative session total_input_tokens
+    const claudeOmittedTurnIn = parsePayload(
+      {
+        cwd: '/repo',
+        output_style: { name: 'default' },
+        context_window: {
+          total_input_tokens: 118_400,
+          current_usage: {
+            cache_read_input_tokens: 60_000,
+            cache_creation_input_tokens: 9_200,
+          },
+        },
+      },
+      { harness: 'claude' },
+    );
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-omit-t', type: 'cache-io', scope: 'turn', mode: 'read' },
+          makeCtx(claudeOmittedTurnIn),
+        )
+      )?.text,
+    ).toBe('💾 R:60k (87%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-omit-s', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(claudeOmittedTurnIn),
+        )
+      )?.text,
+    ).toBe('💾 R:60k (87%)');
+
+    // 8. Claude ttl: 0 must NOT render a bogus warm '0s' timer
+    const claudeZeroTtl = parsePayload(
+      {
+        cwd: '/repo',
+        output_style: { name: 'default' },
+        prompt_cache: { ttl: 0 },
+      },
+      { harness: 'claude' },
+    );
+    expect(
+      (await evalOne({ id: 'ct-zero', type: 'cache-timer' }, makeCtx(claudeZeroTtl)))?.text,
+    ).toBe('🧊 cold');
+
+    // 9. Grok mismatched session_input_tokens (120k) + additive session_usage (50k in + 100k read -> 150k denom):
+    //    cache-rate and cache-io BOTH render 67% (never 67% vs 83%)
+    const grokMismatched = parsePayload(
+      {
+        trigger: 'state',
+        cwd: '/repo',
+        context_window: {
+          session_input_tokens: 120_000,
+          session_usage: {
+            input_tokens: 50_000,
+            cache_read_input_tokens: 100_000,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+      { harness: 'grok' },
+    );
+    expect(
+      (await evalOne({ id: 'gm-rate', type: 'cache-rate' }, makeCtx(grokMismatched)))?.text,
+    ).toBe('🔥 67%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gm-io', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(grokMismatched),
+        )
+      )?.text,
+    ).toBe('💾 R:100k (67%)');
+
+    // 10. Grok turn-only current_usage (no session_usage) alongside cumulative session_input_tokens=300k:
+    //     - Official additive current_usage (`input_tokens` + `cache_read_input_tokens`) computes 20% (NOT 25% inclusive and NOT 7% divided by 300k)
+    //     - Explicit inclusive current_usage (`prompt_tokens` + `cached_prompt_text_tokens`) computes 80% (NOT 27%)
+    const grokTurnOnlyAdditive = parsePayload(
+      {
+        trigger: 'state',
+        cwd: '/repo',
+        context_window: {
+          session_input_tokens: 300_000,
+          current_usage: {
+            input_tokens: 80_000,
+            cache_read_input_tokens: 20_000,
+          },
+        },
+      },
+      { harness: 'grok' },
+    );
+    expect(
+      (await evalOne({ id: 'gto-rate', type: 'cache-rate' }, makeCtx(grokTurnOnlyAdditive)))?.text,
+    ).toBe('🔥 20%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gto-io-s', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(grokTurnOnlyAdditive),
+        )
+      )?.text,
+    ).toBe('💾 R:20k (20%)');
+
+    const grokTurnOnlyInclusive = parsePayload(
+      {
+        trigger: 'state',
+        cwd: '/repo',
+        context_window: {
+          session_input_tokens: 300_000,
+          current_usage: {
+            prompt_tokens: 100_000,
+            cached_prompt_text_tokens: 80_000,
+          },
+        },
+      },
+      { harness: 'grok' },
+    );
+    expect(
+      (await evalOne({ id: 'gto-inc-rate', type: 'cache-rate' }, makeCtx(grokTurnOnlyInclusive)))
+        ?.text,
+    ).toBe('🔥 80%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gto-inc-io-s', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(grokTurnOnlyInclusive),
+        )
+      )?.text,
+    ).toBe('💾 R:80k (80%)');
+
+    // Official additive Grok session_usage without session_input_tokens (low hit rate): both cache-rate & cache-io render 20%
+    const grokAdditiveLowHit = parsePayload(
+      {
+        trigger: 'state',
+        cwd: '/repo',
+        context_window: {
+          session_usage: {
+            input_tokens: 80_000,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 1_000,
+          },
+        },
+      },
+      { harness: 'grok' },
+    );
+    expect(
+      (await evalOne({ id: 'gal-rate', type: 'cache-rate' }, makeCtx(grokAdditiveLowHit)))?.text,
+    ).toBe('🔥 20%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gal-io', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(grokAdditiveLowHit),
+        )
+      )?.text,
+    ).toBe('💾 R:20k (20%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'gal-tot', type: 'tokens-total', rawValue: true },
+          makeCtx(grokAdditiveLowHit),
+        )
+      )?.text,
+    ).toBe('101k');
+
+    // 11. Generic inclusive OpenAI payload and Generic turn-only current_usage + cumulative total_input_tokens
+    const genericInclusive = parsePayload(
+      {
+        cwd: '/work',
+        tokens: { input_tokens: 100_000, output_tokens: 5_000, cached_input_tokens: 80_000 },
+      },
+      { harness: 'generic' },
+    );
+    expect(
+      (await evalOne({ id: 'gi-rate', type: 'cache-rate' }, makeCtx(genericInclusive)))?.text,
+    ).toBe('🔥 80%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gi-io', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(genericInclusive),
+        )
+      )?.text,
+    ).toBe('💾 R:80k (80%)');
+
+    const genericTurnOnly = parsePayload(
+      {
+        cwd: '/work',
+        context_window: {
+          total_input_tokens: 200_000,
+          current_usage: {
+            input_tokens: 10_000,
+            cache_read_input_tokens: 40_000,
+            cache_creation_input_tokens: 5_000,
+          },
+        },
+      },
+      { harness: 'generic' },
+    );
+    expect(
+      (await evalOne({ id: 'gto2-rate', type: 'cache-rate' }, makeCtx(genericTurnOnly)))?.text,
+    ).toBe('🔥 73%');
+    expect(
+      (
+        await evalOne(
+          { id: 'gto2-io', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx(genericTurnOnly),
+        )
+      )?.text,
+    ).toBe('💾 R:40k (73%)');
+
+    // 12. Explicit session-scope metadata overrides sessionRead===turnRead equality heuristic
+    //     (e.g. Turn 1 uncached 10k, Turn 2 cached 5k+10kR+5kW upgraded from transcript -> 33%, NOT 50%)
+    const explicitSessionTokens = {
+      input: 15_000,
+      cachedRead: 10_000,
+      cachedWrite: 5_000,
+      turnInput: 5_000,
+      turnCachedRead: 10_000,
+      turnCachedWrite: 5_000,
+    };
+    setTokenCacheSemantics(explicitSessionTokens, {
+      cacheScope: 'session',
+      inputIncludesCache: false,
+      turnInputIncludesCache: false,
+      sessionCacheTotalInput: 30_000,
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'exp-sess-io', type: 'cache-io', scope: 'session', mode: 'read' },
+          makeCtx({ tokens: explicitSessionTokens }),
+        )
+      )?.text,
+    ).toBe('💾 R:10k (33%)');
+
+    // Inclusive tokens-total fallback honors explicit inputIncludesCache on non-Codex/Grok harnesses
+    const agyInclusiveNoTotal = {
+      input: 200_000,
+      output: 400,
+      cachedRead: 160_000,
+      cachedWrite: 0,
+    };
+    setTokenCacheSemantics(agyInclusiveNoTotal, {
+      cacheScope: 'session',
+      inputIncludesCache: true,
+      sessionCacheTotalInput: 200_000,
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'agy-inc-tot', type: 'tokens-total', rawValue: true },
+          makeCtx({
+            harness: { id: 'agy', displayName: 'AGY' },
+            tokens: agyInclusiveNoTotal,
+          }),
+        )
+      )?.text,
+    ).toBe('200k');
+
+    // 13. Claude 1h ephemeral TTL hint preserved in promptCache.ttlSeconds without warm/expiresAt/ttlLabel
+    //     MUST NOT cause cache-timer to falsely render warm
+    const claude1hHintOnly = parsePayload(
+      {
+        cwd: '/repo',
+        output_style: { name: 'default' },
+        context_window: {
+          current_usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 19_000,
+            cache_creation: { ephemeral_1h_input_tokens: 20_000, ephemeral_5m_input_tokens: 0 },
+          },
+        },
+      },
+      { harness: 'claude' },
+    );
+    expect(claude1hHintOnly.promptCache?.ttlSeconds).toBe(3_600);
+    expect(
+      (await evalOne({ id: 'cc-1h-timer', type: 'cache-timer' }, makeCtx(claude1hHintOnly)))?.text,
+    ).toBe('🧊 cold');
+
+    // 14. Codex with optional turn-level `usage.last`: turn vs session widgets stay distinct,
+    //     and omitted `cache_write_input_tokens` on `last` does NOT pull session write into turn scope
+    const codexWithTurn = parsePayload(
+      {
+        app: { cli_version: '0.173.0' },
+        thread: {
+          id: 'thr_turn_io',
+          workspace: { cwd: '/repo' },
+          usage: {
+            total: {
+              total_input_tokens: 200_000,
+              cache_read_input_tokens: 100_000,
+              cache_write_input_tokens: 20_000,
+              output_tokens: 10_000,
+            },
+            last: {
+              input_tokens: 50_000,
+              cached_input_tokens: 40_000,
+              output_tokens: 500,
+            },
+          },
+        },
+      },
+      { harness: 'codex' },
+    );
+    expect(
+      (
+        await evalOne(
+          { id: 'cdx-rt-s', type: 'cache-rate', scope: 'session' },
+          makeCtx(codexWithTurn),
+        )
+      )?.text,
+    ).toBe('🔥 50%');
+    expect(
+      (await evalOne({ id: 'cdx-rt-t', type: 'cache-rate', scope: 'turn' }, makeCtx(codexWithTurn)))
+        ?.text,
+    ).toBe('🔥 80%');
+    expect(
+      (
+        await evalOne(
+          { id: 'cdx-io-t', type: 'cache-io', scope: 'turn', mode: 'both' },
+          makeCtx(codexWithTurn),
+        )
+      )?.text,
+    ).toBe('💾 R:40k W:0 (80%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'cdx-io-s', type: 'cache-io', scope: 'session', mode: 'both' },
+          makeCtx(codexWithTurn),
+        )
+      )?.text,
+    ).toBe('💾 R:100k W:20k (60%)');
+
+    // 15. cache-io scope='session' falling back to turn-only counters (when cachedRead/cachedWrite
+    //     are absent) uses turnInput (NOT cumulative tokens.input) and NEVER mixes turnRead with
+    //     session-level promptCache.cacheWriteTokens in mode='both'
+    const turnFallbackNoSessionCacheCtx = makeCtx({
+      tokens: {
+        input: 500_000,
+        turnInput: 20_000,
+        turnCachedRead: 15_000,
+      },
+      promptCache: {
+        cacheWriteTokens: 40_000,
+      },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'tf-read', type: 'cache-io', scope: 'session', mode: 'read' },
+          turnFallbackNoSessionCacheCtx,
+        )
+      )?.text,
+    ).toBe('💾 R:15k (43%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'tf-both', type: 'cache-io', scope: 'session', mode: 'both' },
+          turnFallbackNoSessionCacheCtx,
+        )
+      )?.text,
+    ).toBe('💾 R:15k W:0 (43%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'tf-write', type: 'cache-io', scope: 'session', mode: 'write' },
+          turnFallbackNoSessionCacheCtx,
+        )
+      )?.text,
+    ).toBe('💾 W:40k');
   });
 });

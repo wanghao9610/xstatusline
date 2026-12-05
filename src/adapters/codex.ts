@@ -6,13 +6,17 @@ import type {
 } from '../core/types.js';
 import { getTerminalWidth } from '../render/width.js';
 import {
+  asNonNegNumber,
   asNumber,
   asString,
   clamp,
+  computeInclusiveCacheHitRatio,
   deriveContextWindow,
+  extractAnthropicCacheCreationTokens,
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
+  setTokenCacheSemantics,
   unixSecToEpochMs,
 } from './shared.js';
 
@@ -151,6 +155,53 @@ export function detectCodexPayload(payload: unknown): number {
   return 0;
 }
 
+interface ParsedCodexUsageBucket {
+  input?: number;
+  output?: number;
+  cachedRead?: number;
+  cachedWrite?: number;
+}
+
+function parseCodexUsageBucket(raw: Record<string, unknown> | undefined): ParsedCodexUsageBucket {
+  if (!raw) {
+    return {};
+  }
+  const inputDetailsRaw = isRecord(raw.input_tokens_details) ? raw.input_tokens_details : undefined;
+  const promptDetailsRaw = isRecord(raw.prompt_tokens_details)
+    ? raw.prompt_tokens_details
+    : undefined;
+  const explicitTotalInput =
+    asNonNegNumber(raw.total_input_tokens) ??
+    asNonNegNumber(raw.input_tokens) ??
+    asNonNegNumber(raw.prompt_tokens);
+  const otherInput = asNonNegNumber(raw.other_input_tokens);
+  const output = asNonNegNumber(raw.output_tokens) ?? asNonNegNumber(raw.completion_tokens);
+  const cachedRead =
+    asNonNegNumber(raw.cache_read_input_tokens) ??
+    asNonNegNumber(raw.cached_input_tokens) ??
+    asNonNegNumber(inputDetailsRaw?.cached_tokens) ??
+    asNonNegNumber(promptDetailsRaw?.cached_tokens);
+  const cachedWrite =
+    asNonNegNumber(raw.cache_write_input_tokens) ??
+    extractAnthropicCacheCreationTokens(raw) ??
+    asNonNegNumber(raw.cache_write_tokens);
+  const cacheSum = (cachedRead ?? 0) + (cachedWrite ?? 0);
+  const derivedTotalInput =
+    otherInput !== undefined || cachedRead !== undefined || cachedWrite !== undefined
+      ? (otherInput ?? 0) + cacheSum
+      : undefined;
+  const explicitLooksNonInclusive =
+    otherInput !== undefined && explicitTotalInput !== undefined && explicitTotalInput < cacheSum;
+  const input =
+    explicitTotalInput !== undefined &&
+    !explicitLooksNonInclusive &&
+    (explicitTotalInput > 0 || derivedTotalInput === undefined)
+      ? explicitTotalInput
+      : derivedTotalInput;
+
+  return { input, output, cachedRead, cachedWrite };
+}
+
 export function parseCodexPayload(
   payload: unknown,
   options?: CodexParseOptions,
@@ -167,7 +218,22 @@ export function parseCodexPayload(
   const workspaceRaw = threadRaw && isRecord(threadRaw.workspace) ? threadRaw.workspace : undefined;
   const usageRaw = threadRaw && isRecord(threadRaw.usage) ? threadRaw.usage : undefined;
   const usageContextRaw = usageRaw && isRecord(usageRaw.context) ? usageRaw.context : undefined;
-  const usageTotalRaw = usageRaw && isRecord(usageRaw.total) ? usageRaw.total : undefined;
+  const usageTotalRaw =
+    usageRaw && isRecord(usageRaw.total)
+      ? usageRaw.total
+      : usageRaw && isRecord(usageRaw.total_token_usage)
+        ? usageRaw.total_token_usage
+        : undefined;
+  const usageTurnRaw =
+    usageRaw && isRecord(usageRaw.last)
+      ? usageRaw.last
+      : usageRaw && isRecord(usageRaw.last_token_usage)
+        ? usageRaw.last_token_usage
+        : usageRaw && isRecord(usageRaw.current)
+          ? usageRaw.current
+          : usageRaw && isRecord(usageRaw.current_usage)
+            ? usageRaw.current_usage
+            : undefined;
   const usageCostRaw = usageRaw && isRecord(usageRaw.cost) ? usageRaw.cost : undefined;
   const approvalRaw = threadRaw && isRecord(threadRaw.approval) ? threadRaw.approval : undefined;
   const permissionsRaw =
@@ -205,14 +271,33 @@ export function parseCodexPayload(
     fallbackMaxTokens: cwEnv.fallback,
   });
 
-  // Total token breakdown
-  const tokensInput = asNumber(usageTotalRaw?.total_input_tokens);
-  const tokensOutput = asNumber(usageTotalRaw?.output_tokens);
-  const cachedRead = asNumber(usageTotalRaw?.cache_read_input_tokens);
-  const cachedWrite = asNumber(usageTotalRaw?.cache_write_input_tokens);
+  // Total token breakdown + optional turn-level breakdown (`usage.last` / `usage.last_token_usage` / `usage.current`)
+  const totalBucket = parseCodexUsageBucket(usageTotalRaw);
+  const turnBucket = parseCodexUsageBucket(usageTurnRaw);
+  const hasSessionCache =
+    totalBucket.cachedRead !== undefined || totalBucket.cachedWrite !== undefined;
+  const hasTurnCache = turnBucket.cachedRead !== undefined || turnBucket.cachedWrite !== undefined;
+  const hasTurnUsage =
+    turnBucket.input !== undefined ||
+    turnBucket.output !== undefined ||
+    turnBucket.cachedRead !== undefined ||
+    turnBucket.cachedWrite !== undefined;
+
+  const tokensInput = totalBucket.input ?? turnBucket.input;
+  const tokensOutput = totalBucket.output ?? turnBucket.output;
+  // Keep cachedRead/cachedWrite in the same scope so session read never mixes with turn write.
+  const cachedRead = hasSessionCache ? totalBucket.cachedRead : turnBucket.cachedRead;
+  const cachedWrite = hasSessionCache ? totalBucket.cachedWrite : turnBucket.cachedWrite;
+  const relevantCacheSum = hasSessionCache
+    ? (totalBucket.cachedRead ?? 0) + (totalBucket.cachedWrite ?? 0)
+    : totalBucket.input === undefined
+      ? (turnBucket.cachedRead ?? 0) + (turnBucket.cachedWrite ?? 0)
+      : 0;
+  const effectiveInputForTotal =
+    tokensInput !== undefined ? Math.max(tokensInput, relevantCacheSum) : undefined;
   const tokensTotal =
-    tokensInput !== undefined || tokensOutput !== undefined
-      ? (tokensInput ?? 0) + (tokensOutput ?? 0)
+    effectiveInputForTotal !== undefined || tokensOutput !== undefined
+      ? (effectiveInputForTotal ?? 0) + (tokensOutput ?? 0)
       : undefined;
 
   const tokens =
@@ -226,16 +311,36 @@ export function parseCodexPayload(
           cachedRead,
           cachedWrite,
           total: tokensTotal,
+          ...(turnBucket.input !== undefined ? { turnInput: turnBucket.input } : {}),
+          ...(turnBucket.output !== undefined ? { turnOutput: turnBucket.output } : {}),
+          ...(turnBucket.cachedRead !== undefined ? { turnCachedRead: turnBucket.cachedRead } : {}),
+          ...(turnBucket.cachedWrite !== undefined
+            ? { turnCachedWrite: turnBucket.cachedWrite }
+            : {}),
         }
       : undefined;
 
-  // Prompt cache hit ratio: Codex `total_input_tokens` is INCLUSIVE of cache_read + cache_write + other_input_tokens
-  const promptCache =
-    cachedRead !== undefined && tokensInput !== undefined && tokensInput > 0
-      ? {
-          hitRatio: clamp(cachedRead / tokensInput, 0, 1),
-        }
+  setTokenCacheSemantics(tokens, {
+    cacheScope: hasSessionCache ? 'session' : hasTurnCache ? 'turn' : 'session',
+    inputIncludesCache: true,
+    ...(hasTurnUsage ? { turnInputIncludesCache: true } : {}),
+  });
+
+  // Prompt cache hit ratio: Codex `total_input_tokens`/`input_tokens` are INCLUSIVE of cache_read + cache_write + other_input_tokens
+  const hitRatio = hasSessionCache
+    ? computeInclusiveCacheHitRatio(
+        totalBucket.input,
+        totalBucket.cachedRead,
+        totalBucket.cachedWrite,
+      )
+    : hasTurnCache
+      ? computeInclusiveCacheHitRatio(
+          turnBucket.input,
+          turnBucket.cachedRead,
+          turnBucket.cachedWrite,
+        )
       : undefined;
+  const promptCache = hitRatio !== undefined ? { hitRatio } : undefined;
 
   // Cost & credits
   const totalUsd = asNumber(usageCostRaw?.total_cost_usd);

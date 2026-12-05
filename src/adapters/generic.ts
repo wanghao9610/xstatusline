@@ -6,12 +6,20 @@ import type {
 import { getTerminalWidth } from '../render/width.js';
 import {
   asBoolean,
+  asNonNegNumber,
   asNumber,
   asString,
+  clamp,
+  computeAdditiveCacheHitRatio,
+  computeInclusiveCacheHitRatio,
   deriveContextWindow,
+  extractAnthropicCacheCreationTokens,
   extractWorktreeBasename,
   isRecord,
+  parsePromptCacheTtl,
+  parseTimestampToEpochMs,
   resolveColorLevel,
+  setTokenCacheSemantics,
 } from './shared.js';
 
 export type GenericParseOptions = AdapterParseOptions;
@@ -28,7 +36,9 @@ export function parseGenericPayload(
   const workspaceRaw = isRecord(root.workspace) ? root.workspace : undefined;
   const costRaw = isRecord(root.cost) ? root.cost : undefined;
   const cwRaw = isRecord(root.context_window) ? root.context_window : undefined;
+  const currentUsageRaw = cwRaw && isRecord(cwRaw.current_usage) ? cwRaw.current_usage : undefined;
   const tokensRaw = isRecord(root.tokens) ? root.tokens : undefined;
+  const promptCacheRaw = isRecord(root.prompt_cache) ? root.prompt_cache : undefined;
   const vcsRaw = isRecord(root.vcs) ? root.vcs : isRecord(root.git) ? root.git : undefined;
   const vimRaw = isRecord(root.vim) ? root.vim : undefined;
   const effortRaw = isRecord(root.effort) ? root.effort : undefined;
@@ -48,33 +58,119 @@ export function parseGenericPayload(
     }
   }
 
+  const currentPromptDetails =
+    currentUsageRaw && isRecord(currentUsageRaw.prompt_tokens_details)
+      ? currentUsageRaw.prompt_tokens_details
+      : undefined;
+  const currentInputDetails =
+    currentUsageRaw && isRecord(currentUsageRaw.input_tokens_details)
+      ? currentUsageRaw.input_tokens_details
+      : undefined;
+  const additiveTurnInput = asNonNegNumber(currentUsageRaw?.input_tokens);
+  const inclusiveTurnInput =
+    asNonNegNumber(currentUsageRaw?.prompt_tokens) ??
+    asNonNegNumber(currentUsageRaw?.promptTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.prompt_token_count);
+  const turnInput = additiveTurnInput ?? inclusiveTurnInput;
+  const turnOutput =
+    asNonNegNumber(currentUsageRaw?.output_tokens) ??
+    asNonNegNumber(currentUsageRaw?.completion_tokens) ??
+    asNonNegNumber(currentUsageRaw?.candidatesTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.candidates_token_count);
+  const additiveTurnCachedRead =
+    asNonNegNumber(currentUsageRaw?.cache_read_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_read_tokens);
+  const inclusiveTurnCachedRead =
+    asNonNegNumber(currentUsageRaw?.cached_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cached_prompt_text_tokens) ??
+    asNonNegNumber(currentPromptDetails?.cached_tokens) ??
+    asNonNegNumber(currentInputDetails?.cached_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cachedContentTokenCount) ??
+    asNonNegNumber(currentUsageRaw?.cached_content_token_count);
+  const turnCachedRead = additiveTurnCachedRead ?? inclusiveTurnCachedRead;
+  const turnCachedWrite =
+    extractAnthropicCacheCreationTokens(currentUsageRaw) ??
+    asNonNegNumber(currentUsageRaw?.cache_write_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_write_tokens);
+  const turnInputIncludesCache =
+    (additiveTurnInput === undefined && inclusiveTurnInput !== undefined) ||
+    (additiveTurnCachedRead === undefined && inclusiveTurnCachedRead !== undefined);
+
+  let derivedTurnUsedTokens: number | undefined;
+  if (turnInput !== undefined || turnCachedRead !== undefined || turnCachedWrite !== undefined) {
+    derivedTurnUsedTokens = turnInputIncludesCache
+      ? Math.max(turnInput ?? 0, (turnCachedRead ?? 0) + (turnCachedWrite ?? 0))
+      : (turnInput ?? 0) + (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
+  }
+
   const contextWindow = deriveContextWindow({
-    usedTokens: asNumber(cwRaw?.used_tokens) ?? asNumber(cwRaw?.context_tokens),
+    usedTokens:
+      asNumber(cwRaw?.used_tokens) ?? asNumber(cwRaw?.context_tokens) ?? derivedTurnUsedTokens,
     maxTokens: asNumber(cwRaw?.context_window_size) ?? asNumber(cwRaw?.max_tokens),
     usedPercent: asNumber(cwRaw?.used_percentage) ?? asNumber(cwRaw?.used_percent),
     remainingPercent: asNumber(cwRaw?.remaining_percentage) ?? asNumber(cwRaw?.remaining_percent),
   });
 
-  const tokensInput =
-    asNumber(tokensRaw?.input) ??
-    asNumber(tokensRaw?.input_tokens) ??
-    asNumber(cwRaw?.total_input_tokens) ??
-    asNumber(cwRaw?.input_tokens);
+  const tokensPromptDetails =
+    tokensRaw && isRecord(tokensRaw.prompt_tokens_details)
+      ? tokensRaw.prompt_tokens_details
+      : undefined;
+  const tokensInputDetails =
+    tokensRaw && isRecord(tokensRaw.input_tokens_details)
+      ? tokensRaw.input_tokens_details
+      : undefined;
+  const additiveSessionInput =
+    asNonNegNumber(tokensRaw?.input) ??
+    asNonNegNumber(tokensRaw?.input_tokens) ??
+    asNonNegNumber(cwRaw?.total_input_tokens) ??
+    asNonNegNumber(cwRaw?.input_tokens);
+  const inclusiveSessionInput =
+    asNonNegNumber(tokensRaw?.prompt_tokens) ??
+    asNonNegNumber(tokensRaw?.promptTokenCount) ??
+    asNonNegNumber(cwRaw?.prompt_tokens);
+  const sessionInput = additiveSessionInput ?? inclusiveSessionInput;
+  const tokensInput = sessionInput ?? turnInput;
   const tokensOutput =
-    asNumber(tokensRaw?.output) ??
-    asNumber(tokensRaw?.output_tokens) ??
-    asNumber(cwRaw?.total_output_tokens) ??
-    asNumber(cwRaw?.output_tokens);
-  const cachedRead =
-    asNumber(tokensRaw?.cachedRead) ??
-    asNumber(tokensRaw?.cache_read_input_tokens) ??
-    asNumber(cwRaw?.cache_read_input_tokens);
-  const cachedWrite =
-    asNumber(tokensRaw?.cachedWrite) ??
-    asNumber(tokensRaw?.cache_creation_input_tokens) ??
-    asNumber(cwRaw?.cache_creation_input_tokens);
+    asNonNegNumber(tokensRaw?.output) ??
+    asNonNegNumber(tokensRaw?.output_tokens) ??
+    asNonNegNumber(tokensRaw?.completion_tokens) ??
+    asNonNegNumber(cwRaw?.total_output_tokens) ??
+    asNonNegNumber(cwRaw?.output_tokens) ??
+    turnOutput;
+
+  const additiveSessionRead =
+    asNonNegNumber(tokensRaw?.cachedRead) ??
+    asNonNegNumber(tokensRaw?.cache_read_input_tokens) ??
+    asNonNegNumber(tokensRaw?.cache_read_tokens) ??
+    asNonNegNumber(cwRaw?.cache_read_input_tokens) ??
+    asNonNegNumber(cwRaw?.cache_read_tokens);
+  const inclusiveSessionRead =
+    asNonNegNumber(tokensRaw?.cached_input_tokens) ??
+    asNonNegNumber(tokensRaw?.cached_prompt_text_tokens) ??
+    asNonNegNumber(tokensPromptDetails?.cached_tokens) ??
+    asNonNegNumber(tokensInputDetails?.cached_tokens) ??
+    asNonNegNumber(tokensRaw?.cachedContentTokenCount) ??
+    asNonNegNumber(cwRaw?.cached_input_tokens) ??
+    asNonNegNumber(cwRaw?.cached_prompt_text_tokens);
+  const sessionCachedRead = additiveSessionRead ?? inclusiveSessionRead;
+  const sessionCachedWrite =
+    asNonNegNumber(tokensRaw?.cachedWrite) ??
+    extractAnthropicCacheCreationTokens(tokensRaw) ??
+    asNonNegNumber(tokensRaw?.cache_write_input_tokens) ??
+    asNonNegNumber(tokensRaw?.cache_write_tokens) ??
+    extractAnthropicCacheCreationTokens(cwRaw) ??
+    asNonNegNumber(cwRaw?.cache_write_input_tokens) ??
+    asNonNegNumber(cwRaw?.cache_write_tokens);
+  const sessionInputIncludesCache =
+    (additiveSessionInput === undefined && inclusiveSessionInput !== undefined) ||
+    (additiveSessionRead === undefined && inclusiveSessionRead !== undefined);
+
+  const hasSessionCache = sessionCachedRead !== undefined || sessionCachedWrite !== undefined;
+  // Keep cachedRead/cachedWrite in the same scope so session read never mixes with turn write.
+  const cachedRead = hasSessionCache ? sessionCachedRead : turnCachedRead;
+  const cachedWrite = hasSessionCache ? sessionCachedWrite : turnCachedWrite;
   const tokensTotal =
-    asNumber(tokensRaw?.total) ??
+    asNonNegNumber(tokensRaw?.total) ??
     (tokensInput !== undefined || tokensOutput !== undefined
       ? (tokensInput ?? 0) + (tokensOutput ?? 0)
       : undefined);
@@ -91,6 +187,70 @@ export function parseGenericPayload(
           cachedRead,
           cachedWrite,
           total: tokensTotal,
+          ...(turnInput !== undefined ? { turnInput } : {}),
+          ...(turnOutput !== undefined ? { turnOutput } : {}),
+          ...(turnCachedRead !== undefined ? { turnCachedRead } : {}),
+          ...(turnCachedWrite !== undefined ? { turnCachedWrite } : {}),
+        }
+      : undefined;
+
+  const effectiveInputIncludesCache =
+    sessionInput === undefined ? turnInputIncludesCache : sessionInputIncludesCache;
+  setTokenCacheSemantics(tokens, {
+    ...(hasSessionCache
+      ? { cacheScope: 'session' as const, inputIncludesCache: effectiveInputIncludesCache }
+      : turnCachedRead !== undefined || turnCachedWrite !== undefined
+        ? { cacheScope: 'turn' as const, inputIncludesCache: effectiveInputIncludesCache }
+        : { inputIncludesCache: effectiveInputIncludesCache }),
+    ...(turnCachedRead !== undefined || turnCachedWrite !== undefined
+      ? { turnInputIncludesCache }
+      : {}),
+  });
+
+  const cachingExplicitlyUnobserved = promptCacheRaw?.caching_observed === false;
+  let cacheHitRatio: number | undefined;
+  if (promptCacheRaw && !cachingExplicitlyUnobserved) {
+    const rawHit = asNonNegNumber(promptCacheRaw.hit_ratio);
+    if (rawHit !== undefined) {
+      cacheHitRatio = clamp(rawHit, 0, 1);
+    }
+  }
+  if (cacheHitRatio === undefined) {
+    if (
+      hasSessionCache &&
+      (!cachingExplicitlyUnobserved ||
+        (sessionCachedRead ?? 0) > 0 ||
+        (sessionCachedWrite ?? 0) > 0)
+    ) {
+      cacheHitRatio = sessionInputIncludesCache
+        ? computeInclusiveCacheHitRatio(sessionInput, sessionCachedRead, sessionCachedWrite)
+        : computeAdditiveCacheHitRatio(sessionInput, sessionCachedRead, sessionCachedWrite);
+    } else if (
+      (turnCachedRead !== undefined || turnCachedWrite !== undefined) &&
+      (!cachingExplicitlyUnobserved || (turnCachedRead ?? 0) > 0 || (turnCachedWrite ?? 0) > 0)
+    ) {
+      cacheHitRatio = turnInputIncludesCache
+        ? computeInclusiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite)
+        : computeAdditiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite);
+    }
+  }
+  const cacheWarm = asBoolean(promptCacheRaw?.warm);
+  const { ttlSeconds: cacheTtlSeconds, ttlLabel: cacheTtlLabel } = parsePromptCacheTtl(
+    promptCacheRaw?.ttl,
+  );
+  const cacheExpiresAt = parseTimestampToEpochMs(promptCacheRaw?.expires_at);
+  const promptCache =
+    cacheHitRatio !== undefined ||
+    cacheWarm !== undefined ||
+    cacheTtlSeconds !== undefined ||
+    cacheTtlLabel !== undefined ||
+    cacheExpiresAt !== undefined
+      ? {
+          ...(cacheHitRatio !== undefined ? { hitRatio: cacheHitRatio } : {}),
+          ...(cacheWarm !== undefined ? { warm: cacheWarm } : {}),
+          ...(cacheTtlSeconds !== undefined ? { ttlSeconds: cacheTtlSeconds } : {}),
+          ...(cacheTtlLabel !== undefined ? { ttlLabel: cacheTtlLabel } : {}),
+          ...(cacheExpiresAt !== undefined ? { expiresAt: cacheExpiresAt } : {}),
         }
       : undefined;
 
@@ -148,6 +308,7 @@ export function parseGenericPayload(
     model,
     contextWindow,
     ...(tokens ? { tokens } : {}),
+    ...(promptCache ? { promptCache } : {}),
     cost,
     workspace: {
       cwd,

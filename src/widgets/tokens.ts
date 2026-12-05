@@ -1,3 +1,4 @@
+import { getTokenCacheSemantics } from '../adapters/shared.js';
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { PromptCacheMissCause, WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
@@ -11,6 +12,10 @@ import {
   withIcon,
 } from './helpers.js';
 import { formatMetricNumber } from './number-format.js';
+
+function toNonNeg(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
 
 function hasCustomNumberFormat(
   kind: NumberFormatKind,
@@ -211,15 +216,15 @@ export const tokensCachedWidget: WidgetDefinition = {
   supportsCustomLabel: true,
   defaultOptions: { showIcon: true },
   render(widgetConfig, ctx) {
-    const rawRead = ctx.status.tokens?.cachedRead;
-    const rawWrite = ctx.status.tokens?.cachedWrite;
-    const read = rawRead !== undefined && Number.isFinite(rawRead) ? rawRead : undefined;
-    const write = rawWrite !== undefined && Number.isFinite(rawWrite) ? rawWrite : undefined;
+    const read = toNonNeg(ctx.status.tokens?.cachedRead);
+    const write =
+      toNonNeg(ctx.status.tokens?.cachedWrite) ??
+      toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
     const hasCached = read !== undefined || write !== undefined;
     if (!hasCached && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
     }
-    const total = hasCached ? Math.max(0, (read ?? 0) + (write ?? 0)) : 0;
+    const total = hasCached ? (read ?? 0) + (write ?? 0) : 0;
     const isZero = !hasCached || total <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
@@ -253,11 +258,20 @@ export const tokensTotalWidget: WidgetDefinition = {
     const t = ctx.status.tokens;
     let rawTotal = t?.total;
     if (rawTotal === undefined && t) {
-      const parts = [t.input, t.output, t.cachedRead, t.cachedWrite].filter(
-        (v): v is number => typeof v === 'number' && Number.isFinite(v),
-      );
-      if (parts.length > 0) {
-        rawTotal = parts.reduce((acc, v) => acc + v, 0);
+      const inp = toNonNeg(t.input);
+      const out = toNonNeg(t.output);
+      const cr = toNonNeg(t.cachedRead);
+      const cw = toNonNeg(t.cachedWrite);
+      if (inp !== undefined || out !== undefined || cr !== undefined || cw !== undefined) {
+        const semantics = getTokenCacheSemantics(t);
+        const cacheSum = (cr ?? 0) + (cw ?? 0);
+        const isInclusive =
+          semantics?.inputIncludesCache ??
+          (ctx.status.harness.id === 'codex' ||
+            (ctx.status.harness.id === 'grok' && inp !== undefined && inp >= cacheSum));
+        rawTotal = isInclusive
+          ? Math.max(inp ?? 0, cacheSum) + (out ?? 0)
+          : (inp ?? 0) + (out ?? 0) + cacheSum;
       }
     }
 
@@ -361,10 +375,20 @@ export const cacheRateWidget: WidgetDefinition = {
 
     if (scope === 'turn') {
       const t = ctx.status.tokens;
-      if (t?.turnCachedRead !== undefined) {
-        const denom = (t.turnInput ?? 0) + t.turnCachedRead + (t.turnCachedWrite ?? 0);
+      const turnRead = toNonNeg(t?.turnCachedRead);
+      const turnWrite = toNonNeg(t?.turnCachedWrite);
+      if (turnRead !== undefined || turnWrite !== undefined) {
+        const turnIn = toNonNeg(t?.turnInput) ?? 0;
+        const r = turnRead ?? 0;
+        const w = turnWrite ?? 0;
+        const harnessId = ctx.status.harness.id;
+        const semantics = getTokenCacheSemantics(t);
+        const isTurnInclusive =
+          semantics?.turnInputIncludesCache ??
+          (harnessId === 'codex' || (harnessId === 'grok' && turnIn >= r + w));
+        const denom = isTurnInclusive ? Math.max(turnIn, r + w) : turnIn + r + w;
         if (denom > 0) {
-          hitRatio = Math.min(1, Math.max(0, t.turnCachedRead / denom));
+          hitRatio = Math.min(1, Math.max(0, r / denom));
         }
       }
     }
@@ -389,7 +413,9 @@ export const cacheRateWidget: WidgetDefinition = {
     const pctStr = formatPercent(rawPct, widgetConfig, ctx);
     const defaultFg = isZero ? 'muted' : pct >= 75 ? 'success' : pct >= 40 ? 'warn' : 'danger';
     const pc = ctx.status.promptCache;
-    const isExpired = pc?.expiresAt !== undefined && pc.expiresAt <= ctx.now;
+    const isHot = pc?.warm === true && pc.ttlLabel?.trim().toUpperCase() === 'HOT';
+    const expiresAtMs = resolveTimestampMs(pc?.expiresAt);
+    const isExpired = !isHot && expiresAtMs !== null && expiresAtMs <= ctx.now;
     const isCold = isZero || pc?.warm === false || isExpired;
     const raw = isEffectiveRawValue(widgetConfig, ctx);
 
@@ -417,14 +443,16 @@ export const cacheRateWidget: WidgetDefinition = {
         hasRatio &&
         widgetConfig.showTtl !== false &&
         pc &&
-        (pc.expiresAt !== undefined || pc.warm === false)
+        (isHot || expiresAtMs !== null || pc.warm === false)
       ) {
-        if (pc.warm === false) {
+        if (isHot) {
+          parts.push('(HOT)');
+        } else if (pc.warm === false) {
           if (showColdTag) {
             parts.push('(cold)');
           }
-        } else if (pc.expiresAt !== undefined) {
-          const countdown = formatResetCountdown(pc.expiresAt, ctx.now);
+        } else if (expiresAtMs !== null) {
+          const countdown = formatResetCountdown(expiresAtMs, ctx.now);
           if (countdown && countdown !== 'now') {
             parts.push(`(${countdown})`);
           } else if (showColdTag) {
@@ -495,8 +523,10 @@ export const cacheTimerWidget: WidgetDefinition = {
       });
     }
 
-    const isExpired = pc!.expiresAt !== undefined && pc!.expiresAt <= ctx.now;
-    const isWarm = pc!.warm === true ? !isExpired : pc!.warm === undefined && !isExpired;
+    const isHot = pc!.warm === true && ttlLabel?.toUpperCase() === 'HOT';
+    const expiresAtMs = resolveTimestampMs(pc!.expiresAt);
+    const isExpired = !isHot && expiresAtMs !== null && expiresAtMs <= ctx.now;
+    const isWarm = isHot || (pc!.warm === true ? !isExpired : pc!.warm === undefined && !isExpired);
     if (!isWarm && widgetConfig.hideWhenZero === true) {
       return null;
     }
@@ -506,19 +536,22 @@ export const cacheTimerWidget: WidgetDefinition = {
     let defaultDim: boolean | undefined;
 
     if (isWarm) {
-      const liveCountdown = formatResetCountdown(pc!.expiresAt, ctx.now);
+      const liveCountdown =
+        !isHot && expiresAtMs !== null ? formatResetCountdown(expiresAtMs, ctx.now) : null;
       const fallbackTtl =
         ttlLabel ?? (pc!.ttlSeconds ? `${Math.max(1, Math.round(pc!.ttlSeconds / 60))}m` : 'warm');
-      const countdown =
-        liveCountdown !== null
+      const countdown = isHot
+        ? 'HOT'
+        : liveCountdown !== null
           ? widgetConfig.showTtl === true && ttlLabel && liveCountdown !== ttlLabel
             ? `${liveCountdown}/${ttlLabel}`
             : liveCountdown
           : fallbackTtl;
-      const remainingMs = pc!.expiresAt !== undefined ? pc!.expiresAt - ctx.now : undefined;
+      const remainingMs = !isHot && expiresAtMs !== null ? expiresAtMs - ctx.now : undefined;
       defaultFg = remainingMs !== undefined && remainingMs < 60_000 ? 'warn' : 'success';
       const defaultWarmIcon =
-        ctx.icons.style === 'text' && ctx.icons.cacheWarm.toLowerCase() === countdown.toLowerCase()
+        ctx.icons.style === 'text' &&
+        (isHot || ctx.icons.cacheWarm.toLowerCase() === countdown.toLowerCase())
           ? ''
           : ctx.icons.cacheWarm;
       const glyph = resolveWidgetGlyph(widgetConfig, defaultWarmIcon);
@@ -573,21 +606,88 @@ export const cacheIoWidget: WidgetDefinition = {
     const mode =
       widgetConfig.mode === 'read' || widgetConfig.mode === 'write' ? widgetConfig.mode : 'both';
     const t = ctx.status.tokens;
+    const harnessId = ctx.status.harness.id;
+    const semantics = getTokenCacheSemantics(t);
 
-    const rawRead =
-      scope === 'turn'
-        ? (t?.turnCachedRead ?? t?.cachedRead)
-        : (t?.cachedRead ?? t?.turnCachedRead);
-    const rawWrite =
-      scope === 'turn'
-        ? (t?.turnCachedWrite ?? t?.cachedWrite)
-        : (t?.cachedWrite ?? ctx.status.promptCache?.cacheWriteTokens ?? t?.turnCachedWrite);
-    const rawBaseInput = scope === 'turn' ? (t?.turnInput ?? t?.input) : (t?.input ?? t?.turnInput);
+    const turnRead = toNonNeg(t?.turnCachedRead);
+    const turnWrite = toNonNeg(t?.turnCachedWrite);
+    const turnInput = toNonNeg(t?.turnInput);
+    const sessionRead = toNonNeg(t?.cachedRead);
+    const sessionWrite = toNonNeg(t?.cachedWrite);
+    const sessionInput = toNonNeg(t?.input);
+    const nativeCacheWrite = toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
 
+    const hasTurnCache = turnRead !== undefined || turnWrite !== undefined;
+    const hasSessionCache = sessionRead !== undefined || sessionWrite !== undefined;
+    // Use explicit adapter/enricher cache-scope metadata when available; fall back to
+    // equality check for synthetic contexts so turn-only cache counts are never divided
+    // by cumulative session `t.input`.
+    const isTurnOnlySessionCache =
+      scope === 'session' &&
+      (semantics?.cacheScope !== undefined
+        ? semantics.cacheScope === 'turn'
+        : (harnessId === 'claude' || harnessId === 'agy') &&
+          turnInput !== undefined &&
+          sessionRead === turnRead &&
+          sessionWrite === turnWrite);
+
+    const useNativeSessionWriteOnly =
+      scope === 'session' &&
+      mode === 'write' &&
+      nativeCacheWrite !== undefined &&
+      (sessionWrite === undefined || (isTurnOnlySessionCache && nativeCacheWrite !== turnWrite));
+
+    const fellBackToTurnInSession =
+      scope === 'session' && !hasSessionCache && hasTurnCache && !useNativeSessionWriteOnly;
+    const effectiveIsTurnOnlySession = isTurnOnlySessionCache || fellBackToTurnInSession;
+
+    const usedNativeWriteFallback =
+      scope === 'session' &&
+      (useNativeSessionWriteOnly ||
+        (!effectiveIsTurnOnlySession &&
+          sessionWrite === undefined &&
+          nativeCacheWrite !== undefined));
+
+    // Never mix turn-level and session-level read/write counters when one side is omitted:
+    // if the requested scope has at least one cache counter, keep both read & write in that scope.
     const readVal =
-      typeof rawRead === 'number' && Number.isFinite(rawRead) ? Math.max(0, rawRead) : undefined;
+      scope === 'turn'
+        ? hasTurnCache
+          ? turnRead
+          : sessionRead
+        : hasSessionCache
+          ? sessionRead
+          : turnRead;
     const writeVal =
-      typeof rawWrite === 'number' && Number.isFinite(rawWrite) ? Math.max(0, rawWrite) : undefined;
+      scope === 'turn'
+        ? hasTurnCache
+          ? turnWrite
+          : sessionWrite
+        : useNativeSessionWriteOnly
+          ? nativeCacheWrite
+          : hasSessionCache
+            ? isTurnOnlySessionCache
+              ? sessionWrite
+              : (sessionWrite ?? nativeCacheWrite)
+            : hasTurnCache
+              ? turnWrite
+              : nativeCacheWrite;
+
+    const effectiveScope: 'turn' | 'session' =
+      scope === 'turn'
+        ? hasTurnCache
+          ? 'turn'
+          : 'session'
+        : effectiveIsTurnOnlySession
+          ? 'turn'
+          : 'session';
+
+    const rawBaseInput =
+      effectiveScope === 'turn'
+        ? hasTurnCache
+          ? turnInput
+          : (turnInput ?? sessionInput)
+        : (sessionInput ?? turnInput);
 
     const hasData =
       mode === 'read'
@@ -605,20 +705,37 @@ export const cacheIoWidget: WidgetDefinition = {
     if (hideWhenZero && isZero) {
       return null;
     }
-    if (!hasData && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
+    if (!hasData && !isHarnessCompatible(this.compat, harnessId)) {
       return null;
     }
 
     const readStr = formatTokens(r, widgetConfig, ctx);
     const writeStr = formatTokens(w, widgetConfig, ctx);
 
-    const baseInput =
-      typeof rawBaseInput === 'number' && Number.isFinite(rawBaseInput)
-        ? Math.max(0, rawBaseInput)
-        : 0;
-    const isInclusive =
-      ctx.status.harness.id === 'codex' || (ctx.status.harness.id === 'grok' && baseInput >= r + w);
-    const shareDenom = isInclusive ? Math.max(baseInput, r + w) : baseInput + r + w;
+    // Avoid fabricating a mismatched share % when displaying session-level `promptCache.cacheWriteTokens`
+    // without a matching session-level `cachedRead` total (covers both `mode: 'write'` and `mode: 'both'`).
+    const canComputeShare =
+      !usedNativeWriteFallback || (!isTurnOnlySessionCache && sessionRead !== undefined);
+
+    let shareDenom = 0;
+    if (canComputeShare) {
+      if (
+        effectiveScope === 'session' &&
+        semantics?.sessionCacheTotalInput !== undefined &&
+        semantics.sessionCacheTotalInput > 0
+      ) {
+        shareDenom = Math.max(semantics.sessionCacheTotalInput, r + w);
+      } else {
+        const baseInput = rawBaseInput ?? 0;
+        const isInclusive =
+          effectiveScope === 'turn'
+            ? (semantics?.turnInputIncludesCache ??
+              (harnessId === 'codex' || (harnessId === 'grok' && baseInput >= r + w)))
+            : (semantics?.inputIncludesCache ??
+              (harnessId === 'codex' || (harnessId === 'grok' && baseInput >= r + w)));
+        shareDenom = isInclusive ? Math.max(baseInput, r + w) : baseInput + r + w;
+      }
+    }
     const sharePct =
       !isZero && shareDenom > 0 ? Math.min(100, (relevantTotal / shareDenom) * 100) : undefined;
 

@@ -8,18 +8,23 @@ import type {
 import { getTerminalWidth, probeTmuxPaneWidth } from '../render/width.js';
 import {
   asBoolean,
+  asNonNegNumber,
   asNumber,
   asString,
   clamp,
+  computeAdditiveCacheHitRatio,
   deriveContextWindow,
+  extractAnthropicCacheCreationDetails,
   extractWorktreeBasename,
   inferModelContextWindow,
   isRecord,
   parseContextWindowOverride,
-  parseDurationSeconds,
+  parsePromptCacheTtl,
+  parseTimestampToEpochMs,
   resolveColorLevel,
   round1,
   round2,
+  setTokenCacheSemantics,
   unixSecToEpochMs,
 } from './shared.js';
 
@@ -103,57 +108,6 @@ function parseClaudeSpendLimit(raw: unknown): QuotaBucket | undefined {
     ...(currency !== undefined ? { currency } : {}),
     ...(period !== undefined ? { period } : {}),
   };
-}
-
-function formatNumericTtlLabel(seconds: number): string {
-  if (seconds > 0 && seconds % 3_600 === 0) {
-    return `${seconds / 3_600}h`;
-  }
-  if (seconds > 0 && seconds % 60 === 0) {
-    return `${seconds / 60}m`;
-  }
-  return `${seconds}s`;
-}
-
-function parsePromptCacheTtl(raw: unknown): { ttlSeconds?: number; ttlLabel?: string } {
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      return {};
-    }
-    const ttlSeconds = parseDurationSeconds(trimmed);
-    return {
-      ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
-      ttlLabel: trimmed,
-    };
-  }
-  if (typeof raw === 'number') {
-    const ttlSeconds = parseDurationSeconds(raw);
-    if (ttlSeconds === undefined) {
-      return {};
-    }
-    return {
-      ttlSeconds,
-      ttlLabel: formatNumericTtlLabel(ttlSeconds),
-    };
-  }
-  return {};
-}
-
-function parseTimestampToEpochMs(raw: unknown): number | undefined {
-  const fromNum = unixSecToEpochMs(raw);
-  if (fromNum !== undefined) {
-    return fromNum;
-  }
-  const str = asString(raw)?.trim();
-  if (!str) {
-    return undefined;
-  }
-  if (/^\d+(?:\.\d+)?$/.test(str)) {
-    return unixSecToEpochMs(Number(str));
-  }
-  const parsedMs = Date.parse(str);
-  return Number.isFinite(parsedMs) && parsedMs > 0 ? Math.round(parsedMs) : undefined;
 }
 
 function parseLastMissCause(raw: unknown): PromptCacheMissCause | undefined {
@@ -331,14 +285,15 @@ export function parseClaudePayload(
 
   // Context window
   const maxTokens = asNumber(cwRaw?.context_window_size);
+  const turnInput = asNonNegNumber(currentUsageRaw?.input_tokens);
+  const turnOutput = asNonNegNumber(currentUsageRaw?.output_tokens);
+  const turnCachedRead = asNonNegNumber(currentUsageRaw?.cache_read_input_tokens);
+  const turnCacheCreation = extractAnthropicCacheCreationDetails(currentUsageRaw);
+  const turnCachedWrite = turnCacheCreation.total;
+
   let usedTokens: number | undefined;
-  if (currentUsageRaw) {
-    const inp = asNumber(currentUsageRaw.input_tokens);
-    const cacheCreate = asNumber(currentUsageRaw.cache_creation_input_tokens);
-    const cacheRead = asNumber(currentUsageRaw.cache_read_input_tokens);
-    if (inp !== undefined || cacheCreate !== undefined || cacheRead !== undefined) {
-      usedTokens = (inp ?? 0) + (cacheCreate ?? 0) + (cacheRead ?? 0);
-    }
+  if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {
+    usedTokens = (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
   }
 
   const cwEnv = parseContextWindowOverride(options?.env);
@@ -358,13 +313,8 @@ export function parseClaudePayload(
   // Cumulative session totals (`total_input_tokens`/`total_output_tokens`) + turn-scoped
   // `current_usage` cache fields. `tokensTotal` sums cumulative input + output without
   // double-adding turn-only cache counts.
-  const turnInput = asNumber(currentUsageRaw?.input_tokens);
-  const turnOutput = asNumber(currentUsageRaw?.output_tokens);
-  const turnCachedRead = asNumber(currentUsageRaw?.cache_read_input_tokens);
-  const turnCachedWrite = asNumber(currentUsageRaw?.cache_creation_input_tokens);
-
-  const tokensInput = asNumber(cwRaw?.total_input_tokens) ?? turnInput;
-  const tokensOutput = asNumber(cwRaw?.total_output_tokens) ?? turnOutput;
+  const tokensInput = asNonNegNumber(cwRaw?.total_input_tokens) ?? turnInput;
+  const tokensOutput = asNonNegNumber(cwRaw?.total_output_tokens) ?? turnOutput;
   const cachedRead = turnCachedRead;
   const cachedWrite = turnCachedWrite;
   const tokensTotal =
@@ -390,32 +340,47 @@ export function parseClaudePayload(
         }
       : undefined;
 
-  // Prompt cache telemetry (native `prompt_cache` preferred; additive fallback from `current_usage`)
+  setTokenCacheSemantics(tokens, {
+    cacheScope: 'turn',
+    inputIncludesCache: false,
+    turnInputIncludesCache: false,
+  });
+
+  // Prompt cache telemetry (native `prompt_cache` preferred unless `caching_observed === false`;
+  // additive fallback from `current_usage` handles both hits and cold cache-write turns)
+  const cachingExplicitlyUnobserved = promptCacheRaw?.caching_observed === false;
   let cacheHitRatio: number | undefined;
-  if (promptCacheRaw?.caching_observed === true) {
-    const rawHit = asNumber(promptCacheRaw.hit_ratio);
+  if (promptCacheRaw && !cachingExplicitlyUnobserved) {
+    const rawHit = asNonNegNumber(promptCacheRaw.hit_ratio);
     if (rawHit !== undefined) {
       cacheHitRatio = clamp(rawHit, 0, 1);
     }
   }
-  if (cacheHitRatio === undefined && turnCachedRead !== undefined) {
-    const additiveDenom = (turnInput ?? 0) + turnCachedRead + (turnCachedWrite ?? 0);
-    if (additiveDenom > 0) {
-      cacheHitRatio = clamp(turnCachedRead / additiveDenom, 0, 1);
-    }
+  if (
+    cacheHitRatio === undefined &&
+    (!cachingExplicitlyUnobserved || (turnCachedRead ?? 0) > 0 || (turnCachedWrite ?? 0) > 0)
+  ) {
+    cacheHitRatio = computeAdditiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite);
   }
 
   const cacheWarm = asBoolean(promptCacheRaw?.warm);
-  const { ttlSeconds: cacheTtlSeconds, ttlLabel: cacheTtlLabel } = parsePromptCacheTtl(
+  const hasExplicitPromptCacheTtl =
+    typeof promptCacheRaw?.ttl === 'number' ||
+    (typeof promptCacheRaw?.ttl === 'string' && promptCacheRaw.ttl.trim().length > 0);
+  const { ttlSeconds: parsedTtlSeconds, ttlLabel: cacheTtlLabel } = parsePromptCacheTtl(
     promptCacheRaw?.ttl,
   );
-  const cacheExpiresAt = unixSecToEpochMs(promptCacheRaw?.expires_at);
-  const cacheRequests = asNumber(promptCacheRaw?.requests);
-  const cacheMisses = asNumber(promptCacheRaw?.misses);
-  const recacheTokensIfCold = asNumber(promptCacheRaw?.recache_tokens_if_cold);
-  const expectedRebuilds = asNumber(promptCacheRaw?.expected_rebuilds);
-  const cacheWriteTokens = asNumber(promptCacheRaw?.cache_write_tokens);
-  const missRecacheTokens = asNumber(promptCacheRaw?.miss_recache_tokens);
+  // Preserve observed ephemeral TTL hint (e.g. 3600s for 1h writes) when `prompt_cache.ttl` is
+  // omitted, without fabricating `warm`/`expiresAt`/`ttlLabel` so `cache-timer` never shows warm falsely.
+  const cacheTtlSeconds =
+    parsedTtlSeconds ?? (!hasExplicitPromptCacheTtl ? turnCacheCreation.ttlHintSeconds : undefined);
+  const cacheExpiresAt = parseTimestampToEpochMs(promptCacheRaw?.expires_at);
+  const cacheRequests = asNonNegNumber(promptCacheRaw?.requests);
+  const cacheMisses = asNonNegNumber(promptCacheRaw?.misses);
+  const recacheTokensIfCold = asNonNegNumber(promptCacheRaw?.recache_tokens_if_cold);
+  const expectedRebuilds = asNonNegNumber(promptCacheRaw?.expected_rebuilds);
+  const cacheWriteTokens = asNonNegNumber(promptCacheRaw?.cache_write_tokens);
+  const missRecacheTokens = asNonNegNumber(promptCacheRaw?.miss_recache_tokens);
   const lastMissAt = parseTimestampToEpochMs(promptCacheRaw?.last_miss_at);
   const lastMissCause = parseLastMissCause(promptCacheRaw?.last_miss_cause);
   const missCauses = parseMissCauses(promptCacheRaw?.miss_causes);

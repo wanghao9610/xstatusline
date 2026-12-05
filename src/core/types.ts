@@ -55,9 +55,10 @@ export interface PromptCacheMissCause {
 export interface PromptCacheInfo {
   /**
    * Cache hit ratio in [0, 1], computed using each harness's canonical denominator:
-   * - Claude & AGY: additive (`cacheRead / (input + cacheRead + cacheWrite)`) or native `prompt_cache.hit_ratio`
-   * - Codex: inclusive (`cacheRead / total_input_tokens`)
-   * - Grok: inclusive when `baseInput >= cacheRead + cacheWrite`, additive otherwise
+   * - Claude & AGY: additive (`cacheRead / (input + cacheRead + cacheWrite)`), native `prompt_cache.hit_ratio`, or inclusive for Gemini/OpenAI schemas
+   * - Codex: inclusive (`cacheRead / max(total_input_tokens, cacheRead + cacheWrite)`)
+   * - Grok: additive (`input_tokens` uncached per `25-status-line.md`) unless explicit OpenAI/xAI inclusive keys or legacy inclusive `session_input_tokens` relationships are present
+   * - Generic: native `prompt_cache.hit_ratio`, inclusive for OpenAI/xAI/Gemini schemas, or additive otherwise
    */
   hitRatio?: number;
   warm?: boolean;

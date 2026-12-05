@@ -1935,4 +1935,504 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       }
     }
   });
+
+  it('computes consistent end-to-end cache metrics across Claude, AGY, Grok, and Codex in runPipeline', async () => {
+    const tmpRoot = createTempDir('xsl-pipe-cache-audit-');
+    const now = Date.parse('2026-12-05T04:05:00.000Z');
+    const anchorIso = new Date(now - 120_000).toISOString(); // 2m ago -> 3m left on 5m TTL
+
+    const cacheCfg = createDefaultConfig();
+    cacheCfg.lines = [
+      [
+        { id: '1', type: 'cache-rate', scope: 'session', showTtl: true },
+        { id: '2', type: 'cache-rate', scope: 'turn', showTtl: false },
+        { id: '3', type: 'cache-io', scope: 'session', mode: 'read' },
+        { id: '4', type: 'cache-io', scope: 'turn', mode: 'read' },
+      ],
+    ];
+    cacheCfg.overrides.codex = { powerline: { enabled: false }, maxLines: 1 };
+
+    // 1. Claude without native prompt_cache (with transcript): gets session hitRatio (75%),
+    //    turn hitRatio (50%), session cache-io (R:120k (75%)), turn cache-io (R:20k (50%)),
+    //    AND TTL countdown (3m) on cache-rate even without cache-timer configured!
+    const claudeTranscript = path.join(tmpRoot, 'claude.jsonl');
+    fs.writeFileSync(
+      claudeTranscript,
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now - 180_000).toISOString(),
+          message: {
+            id: 'c1',
+            role: 'assistant',
+            usage: {
+              input_tokens: 10_000,
+              cache_read_input_tokens: 100_000,
+              cache_creation_input_tokens: 10_000,
+              output_tokens: 200,
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: anchorIso,
+          message: {
+            id: 'c2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 10_000,
+              cache_read_input_tokens: 20_000,
+              cache_creation_input_tokens: 10_000,
+              output_tokens: 200,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const claudeRes = await runPipeline(
+      {
+        session_id: 'cc-cache-e2e',
+        cwd: tmpRoot,
+        transcript_path: claudeTranscript,
+        output_style: { name: 'default' },
+        cost: { total_duration_ms: 200_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 20_000,
+          total_output_tokens: 400,
+          current_usage: {
+            input_tokens: 10_000,
+            output_tokens: 200,
+            cache_read_input_tokens: 20_000,
+            cache_creation_input_tokens: 10_000,
+          },
+        },
+      },
+      { harness: 'claude', config: cacheCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(claudeRes.plain).toContain('🔥 75% (3m)');
+    expect(claudeRes.plain).toContain('🔥 50%');
+    expect(claudeRes.plain).toContain('💾 R:120k (75%)');
+    expect(claudeRes.plain).toContain('💾 R:20k (50%)');
+
+    // 2. AGY with transcript: gets session hitRatio & volumes WITHOUT fabricating a Claude 5m TTL
+    const agyTranscript = path.join(tmpRoot, 'agy.jsonl');
+    fs.writeFileSync(
+      agyTranscript,
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 180_000).toISOString(),
+          input_tokens: 20_000,
+          cache_read_tokens: 80_000,
+          cache_write_tokens: 0,
+          output_tokens: 300,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: anchorIso,
+          input_tokens: 10_000,
+          cache_read_tokens: 90_000,
+          cache_write_tokens: 0,
+          output_tokens: 300,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const agyRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        cwd: tmpRoot,
+        transcript_path: agyTranscript,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 30_000,
+          total_output_tokens: 600,
+          current_usage: {
+            input_tokens: 10_000,
+            output_tokens: 300,
+            cache_read_input_tokens: 90_000,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+      { harness: 'agy', config: cacheCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    // Session: 170k / 200k = 85%; Turn: 90k / 100k = 90%; NO fake (3m) Claude TTL on AGY!
+    expect(agyRes.plain).toContain('🔥 85%');
+    expect(agyRes.plain).toContain('🔥 90%');
+    expect(agyRes.plain).toContain('💾 R:170k (85%)');
+    expect(agyRes.plain).toContain('💾 R:90k (90%)');
+    expect(agyRes.plain).not.toContain('(3m)');
+
+    // 3. Grok & Codex: cache-rate and cache-io match identically
+    const grokRes = await runPipeline(loadFixture('grok-payload.json'), {
+      config: cacheCfg,
+      skipEnrichers: true,
+      terminalWidth: 140,
+      now,
+    });
+    // 142000 / 312800 = 45.4% -> 45%
+    expect(grokRes.plain).toContain('🔥 45%');
+    expect(grokRes.plain).toContain('💾 R:142k (45%)');
+
+    const codexRes = await runPipeline(loadFixture('codex-state.json'), {
+      config: cacheCfg,
+      skipEnrichers: true,
+      terminalWidth: 140,
+      now,
+    });
+    // 134000 / 225400 = 59.4% -> 59%
+    expect(codexRes.plain).toContain('🔥 59%');
+    expect(codexRes.plain).toContain('💾 R:134k (59%)');
+
+    // 4. Shared multi-harness config WITH `cache-timer` must NEVER fabricate a Claude 5m TTL
+    //    or un-hide `cache-timer` on AGY or Grok transcripts
+    const sharedWithTimerCfg = createDefaultConfig();
+    sharedWithTimerCfg.lines = [
+      [
+        { id: '1', type: 'cache-rate', scope: 'session', showTtl: true },
+        { id: '2', type: 'cache-timer' },
+        { id: '3', type: 'cache-io', scope: 'session', mode: 'read' },
+      ],
+    ];
+    const agySharedRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        cwd: tmpRoot,
+        transcript_path: agyTranscript,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 30_000,
+          total_output_tokens: 600,
+          current_usage: {
+            input_tokens: 10_000,
+            output_tokens: 300,
+            cache_read_input_tokens: 90_000,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+      { harness: 'agy', config: sharedWithTimerCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(agySharedRes.status.promptCache?.expiresAt).toBeUndefined();
+    expect(agySharedRes.status.promptCache?.warm).toBeUndefined();
+    expect(agySharedRes.plain).toContain('🔥 85%');
+    expect(agySharedRes.plain).not.toContain('(3m)');
+    expect(agySharedRes.plain).not.toContain('3m');
+
+    const grokSharedRes = await runPipeline(
+      {
+        trigger: 'state',
+        cwd: tmpRoot,
+        transcript_path: agyTranscript,
+        context_window: {
+          context_window_size: 256_000,
+          session_input_tokens: 200_000,
+          session_output_tokens: 600,
+          session_usage: {
+            prompt_tokens: 200_000,
+            cached_prompt_text_tokens: 170_000,
+          },
+        },
+      },
+      { harness: 'grok', config: sharedWithTimerCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(grokSharedRes.status.promptCache?.expiresAt).toBeUndefined();
+    expect(grokSharedRes.plain).not.toContain('3m');
+
+    // 5. AGY Gemini `usageMetadata` transcript: BOTH cache-rate AND cache-io (session) render 80%
+    //    without double-counting inclusive `promptTokenCount`
+    const agyGeminiTranscript = path.join(tmpRoot, 'agy-gemini.jsonl');
+    fs.writeFileSync(
+      agyGeminiTranscript,
+      `${JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: anchorIso,
+        usageMetadata: {
+          promptTokenCount: 200_000,
+          cachedContentTokenCount: 160_000,
+          candidatesTokenCount: 400,
+        },
+      })}\n`,
+      'utf8',
+    );
+    const agyGeminiRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        cwd: tmpRoot,
+        transcript_path: agyGeminiTranscript,
+        context_window: { context_window_size: 1_000_000 },
+      },
+      { harness: 'agy', config: cacheCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(agyGeminiRes.plain).toContain('🔥 80%');
+    expect(agyGeminiRes.plain).toContain('💾 R:160k (80%)');
+
+    // 6. Claude 2-turn session where Turn 1 was uncached and Turn 2 hit cache (`sessionRead === turnRead`):
+    //    explicit session-scope metadata ensures cache-io(session) shows 33% matching cache-rate(session),
+    //    while cache-io(turn) shows 50% matching cache-rate(turn)
+    const claudeUncachedFirst = path.join(tmpRoot, 'claude-t1-uncached.jsonl');
+    fs.writeFileSync(
+      claudeUncachedFirst,
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now - 180_000).toISOString(),
+          message: {
+            id: 'u1',
+            role: 'assistant',
+            usage: { input_tokens: 10_000, output_tokens: 100 },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: anchorIso,
+          message: {
+            id: 'u2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 5_000,
+              cache_read_input_tokens: 10_000,
+              cache_creation_input_tokens: 5_000,
+              output_tokens: 100,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const claudeUncachedFirstRes = await runPipeline(
+      {
+        session_id: 'cc-u1',
+        cwd: tmpRoot,
+        transcript_path: claudeUncachedFirst,
+        output_style: { name: 'default' },
+        cost: { total_duration_ms: 200_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 15_000,
+          total_output_tokens: 200,
+          current_usage: {
+            input_tokens: 5_000,
+            output_tokens: 100,
+            cache_read_input_tokens: 10_000,
+            cache_creation_input_tokens: 5_000,
+          },
+        },
+      },
+      { harness: 'claude', config: cacheCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(claudeUncachedFirstRes.plain).toContain('🔥 33% (3m)');
+    expect(claudeUncachedFirstRes.plain).toContain('💾 R:10k (33%)');
+    expect(claudeUncachedFirstRes.plain).toContain('🔥 50%');
+    expect(claudeUncachedFirstRes.plain).toContain('💾 R:10k (50%)');
+
+    // 7. Large (>128 KB) Claude session with early 1h ephemeral cache write before tailOffset
+    //    and pure cache-hit turns inside the last 128 KB: runPipeline produces full-session
+    //    hitRatio, upgraded session cache volumes, 1h TTL countdown, AND isolates scan cache to cacheDir!
+    const largeCacheDir = createTempDir('xsl-pipe-large-cache-');
+    const claudeLargeTranscript = path.join(tmpRoot, 'claude-large.jsonl');
+    const tEarly = now - 20 * 60_000;
+    const tRecent = now - 10 * 60_000; // 10m ago -> cold under 5m TTL, 50m remaining under 1h TTL!
+    const claudeLargeLines = [
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(tEarly).toISOString(),
+        message: {
+          id: 'lg-1',
+          role: 'assistant',
+          usage: {
+            input_tokens: 2_000,
+            cache_creation_input_tokens: 20_000,
+            cache_creation: {
+              ephemeral_1h_input_tokens: 20_000,
+              ephemeral_5m_input_tokens: 0,
+            },
+            cache_read_input_tokens: 0,
+            output_tokens: 200,
+          },
+        },
+      }),
+      ...Array.from({ length: 42 }, (_, idx) =>
+        JSON.stringify({
+          type: 'attachment',
+          timestamp: new Date(tEarly + 1_000 + idx * 500).toISOString(),
+          blob: 'z'.repeat(4096),
+        }),
+      ),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(tRecent).toISOString(),
+        message: {
+          id: 'lg-2',
+          role: 'assistant',
+          usage: {
+            input_tokens: 2_000,
+            cache_creation_input_tokens: 0,
+            cache_creation: {
+              ephemeral_1h_input_tokens: 0,
+              ephemeral_5m_input_tokens: 0,
+            },
+            cache_read_input_tokens: 56_000,
+            output_tokens: 200,
+          },
+        },
+      }),
+    ];
+    fs.writeFileSync(claudeLargeTranscript, `${claudeLargeLines.join('\n')}\n`, 'utf8');
+
+    const claudeLargeRes = await runPipeline(
+      {
+        session_id: 'cc-large-e2e',
+        cwd: tmpRoot,
+        transcript_path: claudeLargeTranscript,
+        output_style: { name: 'default' },
+        cost: { total_duration_ms: 1_200_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 4_000,
+          total_output_tokens: 400,
+          current_usage: {
+            input_tokens: 2_000,
+            output_tokens: 200,
+            cache_read_input_tokens: 56_000,
+            cache_creation_input_tokens: 0,
+            cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+          },
+        },
+      },
+      {
+        harness: 'claude',
+        config: cacheCfg,
+        cacheDir: largeCacheDir,
+        terminalWidth: 160,
+        now,
+      },
+    );
+    // Full session: 56k / (2k + 20k + 2k + 56k) = 56k / 80k = 70% with 50m remaining on 1h TTL!
+    // Turn: 56k / (2k + 56k) = 97%
+    expect(claudeLargeRes.plain).toContain('🔥 70% (50m)');
+    expect(claudeLargeRes.plain).toContain('🔥 97%');
+    expect(claudeLargeRes.plain).toContain('💾 R:56k (70%)');
+    expect(claudeLargeRes.plain).toContain('💾 R:56k (97%)');
+    // Incremental scan cache persisted inside isolated `largeCacheDir`
+    expect(
+      fs.readdirSync(largeCacheDir).some((f) => f.startsWith('transcript-session-cache-')),
+    ).toBe(true);
+
+    // 8. Large (>128 KB) AGY transcript in runPipeline upgrades `cache-io (scope: 'session')` and `tokens-cached`
+    const agyLargeTranscript = path.join(tmpRoot, 'agy-large.jsonl');
+    const agyLargeLines = [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(tEarly).toISOString(),
+        input_tokens: 30_000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }),
+      ...Array.from({ length: 42 }, (_, idx) =>
+        JSON.stringify({
+          type: 'GENERIC',
+          created_at: new Date(tEarly + 1_000 + idx * 500).toISOString(),
+          payload: 'a'.repeat(4096),
+        }),
+      ),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(tRecent).toISOString(),
+        input_tokens: 10_000,
+        cache_read_tokens: 60_000,
+        output_tokens: 300,
+      }),
+    ];
+    fs.writeFileSync(agyLargeTranscript, `${agyLargeLines.join('\n')}\n`, 'utf8');
+    const agyLargeCfg = createDefaultConfig();
+    agyLargeCfg.lines = [
+      [
+        { id: '1', type: 'cache-rate', scope: 'session', showTtl: false },
+        { id: '2', type: 'cache-io', scope: 'session', mode: 'read' },
+        { id: '3', type: 'tokens-cached' },
+      ],
+    ];
+    const agyLargeRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        cwd: tmpRoot,
+        transcript_path: agyLargeTranscript,
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 40_000,
+          total_output_tokens: 500,
+          current_usage: {
+            input_tokens: 10_000,
+            cache_read_input_tokens: 60_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      },
+      {
+        harness: 'agy',
+        config: agyLargeCfg,
+        cacheDir: largeCacheDir,
+        terminalWidth: 140,
+        now,
+      },
+    );
+    expect(agyLargeRes.plain).toContain('🔥 60%');
+    expect(agyLargeRes.plain).toContain('💾 R:60k (60%)');
+    expect(agyLargeRes.plain).toContain('💾 60k');
+
+    // 9. Claude 1h ephemeral hint from live `current_usage.cache_creation` propagates to `cache-timer`
+    //    via transcript anchor even when transcript records themselves contain no cache_creation breakdown
+    const claudeNoWriteTranscript = path.join(tmpRoot, 'claude-nowrite.jsonl');
+    fs.writeFileSync(
+      claudeNoWriteTranscript,
+      `${JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(tRecent).toISOString(),
+        message: {
+          id: 'nw-1',
+          role: 'assistant',
+          usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 9_000,
+            output_tokens: 100,
+          },
+        },
+      })}\n`,
+      'utf8',
+    );
+    const claude1hRes = await runPipeline(
+      {
+        session_id: 'cc-1h-hint',
+        cwd: tmpRoot,
+        transcript_path: claudeNoWriteTranscript,
+        output_style: { name: 'default' },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 1_000,
+          total_output_tokens: 100,
+          current_usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 9_000,
+            cache_creation_input_tokens: 10_000,
+            cache_creation: { ephemeral_1h_input_tokens: 10_000, ephemeral_5m_input_tokens: 0 },
+          },
+        },
+      },
+      {
+        harness: 'claude',
+        config: sharedWithTimerCfg,
+        cacheDir: largeCacheDir,
+        terminalWidth: 140,
+        now,
+      },
+    );
+    expect(claude1hRes.status.promptCache?.ttlSeconds).toBe(3_600);
+    expect(claude1hRes.status.promptCache?.warm).toBe(true);
+    expect(claude1hRes.plain).toContain('🔥 50m');
+  });
 });
