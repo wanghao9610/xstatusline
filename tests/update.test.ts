@@ -12,6 +12,7 @@ import {
   acquireUpdateLock,
   checkForUpdates,
   compareSemver,
+  defaultSpawnDetached,
   detectInstallMethod,
   executeUpdate,
   fetchLatestRelease,
@@ -533,6 +534,17 @@ describe('cache, lockfile, executeUpdate, and background auto-update', () => {
     expect(savedState.lastAutoUpdateStatus).toBe('success');
     expect(savedState.lastAutoUpdateFrom).toBe('0.1.0');
     expect(savedState.lastAutoUpdateTo).toBe('0.4.2');
+  });
+
+  it('ignores async spawn error events in defaultSpawnDetached without crashing the parent process', async () => {
+    const tmp = makeTempDir('xsl-upd-spawn-err-');
+    const missingBin = path.join(tmp, 'nonexistent-xsl-node-binary');
+
+    const spawned = defaultSpawnDetached(missingBin, ['--version'], { env: {} });
+    expect(spawned).toBe(true);
+
+    // Allow libuv to emit the asynchronous ENOENT 'error' event on the detached child
+    await new Promise((resolve) => setTimeout(resolve, 100));
   });
 });
 

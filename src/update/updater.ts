@@ -1651,13 +1651,16 @@ export async function executeUpdate(
   }
 }
 
-const defaultSpawnDetached: SpawnDetachedFn = (command, args, options) => {
+export const defaultSpawnDetached: SpawnDetachedFn = (command, args, options) => {
   try {
     const child = spawn(command, args, {
       detached: true,
       stdio: 'ignore',
       env: options.env,
       windowsHide: true,
+    });
+    child.on('error', () => {
+      // Ignore async spawn failures (e.g. ENOENT/EACCES/EAGAIN/EMFILE) for detached background update helper
     });
     child.unref();
     return true;
