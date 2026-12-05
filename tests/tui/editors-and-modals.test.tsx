@@ -501,6 +501,87 @@ describe('LineSelector, TerminalOptionsMenu & GlobalOverridesMenu Interactions',
 
     unmount();
   });
+
+  it('cycles decimals cleanly without trap and renders whole style without inherited decimals in Harness Override scope', async () => {
+    let latestConfig: StatuslineConfig = {
+      ...createDefaultConfig(),
+      numberFormat: {
+        token: { style: 'compact', decimals: 2 },
+      },
+    };
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => structuredClone(latestConfig));
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <GlobalOverridesMenu
+            config={cfg}
+            scope="claude"
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { lastFrame, stdin, unmount } = render(<Harness />);
+    await tick();
+
+    // Navigate to Row 9 (Number Format) and open Per-Kind Number Formatting sub-view
+    for (let i = 0; i < 9; i += 1) {
+      stdin.write('j');
+      await tick();
+    }
+    stdin.write('\r');
+    await tick();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('compact, 2 dec');
+
+    // Press 'd' cycles 2 -> 3 -> 0 -> 1 -> 2 without snapping back to Global's 2
+    const expectedDecimals = [3, 0, 1, 2];
+    for (const dec of expectedDecimals) {
+      stdin.write('d');
+      await tick();
+      expect(latestConfig.overrides.claude?.numberFormat?.token?.decimals).toBe(dec);
+      expect(stripAnsiCodes(lastFrame() ?? '')).toContain(`compact, ${dec} dec`);
+    }
+
+    // Switch token style compact -> whole: should not display stale inherited "2 dec"
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat?.token).toEqual({ style: 'whole' });
+    const wholeSubViewFrame = stripAnsiCodes(lastFrame() ?? '');
+    expect(wholeSubViewFrame).toContain('◂ whole ▸');
+    expect(wholeSubViewFrame).not.toContain('whole, 2 dec');
+    expect(wholeSubViewFrame).not.toContain('2 dec');
+
+    // Pressing 'd' while style is 'whole' is a no-op and does not leak decimals
+    stdin.write('d');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat?.token).toEqual({ style: 'whole' });
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('◂ whole ▸');
+
+    // Esc back to GlobalOverridesMenu: summary shows tok:whole (not tok:whole.2)
+    stdin.write('\u001B');
+    await tick();
+    const summaryFrame = stripAnsiCodes(lastFrame() ?? '');
+    expect(summaryFrame).toContain('tok:whole');
+    expect(summaryFrame).not.toContain('tok:whole.2');
+
+    // Re-enter per-kind view and press 'r' to reset override back to Global inheritance
+    stdin.write('\r');
+    await tick();
+    stdin.write('r');
+    await tick();
+    expect(latestConfig.overrides.claude?.numberFormat).toBeUndefined();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('compact, 2 dec');
+
+    unmount();
+  });
 });
 
 describe('WidgetConfigModal Edge Cases, Live Sync & WidgetPicker Navigation', () => {

@@ -51,7 +51,11 @@ export interface GlobalOverridesMenuProps {
 const SEPARATOR_PRESETS = [' │ ', ' | ', ' • ', ' · ', ' / ', ' ', ''];
 const PADDING_PRESETS = [' ', '', '  '];
 const NUMBER_STYLE_CYCLE: ReadonlyArray<NumberStyle | undefined> = [undefined, ...NUMBER_STYLES];
-const NUMBER_DECIMALS_CYCLE: ReadonlyArray<number | undefined> = [undefined, 0, 1, 2, 3];
+const NUMBER_DECIMALS_VALUES: ReadonlyArray<number> = [0, 1, 2, 3];
+const NUMBER_DECIMALS_CYCLE: ReadonlyArray<number | undefined> = [
+  undefined,
+  ...NUMBER_DECIMALS_VALUES,
+];
 
 const NUMBER_KIND_LABELS: Record<NumberFormatKind, string> = {
   token: 'Tokens (k/M/B)',
@@ -100,7 +104,7 @@ function getUniformNumberStyle(
   let hasAnyDecimals = false;
   for (const kind of NUMBER_FORMAT_KINDS) {
     const entry = fmt[kind];
-    if (entry?.decimals !== undefined) {
+    if (entry?.style !== 'whole' && entry?.decimals !== undefined) {
       hasAnyDecimals = true;
     }
     styles.push(entry?.style);
@@ -132,7 +136,9 @@ function formatNumberFormatSummary(fmt: GlobalNumberFormat | undefined): string 
     if (!entry) continue;
     const labelParts: string[] = [];
     if (entry.style) labelParts.push(entry.style);
-    if (entry.decimals !== undefined) labelParts.push(`.${entry.decimals}`);
+    if (entry.style !== 'whole' && entry.decimals !== undefined) {
+      labelParts.push(`.${entry.decimals}`);
+    }
     if (labelParts.length > 0) {
       parts.push(`${NUMBER_KIND_SHORT[kind]}:${labelParts.join('')}`);
     }
@@ -147,7 +153,8 @@ function formatKindEntry(entry: NumberFormat | undefined): string {
     return 'default (auto)';
   }
   const styleStr = entry.style ?? 'auto';
-  const decStr = entry.decimals !== undefined ? `, ${entry.decimals} dec` : '';
+  const decStr =
+    entry.style !== 'whole' && entry.decimals !== undefined ? `, ${entry.decimals} dec` : '';
   return `${styleStr}${decStr}`;
 }
 
@@ -390,9 +397,17 @@ export function GlobalOverridesMenu({
       }
 
       if (input === 'd') {
-        const idx = NUMBER_DECIMALS_CYCLE.indexOf(currentEntry?.decimals);
+        if (currentEntry?.style === 'whole') {
+          return;
+        }
+        // Avoid cycling through `undefined` in override scope when Global defines `decimals` (use `r` to reset).
+        const pool: ReadonlyArray<number | undefined> =
+          scope !== 'global' && config.numberFormat?.[kind]?.decimals !== undefined
+            ? NUMBER_DECIMALS_VALUES
+            : NUMBER_DECIMALS_CYCLE;
+        const idx = pool.indexOf(currentEntry?.decimals);
         const base = idx >= 0 ? idx : 0;
-        const nextDec = NUMBER_DECIMALS_CYCLE[(base + 1) % NUMBER_DECIMALS_CYCLE.length];
+        const nextDec = pool[(base + 1) % pool.length];
         const nextEntry: NumberFormat = {
           ...(currentEntry ?? {}),
           decimals: nextDec,
