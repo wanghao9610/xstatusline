@@ -685,4 +685,220 @@ describe('runUpdateCommand CLI & config merge integration', () => {
       channel: 'latest',
     });
   });
+
+  it('does not stamp a switched channel onto cached latestVersion on network failure or serve error states as fresh cache hits', async () => {
+    const cacheDir = makeTempDir('xsl-upd-chan-err-');
+    const t0 = 1_700_000_000_000;
+
+    // 1. Seed fresh `latest` cache with 0.2.0
+    const latestOk = await checkForUpdates({
+      currentVersion: '0.1.0',
+      channel: 'latest',
+      checkIntervalHours: 24,
+      cacheDir,
+      env: {},
+      now: t0,
+      fetchImpl: vi.fn(async () => jsonResponse({ 'dist-tags': { latest: '0.2.0' } })),
+      useSystemProxy: false,
+    });
+    expect(latestOk.latestVersion).toBe('0.2.0');
+    expect(latestOk.fromCache).toBe(false);
+
+    // 2. Switch to `beta` while offline/failing -> must NOT stamp `beta` onto `latest`'s 0.2.0
+    const failingFetch: HttpProxyFetchFn = vi.fn(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    const betaFailed = await checkForUpdates({
+      currentVersion: '0.1.0',
+      channel: 'beta',
+      checkIntervalHours: 24,
+      cacheDir,
+      env: {},
+      now: t0 + 1_000,
+      fetchImpl: failingFetch,
+      useSystemProxy: false,
+    });
+    expect(betaFailed.error).toContain('ECONNREFUSED');
+    expect(betaFailed.latestVersion).toBeUndefined();
+    expect(betaFailed.fromCache).toBe(false);
+
+    const savedAfterSwitchFail = readUpdateState({ cacheDir });
+    expect(savedAfterSwitchFail.channel).toBe('beta');
+    expect(savedAfterSwitchFail.latestVersion).toBeUndefined();
+    expect(savedAfterSwitchFail.lastError).toContain('ECONNREFUSED');
+
+    // 3. Next non-forced `beta` check must NOT get a false cache hit -> retries network
+    const betaRecoverFetch: HttpProxyFetchFn = vi.fn(async () =>
+      jsonResponse({ 'dist-tags': { beta: '0.3.0-beta.1' } }),
+    );
+    const betaRecovered = await checkForUpdates({
+      currentVersion: '0.1.0',
+      channel: 'beta',
+      checkIntervalHours: 24,
+      cacheDir,
+      env: {},
+      now: t0 + 2_000,
+      fetchImpl: betaRecoverFetch,
+      useSystemProxy: false,
+    });
+    expect(betaRecoverFetch).toHaveBeenCalledTimes(1);
+    expect(betaRecovered.fromCache).toBe(false);
+    expect(betaRecovered.error).toBeUndefined();
+    expect(betaRecovered.latestVersion).toBe('0.3.0-beta.1');
+
+    // 4. Same-channel failure after expiry sets `lastError` and does not falsely hit cache on retry
+    const betaExpiredFail = await checkForUpdates({
+      currentVersion: '0.1.0',
+      channel: 'beta',
+      checkIntervalHours: 24,
+      cacheDir,
+      env: {},
+      now: t0 + 48 * 3_600_000,
+      fetchImpl: failingFetch,
+      useSystemProxy: false,
+    });
+    expect(betaExpiredFail.error).toContain('ECONNREFUSED');
+    expect(betaExpiredFail.latestVersion).toBe('0.3.0-beta.1');
+
+    const retrySameChannelFetch: HttpProxyFetchFn = vi.fn(async () =>
+      jsonResponse({ 'dist-tags': { beta: '0.3.0-beta.2' } }),
+    );
+    const betaRetry = await checkForUpdates({
+      currentVersion: '0.1.0',
+      channel: 'beta',
+      checkIntervalHours: 24,
+      cacheDir,
+      env: {},
+      now: t0 + 48 * 3_600_000 + 1_000,
+      fetchImpl: retrySameChannelFetch,
+      useSystemProxy: false,
+    });
+    expect(retrySameChannelFetch).toHaveBeenCalledTimes(1);
+    expect(betaRetry.fromCache).toBe(false);
+    expect(betaRetry.latestVersion).toBe('0.3.0-beta.2');
+  });
+
+  it('treats freshly-created empty/partial update locks as active and verifies ownership before unlinking', () => {
+    const cacheDir = makeTempDir('xsl-upd-lock-race-');
+    const lockPath = path.join(cacheDir, 'update-lock.json');
+
+    // 1. Fresh empty lock file (simulating concurrent openSync('wx') before writeFileSync finishes)
+    fs.writeFileSync(lockPath, '', 'utf8');
+    expect(isUpdateLockActive({ cacheDir })).toBe(true);
+    expect(acquireUpdateLock({ cacheDir })).toBeNull();
+    expect(fs.existsSync(lockPath)).toBe(true);
+
+    // 2. Empty/corrupt lock file older than the init grace window IS recovered
+    const staleDate = new Date(Date.now() - 5_000);
+    fs.utimesSync(lockPath, staleDate, staleDate);
+    expect(isUpdateLockActive({ cacheDir })).toBe(false);
+    const recovered = acquireUpdateLock({ cacheDir, now: 1_000 });
+    expect(recovered).not.toBeNull();
+
+    // 3. If lock becomes stale and is taken over by a newer holder, stale release() must NOT unlink it
+    const takeoverTime = 1_000 + 20 * 60_000;
+    const secondOwner = acquireUpdateLock({ cacheDir, now: takeoverTime });
+    expect(secondOwner).not.toBeNull();
+
+    recovered!();
+    expect(isUpdateLockActive({ cacheDir, now: takeoverTime + 1 })).toBe(true);
+
+    secondOwner!();
+    expect(isUpdateLockActive({ cacheDir, now: takeoverTime + 2 })).toBe(false);
+  });
+
+  it('emits a single valid JSON document when combining policy flags with --check, --status, or --version --dry-run and --json', async () => {
+    const tmp = makeTempDir('xsl-upd-single-json-');
+    const cacheDir = path.join(tmp, 'cache');
+    const cfgPath = path.join(tmp, 'settings.json');
+    saveConfig(createDefaultConfig(), { configPath: cfgPath });
+
+    // 1. Policy + --check + --json
+    const bufCheck = createBuffers();
+    const rcCheck = await runUpdateCommand(
+      ['--mode', 'auto', '--check', '--config', cfgPath, '--json'],
+      {
+        currentVersion: '0.1.0',
+        cacheDir,
+        env: {},
+        stdout: bufCheck.stdout,
+        stderr: bufCheck.stderr,
+        isTTY: false,
+        fetchImpl: vi.fn(async () => jsonResponse({ 'dist-tags': { latest: '0.4.0' } })),
+        useSystemProxy: false,
+      },
+    );
+    expect(rcCheck).toBe(0);
+    const parsedCheck = JSON.parse(bufCheck.getOut()) as {
+      ok: boolean;
+      latestVersion: string;
+      configUpdated: boolean;
+      configPath: string;
+      updatePolicy: { mode: string; checkIntervalHours: number; channel: string };
+    };
+    expect(parsedCheck.ok).toBe(true);
+    expect(parsedCheck.latestVersion).toBe('0.4.0');
+    expect(parsedCheck.configUpdated).toBe(true);
+    expect(parsedCheck.configPath).toBe(cfgPath);
+    expect(parsedCheck.updatePolicy.mode).toBe('auto');
+
+    // 2. Policy + --status + --json
+    const bufStatus = createBuffers();
+    const rcStatus = await runUpdateCommand(
+      ['--interval', '6', '--status', '--config', cfgPath, '--json'],
+      {
+        currentVersion: '0.1.0',
+        cacheDir,
+        env: {},
+        stdout: bufStatus.stdout,
+        stderr: bufStatus.stderr,
+        isTTY: false,
+      },
+    );
+    expect(rcStatus).toBe(0);
+    const parsedStatus = JSON.parse(bufStatus.getOut()) as {
+      currentVersion: string;
+      configUpdated: boolean;
+      updatePolicy: { mode: string; checkIntervalHours: number; channel: string };
+    };
+    expect(parsedStatus.currentVersion).toBe('0.1.0');
+    expect(parsedStatus.configUpdated).toBe(true);
+    expect(parsedStatus.updatePolicy.checkIntervalHours).toBe(6);
+
+    // 3. Policy + --version + --dry-run + --json
+    const bufDry = createBuffers();
+    const rcDry = await runUpdateCommand(
+      [
+        '--set-channel',
+        'beta',
+        '--version',
+        '0.9.0',
+        '--method',
+        'npm',
+        '--dry-run',
+        '--config',
+        cfgPath,
+        '--json',
+      ],
+      {
+        currentVersion: '0.1.0',
+        cacheDir,
+        env: { XSTATUSLINE_NO_NETWORK: '1' },
+        stdout: bufDry.stdout,
+        stderr: bufDry.stderr,
+        isTTY: false,
+      },
+    );
+    expect(rcDry).toBe(0);
+    const parsedDry = JSON.parse(bufDry.getOut()) as {
+      ok: boolean;
+      plan: { method: string };
+      configUpdated: boolean;
+      updatePolicy: { mode: string; checkIntervalHours: number; channel: string };
+    };
+    expect(parsedDry.ok).toBe(true);
+    expect(parsedDry.plan.method).toBe('npm');
+    expect(parsedDry.configUpdated).toBe(false);
+    expect(parsedDry.updatePolicy.channel).toBe('beta');
+  });
 });

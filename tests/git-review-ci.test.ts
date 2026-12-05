@@ -17,7 +17,12 @@ import {
   resolveWorkspaceCwd,
 } from '../src/enrichers/git.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
-import { gitChangesWidget } from '../src/widgets/git.js';
+import {
+  gitBranchWidget,
+  gitChangesWidget,
+  gitForkWidget,
+  gitRemoteWidget,
+} from '../src/widgets/git.js';
 import {
   enrichReview,
   parseGitHubCiChecks,
@@ -2027,5 +2032,228 @@ describe('Review enricher: GitHub & GitLab CI check rollup parsing', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('rejects stale positive git cache after .git is deleted under softTimeoutMs', async () => {
+    const repoDir = initGitRepo('stale-branch');
+    const cacheDir = createTempDir('xsl-git-deleted-cache-');
+
+    const warmed = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 100_000,
+    });
+    expect(warmed?.branch).toBe('stale-branch');
+
+    // Remove `.git` from the repo so `currentFingerprint` becomes `null`
+    fs.rmSync(path.join(repoDir, '.git'), { recursive: true, force: true });
+
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    try {
+      const afterDelete = await probeGitStatus(repoDir, {
+        cacheDir,
+        cacheTtlSeconds: 60,
+        now: 100_500,
+        softTimeoutMs: 15,
+        execGit: async () => {
+          await slowGate;
+          throw new Error('fatal: not a git repository');
+        },
+      });
+      expect(afterDelete).toBeNull();
+    } finally {
+      releaseSlow();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  });
+
+  it('returns writeCache success boolean and preserves daemonFallbackCache when disk cache writes fail', async () => {
+    const repoDir = initGitRepo('fallback-branch');
+    const validCacheDir = createTempDir('xsl-cache-valid-');
+    const symlinkTarget = createTempDir('xsl-cache-target-');
+    const symlinkParent = createTempDir('xsl-cache-link-parent-');
+    const symlinkCacheDir = path.join(symlinkParent, 'cache-link');
+    fs.symlinkSync(symlinkTarget, symlinkCacheDir);
+
+    expect(writeCache('git', 'valid-key', { ok: true }, 5_000, { cacheDir: validCacheDir })).toBe(
+      true,
+    );
+    expect(writeCache('git', 'zero-ttl', { ok: true }, 0, { cacheDir: validCacheDir })).toBe(false);
+    expect(writeCache('git', 'bad-dir', { ok: true }, 5_000, { cacheDir: symlinkCacheDir })).toBe(
+      false,
+    );
+
+    let statusCalls = 0;
+    const runner = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        statusCalls += 1;
+        return '# branch.oid 1234567890abcdef\n# branch.head fallback-branch\n';
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${repoDir}\n`;
+      }
+      throw new Error('no remote');
+    };
+
+    const first = await probeGitStatus(repoDir, {
+      cacheDir: symlinkCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 250,
+      now: 200_000,
+      execGit: runner,
+    });
+    expect(first?.branch).toBe('fallback-branch');
+    expect(statusCalls).toBe(1);
+
+    // Let probePromise.then() populate daemonFallbackCache because wroteDiskCache is false
+    await new Promise((r) => setTimeout(r, 20));
+
+    const second = await probeGitStatus(repoDir, {
+      cacheDir: symlinkCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 250,
+      now: 200_500,
+      execGit: runner,
+    });
+    expect(second?.branch).toBe('fallback-branch');
+    expect(statusCalls).toBe(1);
+  });
+
+  it('encodes GitLab nested groups and special path segments in git-branch, git-remote, and git-fork URLs', async () => {
+    const cfg = createDefaultConfig();
+    const baseCtx = {
+      config: { ...cfg, activeHarness: 'agy' as const },
+      theme: getTheme('default'),
+      icons: getIconSet('none'),
+      now: Date.now(),
+    };
+
+    const baseParsed = parsePayload({ cwd: '/repo' }, { harness: 'agy' });
+    const nestedStatus = {
+      ...baseParsed,
+      vcs: {
+        type: 'git' as const,
+        branch: 'feat/my branch#1',
+        remoteHost: 'gitlab.com',
+        remoteOwner: 'group/sub group',
+        remoteRepo: 'my repo#1',
+        isFork: true,
+        upstreamHost: 'gitlab.com',
+        upstreamOwner: 'org/sub team',
+        upstreamRepo: 'up repo?v=1',
+      },
+    };
+
+    const branchSeg = await gitBranchWidget.render(
+      { id: 'gb', type: 'git-branch', clickable: true },
+      { ...baseCtx, status: nestedStatus },
+    );
+    expect(branchSeg?.linkUrl).toBe(
+      'https://gitlab.com/group/sub%20group/my%20repo%231/tree/feat/my%20branch%231',
+    );
+
+    const remoteSeg = await gitRemoteWidget.render(
+      { id: 'gr', type: 'git-remote', format: 'owner/repo', clickable: true },
+      { ...baseCtx, status: nestedStatus },
+    );
+    expect(remoteSeg?.linkUrl).toBe('https://gitlab.com/group/sub%20group/my%20repo%231');
+
+    const remoteOwnerOnly = await gitRemoteWidget.render(
+      { id: 'gr2', type: 'git-remote', format: 'owner', clickable: true },
+      {
+        ...baseCtx,
+        status: {
+          ...nestedStatus,
+          vcs: { ...nestedStatus.vcs!, remoteRepo: undefined },
+        },
+      },
+    );
+    expect(remoteOwnerOnly?.linkUrl).toBe('https://gitlab.com/group/sub%20group');
+
+    const forkSeg = await gitForkWidget.render(
+      { id: 'gf', type: 'git-fork', mode: 'upstream-owner/repo', clickable: true },
+      { ...baseCtx, status: nestedStatus },
+    );
+    expect(forkSeg?.linkUrl).toBe('https://gitlab.com/org/sub%20team/up%20repo%3Fv%3D1');
+
+    const forkOwnerOnly = await gitForkWidget.render(
+      { id: 'gf2', type: 'git-fork', mode: 'upstream-owner', clickable: true },
+      {
+        ...baseCtx,
+        status: {
+          ...nestedStatus,
+          vcs: { ...nestedStatus.vcs!, upstreamRepo: undefined },
+        },
+      },
+    );
+    expect(forkOwnerOnly?.linkUrl).toBe('https://gitlab.com/org/sub%20team');
+  });
+
+  it('enrichReview falls back to projectDir/repoRoot via resolveWorkspaceCwd when cwd is blank or deleted', async () => {
+    const fallbackRepo = createTempDir('xsl-review-cwd-fallback-');
+    const cacheDir = createTempDir('xsl-review-cwd-cache-');
+    const deletedCwd = path.join(fallbackRepo, 'removed-dir');
+    const seenCwds: string[] = [];
+
+    const baseReviewStatus = parsePayload({ cwd: deletedCwd }, { harness: 'agy' });
+    const withDeletedCwd = {
+      ...baseReviewStatus,
+      workspace: { cwd: deletedCwd, projectDir: fallbackRepo },
+      vcs: {
+        type: 'git' as const,
+        branch: 'feat/cwd-fallback',
+        remoteHost: 'github.com',
+        remoteOwner: 'acme',
+        remoteRepo: 'demo',
+      },
+    };
+
+    const enriched1 = await enrichReview(withDeletedCwd, {
+      cacheDir,
+      now: 400_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      execCommand: async (_cmd, _args, opts) => {
+        seenCwds.push(opts.cwd);
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 77,
+            url: 'https://github.com/acme/demo/pull/77',
+            state: 'OPEN',
+          }),
+        };
+      },
+    });
+    expect(seenCwds).toEqual([fallbackRepo]);
+    expect(enriched1.vcs?.pr?.number).toBe(77);
+
+    const withBlankCwd = {
+      ...withDeletedCwd,
+      workspace: { cwd: '   ', repoRoot: fallbackRepo },
+      vcs: { ...withDeletedCwd.vcs!, branch: 'feat/cwd-blank' },
+    };
+    const enriched2 = await enrichReview(withBlankCwd, {
+      cacheDir,
+      now: 400_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      execCommand: async (_cmd, _args, opts) => {
+        seenCwds.push(opts.cwd);
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 78,
+            url: 'https://github.com/acme/demo/pull/78',
+            state: 'OPEN',
+          }),
+        };
+      },
+    });
+    expect(seenCwds).toEqual([fallbackRepo, fallbackRepo]);
+    expect(enriched2.vcs?.pr?.number).toBe(78);
   });
 });

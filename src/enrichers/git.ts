@@ -934,7 +934,7 @@ function readBestStalePositiveData(
     staleEntry &&
     staleVal?.isRepo === true &&
     staleVal.data !== undefined &&
-    (!currentFingerprint || staleVal.fingerprint?.gitDir === currentFingerprint.gitDir)
+    staleVal.fingerprint?.gitDir === currentFingerprint?.gitDir
   ) {
     bestData = staleVal.data;
     bestCreatedAt = staleEntry.createdAt;
@@ -946,7 +946,7 @@ function readBestStalePositiveData(
     if (
       memEntry &&
       now - memEntry.createdAt <= STALE_FALLBACK_TTL_MS &&
-      (!currentFingerprint || memEntry.fingerprint?.gitDir === currentFingerprint.gitDir) &&
+      memEntry.fingerprint?.gitDir === currentFingerprint?.gitDir &&
       memEntry.createdAt > bestCreatedAt
     ) {
       bestData = memEntry.data;
@@ -1130,7 +1130,7 @@ async function executeGitProbe(
         (!shouldPersistCache || shouldPersistCache()) &&
         isFingerprintStillCurrent(normalizedCwd, currentFingerprint)
       ) {
-        writeCache<CachedGitProbe>(
+        const wroteDiskCache = writeCache<CachedGitProbe>(
           'git',
           cacheKey,
           { isRepo: false, fingerprint: null },
@@ -1140,7 +1140,7 @@ async function executeGitProbe(
             now: options?.now,
           },
         );
-        return { result: null, wroteDiskCache: true };
+        return { result: null, wroteDiskCache };
       }
       return { result: null, wroteDiskCache: false };
     }
@@ -1345,7 +1345,7 @@ async function executeGitProbe(
       usedDegradedStatus || diffTimedOut
         ? Math.min(effectiveTtlMs, DEFAULT_CACHE_TTL_MS)
         : effectiveTtlMs;
-    writeCache<CachedGitProbe>(
+    wroteDiskCache = writeCache<CachedGitProbe>(
       'git',
       cacheKey,
       { isRepo: true, fingerprint: currentFingerprint, data: result },
@@ -1355,7 +1355,6 @@ async function executeGitProbe(
         now: options?.now,
       },
     );
-    wroteDiskCache = true;
   }
 
   return { result, wroteDiskCache };

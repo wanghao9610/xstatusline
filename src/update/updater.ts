@@ -30,6 +30,7 @@ export const DEFAULT_GITHUB_RELEASES_API =
 export const UPDATE_HTTP_TIMEOUT_MS = 5_000;
 export const UPDATE_EXEC_TIMEOUT_MS = 120_000;
 export const UPDATE_LOCK_STALE_MS = 15 * 60 * 1_000;
+const UPDATE_LOCK_INIT_GRACE_MS = 2_000;
 export const MAX_UPDATE_RESPONSE_BYTES = 512 * 1024;
 export const MAX_UPDATE_STATE_BYTES = 128 * 1024;
 export const UPDATE_STATE_FILENAME = 'update-state.json';
@@ -761,7 +762,23 @@ export function isUpdateLockActive(
       return false;
     }
     const raw = fs.readFileSync(lockPath, 'utf8');
-    const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown };
+    let parsed: { pid?: unknown; createdAt?: unknown } | null = null;
+    try {
+      const candidate = JSON.parse(raw) as unknown;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as { pid?: unknown; createdAt?: unknown };
+      }
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      // Treat a freshly-created empty/partially-written lock file as active during the short
+      // initialization grace window so concurrent readers never unlink a live lock mid-write.
+      const realAgeMs = Date.now() - stat.mtimeMs;
+      const effectiveAgeMs =
+        options.now !== undefined ? Math.max(realAgeMs, now - stat.mtimeMs) : realAgeMs;
+      return effectiveAgeMs < UPDATE_LOCK_INIT_GRACE_MS;
+    }
     const createdAt = typeof parsed.createdAt === 'number' ? parsed.createdAt : stat.mtimeMs;
     if (now - createdAt > UPDATE_LOCK_STALE_MS) {
       return false;
@@ -784,25 +801,40 @@ export function acquireUpdateLock(
   }
   const lockPath = path.join(dir, UPDATE_LOCK_FILENAME);
   const now = options.now ?? Date.now();
+  const token = crypto.randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, createdAt: now, token });
 
-  const tryCreate = (): boolean => {
+  const tryCreate = (): 'created' | 'exists' | 'error' => {
+    let fd: number;
     try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: now }), 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      return true;
+      fd = fs.openSync(lockPath, 'wx', 0o600);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
-        return false;
+      return (err as NodeJS.ErrnoException)?.code === 'EEXIST' ? 'exists' : 'error';
+    }
+    try {
+      fs.writeFileSync(fd, payload, 'utf8');
+      return 'created';
+    } catch {
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch {
+        // Ignore cleanup failure
       }
-      return false;
+      return 'error';
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close failure
+      }
     }
   };
 
-  if (!tryCreate()) {
+  const firstAttempt = tryCreate();
+  if (firstAttempt === 'error') {
+    return null;
+  }
+  if (firstAttempt === 'exists') {
     // Check if existing lock is stale or belongs to a dead process
     if (isUpdateLockActive({ cacheDir: dir, env: options.env, now })) {
       return null;
@@ -812,7 +844,7 @@ export function acquireUpdateLock(
     } catch {
       return null;
     }
-    if (!tryCreate()) {
+    if (tryCreate() !== 'created') {
       return null;
     }
   }
@@ -822,6 +854,15 @@ export function acquireUpdateLock(
     if (released) return;
     released = true;
     try {
+      const stat = fs.lstatSync(lockPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return;
+      }
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown; token?: unknown };
+      if (parsed.token !== token || parsed.pid !== process.pid || parsed.createdAt !== now) {
+        return;
+      }
       fs.rmSync(lockPath, { force: true });
     } catch {
       // Ignore cleanup errors
@@ -1048,6 +1089,7 @@ export async function checkForUpdates(
     now - existingState.lastCheckedAt >= 0 &&
     now - existingState.lastCheckedAt < intervalMs &&
     existingState.channel === channel &&
+    !existingState.lastError &&
     Boolean(existingState.latestVersion);
 
   if (cacheFresh && existingState.latestVersion) {
@@ -1068,19 +1110,27 @@ export async function checkForUpdates(
     };
   }
 
+  const cachedMatchesChannel =
+    existingState.channel === undefined || existingState.channel === channel;
+  const cachedLatestVersion = cachedMatchesChannel ? existingState.latestVersion : undefined;
+  const cachedSource = cachedMatchesChannel ? existingState.source : undefined;
+  const cachedReleaseUrl = cachedMatchesChannel ? existingState.releaseUrl : undefined;
+  const cachedPublishedAt = cachedMatchesChannel ? existingState.publishedAt : undefined;
+  const cachedNotes = cachedMatchesChannel ? existingState.notes : undefined;
+
   if (options.allowNetwork === false) {
     return {
       currentVersion,
-      latestVersion: existingState.latestVersion,
+      latestVersion: cachedLatestVersion,
       channel,
-      source: existingState.source,
-      releaseUrl: existingState.releaseUrl,
-      publishedAt: existingState.publishedAt,
-      notes: existingState.notes,
-      updateAvailable: existingState.latestVersion
-        ? isNewerVersion(existingState.latestVersion, currentVersion)
+      source: cachedSource,
+      releaseUrl: cachedReleaseUrl,
+      publishedAt: cachedPublishedAt,
+      notes: cachedNotes,
+      updateAvailable: cachedLatestVersion
+        ? isNewerVersion(cachedLatestVersion, currentVersion)
         : false,
-      fromCache: Boolean(existingState.latestVersion),
+      fromCache: Boolean(cachedLatestVersion),
       checkedAt: existingState.lastCheckedAt,
       skipped: true,
       skipReason: 'network disabled',
@@ -1093,16 +1143,16 @@ export async function checkForUpdates(
   if (envGate.disabled) {
     return {
       currentVersion,
-      latestVersion: existingState.latestVersion,
+      latestVersion: cachedLatestVersion,
       channel,
-      source: existingState.source,
-      releaseUrl: existingState.releaseUrl,
-      publishedAt: existingState.publishedAt,
-      notes: existingState.notes,
-      updateAvailable: existingState.latestVersion
-        ? isNewerVersion(existingState.latestVersion, currentVersion)
+      source: cachedSource,
+      releaseUrl: cachedReleaseUrl,
+      publishedAt: cachedPublishedAt,
+      notes: cachedNotes,
+      updateAvailable: cachedLatestVersion
+        ? isNewerVersion(cachedLatestVersion, currentVersion)
         : false,
-      fromCache: Boolean(existingState.latestVersion),
+      fromCache: Boolean(cachedLatestVersion),
       checkedAt: existingState.lastCheckedAt,
       skipped: true,
       skipReason: envGate.reason,
@@ -1153,24 +1203,39 @@ export async function checkForUpdates(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const nextState: UpdateState = {
-      ...existingState,
-      lastCheckedAt: now,
-      currentVersion,
-      channel,
-      lastError: msg,
-    };
+    const channelChanged = existingState.channel !== undefined && existingState.channel !== channel;
+    const nextState: UpdateState = channelChanged
+      ? {
+          ...existingState,
+          lastCheckedAt: now,
+          currentVersion,
+          channel,
+          latestVersion: undefined,
+          source: undefined,
+          releaseUrl: undefined,
+          publishedAt: undefined,
+          notes: undefined,
+          updateAvailable: undefined,
+          lastError: msg,
+        }
+      : {
+          ...existingState,
+          lastCheckedAt: now,
+          currentVersion,
+          channel,
+          lastError: msg,
+        };
     writeUpdateState(nextState, { cacheDir: options.cacheDir, env });
     return {
       currentVersion,
-      latestVersion: existingState.latestVersion,
+      latestVersion: cachedLatestVersion,
       channel,
-      source: existingState.source,
-      releaseUrl: existingState.releaseUrl,
-      publishedAt: existingState.publishedAt,
-      notes: existingState.notes,
-      updateAvailable: existingState.latestVersion
-        ? isNewerVersion(existingState.latestVersion, currentVersion)
+      source: cachedSource,
+      releaseUrl: cachedReleaseUrl,
+      publishedAt: cachedPublishedAt,
+      notes: cachedNotes,
+      updateAvailable: cachedLatestVersion
+        ? isNewerVersion(cachedLatestVersion, currentVersion)
         : false,
       fromCache: false,
       checkedAt: now,

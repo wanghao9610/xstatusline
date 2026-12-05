@@ -36,6 +36,13 @@ function resolveSafeHost(host: string | undefined): string | undefined {
   return normalizedHost && SAFE_REMOTE_HOST_RE.test(normalizedHost) ? normalizedHost : undefined;
 }
 
+function encodePathSegments(path: string): string {
+  return path
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
 function formatFishBranch(branch: string): string {
   const parts = branch.split('/').filter((seg) => seg.length > 0);
   if (parts.length <= 1) {
@@ -100,12 +107,9 @@ export const gitBranchWidget: WidgetDefinition = {
       const owner = vcs.remoteOwner?.trim();
       const repo = vcs.remoteRepo?.trim();
       if (safeHost && repo) {
-        const ownerPath = owner ? `${encodeURIComponent(owner)}/` : '';
-        const repoPath = encodeURIComponent(repo);
-        const encodedBranch = branchForUrl
-          .split('/')
-          .map((seg) => encodeURIComponent(seg))
-          .join('/');
+        const ownerPath = owner ? `${encodePathSegments(owner)}/` : '';
+        const repoPath = encodePathSegments(repo);
+        const encodedBranch = encodePathSegments(branchForUrl);
         linkUrl = sanitizeHttpLinkUrl(
           `https://${safeHost}/${ownerPath}${repoPath}/tree/${encodedBranch}`,
         );
@@ -453,11 +457,15 @@ export const gitRemoteWidget: WidgetDefinition = {
 
     const clickable = widgetConfig.clickable !== false;
     const safeHost = resolveSafeHost(host);
+    const encodedOwner = owner ? encodePathSegments(owner) : undefined;
+    const encodedRepo = repo ? encodePathSegments(repo) : undefined;
     const linkUrl =
-      clickable && safeHost && repo
-        ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner ? `${owner}/` : ''}${repo}`)
-        : clickable && safeHost && format === 'owner' && owner
-          ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner}`)
+      clickable && safeHost && encodedRepo
+        ? sanitizeHttpLinkUrl(
+            `https://${safeHost}/${encodedOwner ? `${encodedOwner}/` : ''}${encodedRepo}`,
+          )
+        : clickable && safeHost && format === 'owner' && encodedOwner
+          ? sanitizeHttpLinkUrl(`https://${safeHost}/${encodedOwner}`)
           : undefined;
 
     return buildWidgetSegment(widgetConfig, ctx, {
@@ -691,11 +699,15 @@ export const gitForkWidget: WidgetDefinition = {
 
     const clickable = widgetConfig.clickable !== false;
     const safeHost = resolveSafeHost(host);
+    const encodedOwner = owner ? encodePathSegments(owner) : undefined;
+    const encodedRepo = repo ? encodePathSegments(repo) : undefined;
     const linkUrl =
-      clickable && safeHost && repo
-        ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner ? `${owner}/` : ''}${repo}`)
-        : clickable && safeHost && mode === 'upstream-owner' && owner
-          ? sanitizeHttpLinkUrl(`https://${safeHost}/${owner}`)
+      clickable && safeHost && encodedRepo
+        ? sanitizeHttpLinkUrl(
+            `https://${safeHost}/${encodedOwner ? `${encodedOwner}/` : ''}${encodedRepo}`,
+          )
+        : clickable && safeHost && mode === 'upstream-owner' && encodedOwner
+          ? sanitizeHttpLinkUrl(`https://${safeHost}/${encodedOwner}`)
           : undefined;
 
     return buildWidgetSegment(widgetConfig, ctx, {

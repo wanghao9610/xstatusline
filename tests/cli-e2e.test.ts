@@ -1197,4 +1197,34 @@ describe('CLI & Commands Unit Checks (direct imports)', () => {
     expect(docJson.update.checkIntervalHours).toBe(12);
     expect(docJson.update.channel).toBe('beta');
   });
+
+  it('collectDoctorReport uses isolated options.env for terminal.width without reading live process.env', async () => {
+    const homeDir = path.join(tempDir, 'doc-env-width-home');
+    fs.mkdirSync(homeDir, { recursive: true });
+    const prevColumns = process.env.COLUMNS;
+    process.env.COLUMNS = '77';
+    try {
+      const withCustomCols = await collectDoctorReport({
+        homeDir,
+        env: { COLUMNS: '93' },
+        envPath: '',
+        benchmarkIterations: 1,
+      });
+      expect(withCustomCols.terminal.width).toBe(93);
+
+      const withEmptyEnv = await collectDoctorReport({
+        homeDir,
+        env: {},
+        envPath: '',
+        benchmarkIterations: 1,
+      });
+      expect(withEmptyEnv.terminal.width).toBe(120);
+    } finally {
+      if (prevColumns === undefined) {
+        delete process.env.COLUMNS;
+      } else {
+        process.env.COLUMNS = prevColumns;
+      }
+    }
+  });
 });

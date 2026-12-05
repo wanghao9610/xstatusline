@@ -9,6 +9,7 @@ import type {
   PullRequestInfo,
 } from '../core/types.js';
 import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
+import { resolveWorkspaceCwd } from './git.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -661,7 +662,7 @@ export async function enrichReview(
       return status;
     }
 
-    const cwd = status.workspace.cwd;
+    const cwd = resolveWorkspaceCwd(status.workspace);
     const rawHost = status.vcs?.remoteHost;
     const branch = status.vcs?.branch;
     if (!cwd || !rawHost || !branch) {

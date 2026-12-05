@@ -232,13 +232,13 @@ export function writeCache<T>(
   value: T,
   ttlMs: number,
   options?: CacheOptions,
-): void {
+): boolean {
   if (ttlMs <= 0) {
-    return;
+    return false;
   }
   const dir = ensureWritableCacheDir(options?.cacheDir);
   if (!dir) {
-    return;
+    return false;
   }
   const targetPath = getCacheFilePath(namespace, key, dir);
   const now = options?.now ?? Date.now();
@@ -259,6 +259,7 @@ export function writeCache<T>(
       flag: 'wx',
     });
     fs.renameSync(tempPath, targetPath);
+    return true;
   } catch {
     try {
       if (fs.existsSync(tempPath)) {
@@ -267,6 +268,7 @@ export function writeCache<T>(
     } catch {
       // ignore cleanup failures
     }
+    return false;
   }
 }
 

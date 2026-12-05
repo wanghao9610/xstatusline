@@ -308,7 +308,9 @@ export async function collectDoctorReport(
       warnings: loaded.warnings,
     },
     terminal: {
-      width: getTerminalWidth(120),
+      width: getTerminalWidth(120, effectiveEnv, {
+        probeTty: options.env === undefined,
+      }),
       colorLevel: detectEnvColorLevel(effectiveEnv),
       colorTerm: effectiveEnv.COLORTERM,
       term: effectiveEnv.TERM,

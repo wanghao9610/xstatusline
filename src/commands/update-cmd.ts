@@ -382,6 +382,13 @@ export async function runUpdateCommand(
   // Persist update configuration changes (`--mode`, `--interval`, `--set-channel`, or `auto`/`notify`/`off`)
   const wantsConfigWrite =
     setMode !== undefined || setIntervalHours !== undefined || setChannel !== undefined;
+  let configUpdateMeta:
+    | {
+        configUpdated: boolean;
+        configPath: string;
+        updatePolicy: UpdateSettings;
+      }
+    | undefined;
   if (wantsConfigWrite) {
     if (loaded.hasError) {
       const msg =
@@ -415,20 +422,41 @@ export async function runUpdateCommand(
       });
     }
 
-    if (jsonOutput) {
-      stdout.write(
-        `${JSON.stringify(
-          {
-            ok: true,
-            dryRun,
-            path: loaded.path,
-            update: resolvedNext,
-          },
-          null,
-          2,
-        )}\n`,
-      );
-    } else {
+    configUpdateMeta = {
+      configUpdated: !dryRun,
+      configPath: loaded.path,
+      updatePolicy: resolvedNext,
+    };
+
+    // If the user only asked to update policy (no --check / --status / --version / --force), finish here.
+    const policyOnly = !checkOnly && !statusOnly && !targetVersion && !force;
+    if (policyOnly) {
+      if (jsonOutput) {
+        stdout.write(
+          `${JSON.stringify(
+            {
+              ok: true,
+              dryRun,
+              path: loaded.path,
+              update: resolvedNext,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        const prefix = dryRun ? '[dry-run] Would update' : 'Updated';
+        stdout.write(
+          `${prefix} auto-update settings in ${loaded.path}:\n` +
+            `  mode:     ${formatUpdateModeLabel(resolvedNext.mode)}\n` +
+            `  interval: every ${resolvedNext.checkIntervalHours}h\n` +
+            `  channel:  ${resolvedNext.channel}\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (!jsonOutput) {
       const prefix = dryRun ? '[dry-run] Would update' : 'Updated';
       stdout.write(
         `${prefix} auto-update settings in ${loaded.path}:\n` +
@@ -436,11 +464,6 @@ export async function runUpdateCommand(
           `  interval: every ${resolvedNext.checkIntervalHours}h\n` +
           `  channel:  ${resolvedNext.channel}\n`,
       );
-    }
-
-    // If the user only asked to update policy (no --check / --status / --version / --force), finish here.
-    if (!checkOnly && !statusOnly && !targetVersion && !force) {
-      return 0;
     }
   }
 
@@ -478,6 +501,7 @@ export async function runUpdateCommand(
             install,
             state,
             plan,
+            ...(configUpdateMeta ?? {}),
           },
           null,
           2,
@@ -557,6 +581,7 @@ export async function runUpdateCommand(
             ...check,
             policy: effectiveSettings,
             plan,
+            ...(configUpdateMeta ?? {}),
           },
           null,
           2,
@@ -691,7 +716,16 @@ export async function runUpdateCommand(
   });
 
   if (jsonOutput) {
-    stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    stdout.write(
+      `${JSON.stringify(
+        {
+          ...result,
+          ...(configUpdateMeta ?? {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
     return result.ok ? 0 : 1;
   }
 
