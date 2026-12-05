@@ -389,14 +389,14 @@ function renderQuotaWidget(
         paceMarker = '=';
       }
     }
-    if (showForecast) {
+    if (showForecast && used < 100) {
       if (fiveHourForecast?.projectedUsedPercent !== undefined) {
         forecastStr = `→${Math.round(fiveHourForecast.projectedUsedPercent)}%`;
       } else if (elapsedPct >= 5) {
         forecastStr = `→${Math.round((used / elapsedPct) * 100)}%`;
       }
     }
-  } else if (showForecast && fiveHourForecast?.projectedUsedPercent !== undefined) {
+  } else if (showForecast && used < 100 && fiveHourForecast?.projectedUsedPercent !== undefined) {
     forecastStr = `→${Math.round(fiveHourForecast.projectedUsedPercent)}%`;
   }
 
@@ -880,7 +880,13 @@ export const quotaTimerWidget: WidgetDefinition = {
         }
       }
     } else if (metric === 'forecast') {
-      if (!Number.isFinite(bucket.usedPercent) || remainingMs === null || remainingMs <= 0) {
+      if (
+        !Number.isFinite(bucket.usedPercent) ||
+        bucket.usedPercent < 0 ||
+        bucket.usedPercent >= 100 ||
+        remainingMs === null ||
+        remainingMs <= 0
+      ) {
         return null;
       }
       let projectedPct: number | undefined;

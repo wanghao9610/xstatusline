@@ -1271,6 +1271,13 @@ function hasNativePromptCacheHitRatio(status: NormalizedStatusContext): boolean 
   return asNonNegNumber(pc.hit_ratio) !== undefined;
 }
 
+function hasExactContextTokens(status: NormalizedStatusContext): boolean {
+  return (
+    status.contextWindow?.usedTokens !== undefined &&
+    getContextWindowMeta(status.contextWindow)?.usedTokensSynthetic !== true
+  );
+}
+
 function needsTranscriptEnrichment(
   status: NormalizedStatusContext,
   options?: TranscriptEnrichOptions,
@@ -1280,7 +1287,7 @@ function needsTranscriptEnrichment(
     status.tokens?.input === undefined ||
     status.tokens?.output === undefined ||
     (status.tokens?.cachedRead === undefined && status.tokens?.cachedWrite === undefined);
-  const missingContextTokens = status.contextWindow?.usedTokens === undefined;
+  const missingContextTokens = !hasExactContextTokens(status);
   const agyNeedsSpeed =
     status.harness.id === 'agy' && status.speed === undefined && options?.needSpeed !== false;
   const wantTurns = Boolean(options?.needTurns) && status.session.turnCount === undefined;
@@ -1428,6 +1435,7 @@ export async function enrichTranscript(
       ts: number;
       inputTokens: number;
       outputTokens: number;
+      dedupKey?: string;
     } | null = null;
     const speedSamples: SpeedSample[] = [];
 
@@ -1471,35 +1479,12 @@ export async function enrichTranscript(
 
       const isSyntheticMetaUser = isUserRecord && isSyntheticMetaUserRecord(parsed);
 
-      let resolvedPendingThisLine = false;
       if (ts !== undefined) {
         if (firstTimestampMs === undefined || ts < firstTimestampMs) {
           firstTimestampMs = ts;
         }
         if (lastTimestampMs === undefined || ts > lastTimestampMs) {
           lastTimestampMs = ts;
-        }
-        if (pendingZeroDtStep !== null && !isNonTimingMeta && ts > pendingZeroDtStep.ts) {
-          // A real user prompt after an assistant response spans user reading/idle time,
-          // NOT LLM generation time — drop the pending step instead of polluting apiDurationMs.
-          if (isUserRecord && !isSyntheticMetaUser) {
-            pendingZeroDtStep = null;
-          } else {
-            const nextDt = ts - pendingZeroDtStep.ts;
-            if (nextDt <= MAX_ACTIVE_TURN_MS) {
-              activeDurationMs += nextDt;
-              measuredInputTokens += pendingZeroDtStep.inputTokens;
-              measuredOutputTokens += pendingZeroDtStep.outputTokens;
-              speedSamples.push({
-                ts,
-                deltaIn: pendingZeroDtStep.inputTokens,
-                deltaOut: pendingZeroDtStep.outputTokens,
-                activeMs: nextDt,
-              });
-            }
-            pendingZeroDtStep = null;
-            resolvedPendingThisLine = true;
-          }
         }
       }
 
@@ -1606,14 +1591,16 @@ export async function enrichTranscript(
         }
       }
 
+      let deltaIn = 0;
+      let deltaOut = 0;
       if (mergedUsage && usage && !isApiError) {
         const stepIn = mergedUsage.inputTokens ?? 0;
         const stepOut = mergedUsage.outputTokens ?? 0;
 
         // Compute incremental token deltas for keyed streaming chunks so repeated
         // records with the same `message.id`/`requestId` never inflate throughput speed.
-        let deltaIn = stepIn;
-        let deltaOut = stepOut;
+        deltaIn = stepIn;
+        deltaOut = stepOut;
         if (usage.dedupKey) {
           const prevMeasured = measuredByKey.get(usage.dedupKey);
           deltaIn = Math.max(0, stepIn - (prevMeasured?.input ?? 0));
@@ -1661,18 +1648,66 @@ export async function enrichTranscript(
             }
           }
         }
+      }
 
+      const explicitDurationMs = nonNegInt(
+        parsed.duration_ms ?? parsed.durationMs ?? parsed.elapsed_ms ?? parsed.latency_ms,
+      );
+      const isAgyStepStartRecord =
+        rawType === 'PLANNER_RESPONSE' && typeof parsed.step_index === 'number';
+
+      let resolvedPendingThisLine = false;
+      let consumedUsageInPending = false;
+      if (
+        ts !== undefined &&
+        pendingZeroDtStep !== null &&
+        !isNonTimingMeta &&
+        ts > pendingZeroDtStep.ts
+      ) {
+        // A real user prompt after an assistant response spans user reading/idle time,
+        // NOT LLM generation time — drop the pending step instead of polluting apiDurationMs.
+        if (isUserRecord && !isSyntheticMetaUser) {
+          pendingZeroDtStep = null;
+        } else {
+          // If this line is a later streaming chunk of the same message that created
+          // `pendingZeroDtStep`, fold its incremental tokens into the `[ts1, ts2]` resolution
+          // instead of deferring them into a new pending step that a user prompt would drop.
+          const isSameMessageContinuation =
+            mergedUsage !== undefined &&
+            usage !== undefined &&
+            !isApiError &&
+            explicitDurationMs === 0 &&
+            !isAgyStepStartRecord &&
+            pendingZeroDtStep.dedupKey !== undefined &&
+            usage.dedupKey === pendingZeroDtStep.dedupKey;
+          const totalIn = pendingZeroDtStep.inputTokens + (isSameMessageContinuation ? deltaIn : 0);
+          const totalOut =
+            pendingZeroDtStep.outputTokens + (isSameMessageContinuation ? deltaOut : 0);
+          const nextDt = ts - pendingZeroDtStep.ts;
+          if (nextDt <= MAX_ACTIVE_TURN_MS) {
+            activeDurationMs += nextDt;
+            measuredInputTokens += totalIn;
+            measuredOutputTokens += totalOut;
+            speedSamples.push({
+              ts,
+              deltaIn: totalIn,
+              deltaOut: totalOut,
+              activeMs: nextDt,
+            });
+          }
+          pendingZeroDtStep = null;
+          resolvedPendingThisLine = true;
+          consumedUsageInPending = isSameMessageContinuation;
+        }
+      }
+
+      if (mergedUsage && usage && !isApiError && !consumedUsageInPending) {
         // Active-turn duration measurement for accurate token throughput.
         // - AGY `PLANNER_RESPONSE` records with `step_index` record step START time in `created_at`;
         //   their true generation duration runs forward to the next non-user step (or EOF `mtime`).
         // - Completion-timestamped records (e.g. Claude `assistant`) measure backward `[prevEventMs, ts]`.
         // Avoid double-counting `[prevEventMs, ts]` if this line just resolved `pendingZeroDtStep`,
         // and ignore out-of-order `ts < prevEventMs` records.
-        const explicitDurationMs = nonNegInt(
-          parsed.duration_ms ?? parsed.durationMs ?? parsed.elapsed_ms ?? parsed.latency_ms,
-        );
-        const isAgyStepStartRecord =
-          rawType === 'PLANNER_RESPONSE' && typeof parsed.step_index === 'number';
         if (explicitDurationMs > 0) {
           activeDurationMs += explicitDurationMs;
           measuredInputTokens += deltaIn;
@@ -1685,8 +1720,16 @@ export async function enrichTranscript(
             if (pendingZeroDtStep && pendingZeroDtStep.ts === ts) {
               pendingZeroDtStep.inputTokens += deltaIn;
               pendingZeroDtStep.outputTokens += deltaOut;
+              if (pendingZeroDtStep.dedupKey !== usage.dedupKey) {
+                pendingZeroDtStep.dedupKey = undefined;
+              }
             } else {
-              pendingZeroDtStep = { ts, inputTokens: deltaIn, outputTokens: deltaOut };
+              pendingZeroDtStep = {
+                ts,
+                inputTokens: deltaIn,
+                outputTokens: deltaOut,
+                ...(usage.dedupKey ? { dedupKey: usage.dedupKey } : {}),
+              };
             }
           }
         } else if (
@@ -1708,8 +1751,16 @@ export async function enrichTranscript(
             if (pendingZeroDtStep && pendingZeroDtStep.ts === ts) {
               pendingZeroDtStep.inputTokens += deltaIn;
               pendingZeroDtStep.outputTokens += deltaOut;
+              if (pendingZeroDtStep.dedupKey !== usage.dedupKey) {
+                pendingZeroDtStep.dedupKey = undefined;
+              }
             } else {
-              pendingZeroDtStep = { ts, inputTokens: deltaIn, outputTokens: deltaOut };
+              pendingZeroDtStep = {
+                ts,
+                inputTokens: deltaIn,
+                outputTokens: deltaOut,
+                ...(usage.dedupKey ? { dedupKey: usage.dedupKey } : {}),
+              };
             }
           }
         }
@@ -1790,7 +1841,7 @@ export async function enrichTranscript(
       Math.round((status.contextWindow?.maxTokens ?? 0) * GLITCH_MIN_RETAIN_RATIO),
     );
     const wantFullSessionContext =
-      status.contextWindow?.usedTokens === undefined &&
+      !hasExactContextTokens(status) &&
       !latestContextFromCompaction &&
       (latestContextTokens === undefined || latestContextTokens < maxGlitchTokens);
 
@@ -1888,7 +1939,12 @@ export async function enrichTranscript(
       }
     }
 
-    if (nextSpeed === undefined && sawUsage && effectiveDurationMs >= MIN_SPEED_DURATION_MS) {
+    if (
+      allowSpeedUpdate &&
+      nextSpeed === undefined &&
+      sawUsage &&
+      effectiveDurationMs >= MIN_SPEED_DURATION_MS
+    ) {
       const elapsedSec = effectiveDurationMs / 1000;
       nextSpeed = {
         outputTokPerSec: round2(speedOutputTokens / elapsedSec),
@@ -2026,7 +2082,7 @@ export async function enrichTranscript(
     }
 
     let nextContextWindow = status.contextWindow;
-    if (latestContextTokens !== undefined && status.contextWindow?.usedTokens === undefined) {
+    if (latestContextTokens !== undefined && !hasExactContextTokens(status)) {
       const existingCw = status.contextWindow;
       const existingMeta = getContextWindowMeta(existingCw);
       const staleZeroPct =

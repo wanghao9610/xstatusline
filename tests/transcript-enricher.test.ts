@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { claudeAdapter } from '../src/adapters/claude.js';
 import { parseAgyPayload } from '../src/adapters/agy.js';
 import { grokAdapter } from '../src/adapters/grok.js';
-import { getTokenCacheSemantics, setTokenCacheSemantics } from '../src/adapters/shared.js';
+import {
+  getContextWindowMeta,
+  getTokenCacheSemantics,
+  setTokenCacheSemantics,
+} from '../src/adapters/shared.js';
 import { enrichTranscript } from '../src/enrichers/transcript.js';
 
 const tempDirs: string[] = [];
@@ -2672,6 +2676,220 @@ describe('Transcript Enricher Phase 2', () => {
         now: t0 + 15_000,
       });
       expect(pass3.contextWindow?.usedTokens).toBeUndefined();
+    });
+
+    it('replaces eager synthetic usedTokens with exact transcript counts, clears usedTokensSynthetic, and keeps usedPercent consistent', async () => {
+      const dir = createTempDir('xsl-tr-synthetic-ctx-');
+      const t0 = 1_796_700_000_000;
+      const transcriptPath = path.join(dir, 'synthetic-recovery.jsonl');
+      writeJsonl(transcriptPath, [
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'analyze repository' },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 4_000).toISOString(),
+          message: {
+            id: 'msg-synth-1',
+            role: 'assistant',
+            usage: { input_tokens: 12_345, cache_read_input_tokens: 68_889, output_tokens: 500 },
+          },
+        },
+      ]);
+
+      // 1. Grok payload with complete duration/tokens/cache and percentage-only context (synthetic usedTokens)
+      //    still triggers transcript recovery and replaces synthetic 80_000 with exact 81_234
+      const grokPctOnly = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: transcriptPath,
+        cost: { total_duration_ms: 4_000 },
+        context_window: {
+          context_window_size: 200_000,
+          used_percentage: 40,
+          remaining_percentage: 60,
+          auto_compact_threshold_percent: 85,
+          session_input_tokens: 81_234,
+          session_output_tokens: 500,
+          session_usage: {
+            input_tokens: 12_345,
+            cache_read_input_tokens: 68_889,
+            output_tokens: 500,
+          },
+        },
+      });
+      expect(grokPctOnly.contextWindow?.usedTokens).toBe(80_000);
+      expect(getContextWindowMeta(grokPctOnly.contextWindow)?.usedTokensSynthetic).toBe(true);
+
+      const grokRecovered = await enrichTranscript(grokPctOnly, { now: t0 + 5_000 });
+      expect(grokRecovered.contextWindow?.usedTokens).toBe(81_234);
+      expect(grokRecovered.contextWindow?.usedPercent).toBe(40);
+      expect(grokRecovered.contextWindow?.remainingPercent).toBe(60);
+      expect(grokRecovered.contextWindow?.usablePercent).toBe(47.1);
+      expect(
+        getContextWindowMeta(grokRecovered.contextWindow)?.usedTokensSynthetic,
+      ).toBeUndefined();
+      expect(getContextWindowMeta(grokRecovered.contextWindow)?.usableThreshold).toBe(85);
+
+      // 2. Claude 2.1+ auto-compact scaled payload (used_percentage: 40 on 1M window, current_usage: null)
+      //    recovers exact 81_234 from transcript instead of keeping synthetic 400_000 while keeping host 40%/60%
+      const claudePctOnly = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        version: '2.1.337',
+        cost: { total_duration_ms: 4_000 },
+        context_window: {
+          context_window_size: 1_000_000,
+          used_percentage: 40,
+          remaining_percentage: 60,
+          total_input_tokens: 12_345,
+          total_output_tokens: 500,
+          current_usage: null,
+        },
+      });
+      expect(claudePctOnly.contextWindow?.usedTokens).toBe(400_000);
+      expect(getContextWindowMeta(claudePctOnly.contextWindow)?.usedTokensSynthetic).toBe(true);
+
+      const claudeRecovered = await enrichTranscript(claudePctOnly, { now: t0 + 5_000 });
+      expect(claudeRecovered.contextWindow?.usedTokens).toBe(81_234);
+      expect(claudeRecovered.contextWindow?.usedPercent).toBe(40);
+      expect(claudeRecovered.contextWindow?.remainingPercent).toBe(60);
+      expect(
+        getContextWindowMeta(claudeRecovered.contextWindow)?.usedTokensSynthetic,
+      ).toBeUndefined();
+
+      // 3. Stale 0% / 100% left payload with synthetic usedTokens === 0 recovers exact tokens AND recomputes %
+      const agyStaleZero = parseAgyPayload({
+        product: 'Antigravity',
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: {
+          context_window_size: 200_000,
+          used_percentage: 0,
+          remaining_percentage: 100,
+          current_usage: null,
+        },
+      });
+      expect(agyStaleZero.contextWindow?.usedTokens).toBe(0);
+      expect(getContextWindowMeta(agyStaleZero.contextWindow)?.usedTokensSynthetic).toBe(true);
+
+      const agyRecovered = await enrichTranscript(agyStaleZero, { now: t0 + 5_000 });
+      expect(agyRecovered.contextWindow?.usedTokens).toBe(81_234);
+      expect(agyRecovered.contextWindow?.usedPercent).toBe(40.6);
+      expect(agyRecovered.contextWindow?.remainingPercent).toBe(59.4);
+      expect(getContextWindowMeta(agyRecovered.contextWindow)?.usedTokensSynthetic).toBeUndefined();
+    });
+
+    it('folds same-message streaming chunk deltaOut into pendingZeroDtStep resolution instead of dropping on next user prompt', async () => {
+      const dir = createTempDir('xsl-tr-stream-pending-');
+      const t0 = Date.parse('2026-12-05T08:00:00.000Z');
+      const transcriptPath = path.join(dir, 'stream-pending.jsonl');
+
+      writeJsonl(transcriptPath, [
+        // User prompt at t0 sets prevEventMs = t0
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'write a detailed response' },
+        },
+        // Streaming chunk 1 arrives at exact same ms (ts === prevEventMs) -> enters pendingZeroDtStep (10 out)
+        {
+          type: 'assistant',
+          timestamp: new Date(t0).toISOString(),
+          message: {
+            id: 'msg-stream-same',
+            role: 'assistant',
+            usage: { input_tokens: 1_000, output_tokens: 10 },
+          },
+        },
+        // Streaming chunk 2 for SAME message.id arrives 5s later with 500 total output (deltaOut = 490)
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 5_000).toISOString(),
+          message: {
+            id: 'msg-stream-same',
+            role: 'assistant',
+            usage: { input_tokens: 1_000, output_tokens: 500 },
+          },
+        },
+        // Next real user prompt arrives 30s later (would drop any deferred pendingZeroDtStep!)
+        {
+          type: 'user',
+          timestamp: new Date(t0 + 35_000).toISOString(),
+          message: { role: 'user', content: 'thanks, next question' },
+        },
+      ]);
+
+      const ctx = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: { context_window_size: 200_000 },
+      });
+
+      const enriched = await enrichTranscript(ctx, { needSpeed: true, now: t0 + 36_000 });
+      expect(enriched.session.apiDurationMs).toBe(5_000);
+      // Full 500 output tokens across 5s = 100 tok/s (NOT 10 / 5 = 2 tok/s!)
+      expect(enriched.speed?.outputTokPerSec).toBe(100);
+      expect(enriched.speed?.inputTokPerSec).toBe(200);
+      expect(enriched.speed?.totalTokPerSec).toBe(300);
+
+      // Rolling speed window also sees the full 500 output tokens in the resolved sample
+      const windowed = await enrichTranscript(ctx, {
+        needSpeed: true,
+        speedWindowSeconds: 60,
+        now: t0 + 36_000,
+      });
+      expect(windowed.speed?.outputTokPerSec).toBe(100);
+      expect(windowed.speed?.totalTokPerSec).toBe(300);
+    });
+
+    it('respects needSpeed: false in full-session speed fallback when transcript is read for other fields', async () => {
+      const dir = createTempDir('xsl-tr-no-speed-');
+      const t0 = Date.parse('2026-12-05T09:00:00.000Z');
+      const transcriptPath = path.join(dir, 'no-speed.jsonl');
+
+      writeJsonl(transcriptPath, [
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'hello' },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 4_000).toISOString(),
+          message: {
+            id: 'msg-ns-1',
+            role: 'assistant',
+            usage: { input_tokens: 2_000, output_tokens: 400 },
+          },
+        },
+      ]);
+
+      const ctx = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: { context_window_size: 200_000 },
+      });
+      expect(ctx.speed).toBeUndefined();
+
+      const noSpeed = await enrichTranscript(ctx, {
+        needTurns: true,
+        needSpeed: false,
+        now: t0 + 5_000,
+      });
+      expect(noSpeed.session.turnCount).toBe(1);
+      expect(noSpeed.contextWindow?.usedTokens).toBe(2_000);
+      expect(noSpeed.speed).toBeUndefined();
+
+      // Default (needSpeed omitted) still computes transcript speed
+      const withDefaultSpeed = await enrichTranscript(ctx, {
+        needTurns: true,
+        now: t0 + 5_000,
+      });
+      expect(withDefaultSpeed.speed?.outputTokPerSec).toBe(100);
+      expect(withDefaultSpeed.speed?.source).toBe('transcript');
     });
   });
 });

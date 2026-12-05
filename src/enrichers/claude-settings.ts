@@ -237,9 +237,12 @@ function extractSettingsFromRecord(raw: Record<string, unknown>): ExtractedLayer
 
   const byModel: Record<string, number> = {};
   const byModelAuto = new Set<string>();
-  const byModelPriority = new Map<string, number>(); // 2 = exact canonical key, 1 = variant spelling
+  // Priority combines source tier (`modelSettings` = 20, `autoCompactWindow.byModel` = 10)
+  // with key specificity (exact canonical = 2, variant spelling = 1), so official
+  // `modelSettings` always beats `byModel` while exact keys beat variants within either source.
+  const byModelPriority = new Map<string, number>();
 
-  const registerPerModelWindow = (rawKey: string, val: unknown, allowOverride: boolean): void => {
+  const registerPerModelWindow = (rawKey: string, val: unknown, sourceTier: 1 | 2): void => {
     const trimmedKey = rawKey.trim();
     if (!trimmedKey || UNSAFE_MODEL_KEYS.has(trimmedKey)) {
       return;
@@ -254,14 +257,12 @@ function extractSettingsFromRecord(raw: Record<string, unknown>): ExtractedLayer
       return;
     }
     const specificity = trimmedKey.toLowerCase() === canonical ? 2 : 1;
+    const priority = sourceTier * 10 + specificity;
     const prevPriority = byModelPriority.get(canonical) ?? 0;
-    if (!allowOverride && prevPriority > 0) {
+    if (priority <= prevPriority) {
       return;
     }
-    if (prevPriority > 0 && specificity <= prevPriority) {
-      return;
-    }
-    byModelPriority.set(canonical, specificity);
+    byModelPriority.set(canonical, priority);
     if (isReset) {
       delete byModel[canonical];
       byModelAuto.add(canonical);
@@ -277,7 +278,7 @@ function extractSettingsFromRecord(raw: Record<string, unknown>): ExtractedLayer
       if (!isRecord(entry) || entry.autoCompactWindow === undefined) {
         continue;
       }
-      registerPerModelWindow(key, entry.autoCompactWindow, true);
+      registerPerModelWindow(key, entry.autoCompactWindow, 2);
     }
   }
 
@@ -300,7 +301,7 @@ function extractSettingsFromRecord(raw: Record<string, unknown>): ExtractedLayer
     if (isRecord(rawByModel)) {
       for (const [key, val] of Object.entries(rawByModel)) {
         // Official `modelSettings` takes precedence if both appear in the same file.
-        registerPerModelWindow(key, val, false);
+        registerPerModelWindow(key, val, 1);
       }
     }
   } else {

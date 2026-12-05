@@ -31,6 +31,7 @@ import {
 import {
   FIVE_HOUR_WINDOW_MS,
   SEVEN_DAY_WINDOW_MS,
+  USAGE_HISTORY_MIN_SAMPLE_INTERVAL_MS,
   computeWeeklyLimitEtaMs,
   getUsageHistoryFilePath,
   getUsageHistoryProfileHash,
@@ -642,6 +643,70 @@ describe('claude-settings enricher', () => {
     });
     expect(cc20Enriched.contextWindow?.usedTokens).toBe(80_000);
     expect(cc20Enriched.contextWindow?.usablePercent).toBe(50);
+  });
+
+  it('preserves exact-canonical specificity within autoCompactWindow.byModel while keeping modelSettings higher priority', () => {
+    const root = createTempDir('xsl-claude-bymodel-prio-');
+    const homeDir = path.join(root, 'home');
+
+    // 1. Variant key listed BEFORE exact canonical key inside `autoCompactWindow.byModel` -> exact wins
+    const projVariantFirst = path.join(root, 'proj-variant-first');
+    writeJson(path.join(projVariantFirst, '.claude', 'settings.json'), {
+      autoCompactWindow: {
+        byModel: {
+          'claude-opus-4-6[1m]': 300_000,
+          'claude-opus-4-6': 200_000,
+        },
+      },
+    });
+    expect(
+      readClaudeLayeredSettings(projVariantFirst, { env: {}, homeDir }).autoCompactWindowByModel,
+    ).toEqual({ 'claude-opus-4-6': 200_000 });
+
+    // 2. Exact canonical key listed BEFORE variant key inside `autoCompactWindow.byModel` -> exact still wins
+    const projExactFirst = path.join(root, 'proj-exact-first');
+    writeJson(path.join(projExactFirst, '.claude', 'settings.json'), {
+      autoCompactWindow: {
+        byModel: {
+          'claude-opus-4-6': 200_000,
+          'claude-opus-4-6[1m]': 300_000,
+        },
+      },
+    });
+    expect(
+      readClaudeLayeredSettings(projExactFirst, { env: {}, homeDir }).autoCompactWindowByModel,
+    ).toEqual({ 'claude-opus-4-6': 200_000 });
+
+    // 3. Exact canonical `'auto'` reset listed AFTER variant key inside `autoCompactWindow.byModel` -> reset wins
+    const projAutoReset = path.join(root, 'proj-auto-reset');
+    writeJson(path.join(projAutoReset, '.claude', 'settings.json'), {
+      autoCompactWindow: {
+        byModel: {
+          'claude-opus-4-6[1m]': 300_000,
+          'claude-opus-4-6': 'auto',
+        },
+      },
+    });
+    expect(
+      readClaudeLayeredSettings(projAutoReset, { env: {}, homeDir }).autoCompactWindowByModel,
+    ).toBeUndefined();
+
+    // 4. Official `modelSettings` variant key STILL beats `autoCompactWindow.byModel` exact canonical key
+    const projModelSettingsWins = path.join(root, 'proj-model-settings-wins');
+    writeJson(path.join(projModelSettingsWins, '.claude', 'settings.json'), {
+      modelSettings: {
+        'claude-opus-4-6[1m]': { autoCompactWindow: 250_000 },
+      },
+      autoCompactWindow: {
+        byModel: {
+          'claude-opus-4-6': 200_000,
+        },
+      },
+    });
+    expect(
+      readClaudeLayeredSettings(projModelSettingsWins, { env: {}, homeDir })
+        .autoCompactWindowByModel,
+    ).toEqual({ 'claude-opus-4-6': 250_000 });
   });
 });
 
@@ -1274,5 +1339,75 @@ describe('usage-history rolling forecast & weekly ETA', () => {
     const safeEscaped = getUsageHistoryFilePath({ cacheDir, profileHash: '../../etc/passwd' });
     expect(path.dirname(safeEscaped)).toBe(path.join(path.resolve(cacheDir), 'usage-history'));
     expect(path.basename(safeEscaped)).toMatch(/^session-usage-history-[0-9a-f]{24}\.json$/);
+  });
+
+  it('throttles redundant sample appends under 1 Hz polling so the 30m rolling window never collapses and avoids disk churn', () => {
+    const cacheDir = createTempDir('xsl-history-throttle-cache-');
+    const profileHash = 'throttle-1hz-profile';
+    const blockStart = BASE_NOW;
+    const resetsAt = blockStart + FIVE_HOUR_WINDOW_MS;
+    const historyFile = getUsageHistoryFilePath({ cacheDir, profileHash });
+
+    // Simulate 30 minutes of 1 Hz polling starting at +30m into the 5h block,
+    // with usedPercent climbing linearly from 20% to 50% (1%/min = 0.01667%/s).
+    const pollStart = blockStart + 30 * 60_000;
+    let lastResult = recordAndForecastFiveHourBlock(
+      { label: '5h', usedPercent: 20, resetsAt, windowSeconds: 18_000 },
+      { cacheDir, profileHash, now: pollStart },
+    );
+
+    const writeSpy = vi.spyOn(fs, 'writeFileSync');
+    try {
+      // Sub-interval calls (< 15s) with unchanged or changed usedPercent do NOT rewrite disk
+      recordAndForecastFiveHourBlock(
+        { label: '5h', usedPercent: 20, resetsAt, windowSeconds: 18_000 },
+        { cacheDir, profileHash, now: pollStart + 5_000 },
+      );
+      recordAndForecastFiveHourBlock(
+        { label: '5h', usedPercent: 21, resetsAt, windowSeconds: 18_000 },
+        { cacheDir, profileHash, now: pollStart + 10_000 },
+      );
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      // Reaching >= 15s appends a new sample and writes once
+      recordAndForecastFiveHourBlock(
+        { label: '5h', usedPercent: 20.25, resetsAt, windowSeconds: 18_000 },
+        { cacheDir, profileHash, now: pollStart + USAGE_HISTORY_MIN_SAMPLE_INTERVAL_MS },
+      );
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+
+      // Continue 1 Hz polling for the remainder of the 30-minute window (1,785 more seconds)
+      for (let sec = 16; sec <= 1_800; sec += 1) {
+        const usedPercent = 20 + (sec / 60) * 1; // 1%/min
+        lastResult = recordAndForecastFiveHourBlock(
+          { label: '5h', usedPercent, resetsAt, windowSeconds: 18_000 },
+          { cacheDir, profileHash, now: pollStart + sec * 1_000 },
+        );
+      }
+
+      // Only 120 disk writes across all 1,800 ticks (every 15s), instead of 1,800 writes
+      expect(writeSpy).toHaveBeenCalledTimes(120);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    const persisted = JSON.parse(fs.readFileSync(historyFile, 'utf8')) as {
+      samples: Array<{ ts: number; usedPercent: number; resetsAt: number }>;
+    };
+    // Full 30-minute span preserved (oldest sample is still pollStart, NOT evicted to <=2m!)
+    expect(persisted.samples.length).toBe(121);
+    expect(persisted.samples[0]?.ts).toBe(pollStart);
+    expect(persisted.samples[persisted.samples.length - 1]?.ts).toBe(pollStart + 1_800_000);
+
+    // At +60m (50% used, 240m remaining) with 1%/min rolling rate -> projected = 50 + 240 = 290%, ETA = 50m
+    expect(lastResult.projectedUsedPercent).toBe(290);
+    expect(lastResult.limitEtaMs).toBe(50 * 60_000);
+
+    // Mid-interval call (+5s after 30m mark with 52% used) still computes live forecast from current usedPercent & now
+    const midInterval = recordAndForecastFiveHourBlock(
+      { label: '5h', usedPercent: 52, resetsAt, windowSeconds: 18_000 },
+      { cacheDir, profileHash, now: pollStart + 1_805_000 },
+    );
+    expect(midInterval.projectedUsedPercent).toBeGreaterThan(290);
   });
 });

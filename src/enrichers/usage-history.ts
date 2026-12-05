@@ -14,10 +14,11 @@ export const FIVE_HOUR_WINDOW_MS = 5 * 3_600_000;
 export const FIVE_HOUR_MIN_ELAPSED_MS = 10 * 60_000;
 export const SEVEN_DAY_WINDOW_MS = 7 * 24 * 3_600_000;
 export const WEEKLY_MIN_ELAPSED_MS = 24 * 3_600_000;
+export const USAGE_HISTORY_MIN_SAMPLE_INTERVAL_MS = 15_000;
 const MIN_ROLLING_SPAN_MS = 60_000;
 const RESET_JITTER_TOLERANCE_MS = 120_000;
 const MAX_FUTURE_SKEW_MS = 180_000;
-const MAX_SAMPLES = 120;
+const MAX_SAMPLES = 128;
 const MAX_HISTORY_FILE_BYTES = 256 * 1024;
 const SAFE_PROFILE_HASH_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -356,22 +357,61 @@ export function recordAndForecastFiveHourBlock(
     const prevSamples = readUsageHistorySamples(filePath);
 
     // Retain only samples belonging to the active 5h block within the rolling 30m window.
-    const retained = prevSamples.filter(
-      (sample) =>
-        Math.abs(sample.resetsAt - resetsAtMs) <= RESET_JITTER_TOLERANCE_MS &&
-        sample.ts >= now - USAGE_HISTORY_WINDOW_MS &&
-        sample.ts <= now + MAX_FUTURE_SKEW_MS &&
-        sample.ts !== now,
-    );
+    const retained = prevSamples
+      .filter(
+        (sample) =>
+          Math.abs(sample.resetsAt - resetsAtMs) <= RESET_JITTER_TOLERANCE_MS &&
+          sample.ts >= now - USAGE_HISTORY_WINDOW_MS &&
+          sample.ts <= now + MAX_FUTURE_SKEW_MS,
+      )
+      .sort((a, b) => a.ts - b.ts);
 
-    const nextSamples: UsageHistorySample[] = [
-      ...retained,
-      { ts: now, usedPercent: fiveHour.usedPercent, resetsAt: resetsAtMs },
-    ]
-      .sort((a, b) => a.ts - b.ts)
-      .slice(-MAX_SAMPLES);
+    let lastPastIdx = -1;
+    for (let i = retained.length - 1; i >= 0; i -= 1) {
+      if (retained[i]!.ts <= now) {
+        lastPastIdx = i;
+        break;
+      }
+    }
+    const latestPast = lastPastIdx >= 0 ? retained[lastPastIdx] : undefined;
 
-    writeUsageHistorySamplesAtomic(filePath, nextSamples);
+    // Throttle sample appends to at most once per `USAGE_HISTORY_MIN_SAMPLE_INTERVAL_MS` so
+    // 1 Hz polling or active streaming bursts never evict the 30-minute rolling window or churn disk.
+    // Forecasts still compute against live `fiveHour.usedPercent` and `now` on every call.
+    let nextSamples = retained;
+    let samplesChanged = retained.length !== prevSamples.length;
+
+    if (latestPast === undefined) {
+      nextSamples = [
+        ...retained,
+        { ts: now, usedPercent: fiveHour.usedPercent, resetsAt: resetsAtMs },
+      ].sort((a, b) => a.ts - b.ts);
+      samplesChanged = true;
+    } else if (now === latestPast.ts) {
+      if (latestPast.usedPercent !== fiveHour.usedPercent || latestPast.resetsAt !== resetsAtMs) {
+        nextSamples = retained.map((sample, idx) =>
+          idx === lastPastIdx
+            ? { ts: now, usedPercent: fiveHour.usedPercent, resetsAt: resetsAtMs }
+            : sample,
+        );
+        samplesChanged = true;
+      }
+    } else if (now - latestPast.ts >= USAGE_HISTORY_MIN_SAMPLE_INTERVAL_MS) {
+      nextSamples = [
+        ...retained,
+        { ts: now, usedPercent: fiveHour.usedPercent, resetsAt: resetsAtMs },
+      ].sort((a, b) => a.ts - b.ts);
+      samplesChanged = true;
+    }
+
+    if (nextSamples.length > MAX_SAMPLES) {
+      nextSamples = nextSamples.slice(-MAX_SAMPLES);
+      samplesChanged = true;
+    }
+
+    if (samplesChanged) {
+      writeUsageHistorySamplesAtomic(filePath, nextSamples);
+    }
 
     if (fiveHour.usedPercent >= 100 || elapsedMs < FIVE_HOUR_MIN_ELAPSED_MS) {
       return {};
