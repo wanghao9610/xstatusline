@@ -385,9 +385,18 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       kind: 'cycle',
       key: 'threshold',
       label: 'Compact Threshold',
-      options: [70, 75, 80, 85, 90].map((v) => ({ value: v, display: `${v}%` })),
-      getValue: (w) => w.threshold ?? 80,
-      setValue: (w, val) => ({ ...w, threshold: val as number }),
+      options: [
+        { value: undefined, display: 'auto' },
+        ...[70, 75, 80, 85, 90].map((v) => ({ value: v, display: `${v}%` })),
+      ],
+      getValue: (w) => w.threshold,
+      setValue: (w, val) => {
+        if (val === undefined) {
+          const { threshold: _removed, ...rest } = w;
+          return rest;
+        }
+        return { ...w, threshold: val as number };
+      },
     });
     fields.push({
       kind: 'cycle',

@@ -10,6 +10,7 @@ import {
   asBoolean,
   asNonNegNumber,
   asNumber,
+  asPosNumber,
   asString,
   clamp,
   computeAdditiveCacheHitRatio,
@@ -284,17 +285,23 @@ export function parseClaudePayload(
     : undefined;
 
   // Context window
-  const maxTokens = asNumber(cwRaw?.context_window_size);
+  const maxTokens = asPosNumber(cwRaw?.context_window_size);
   const turnInput = asNonNegNumber(currentUsageRaw?.input_tokens);
   const turnOutput = asNonNegNumber(currentUsageRaw?.output_tokens);
   const turnCachedRead = asNonNegNumber(currentUsageRaw?.cache_read_input_tokens);
   const turnCacheCreation = extractAnthropicCacheCreationDetails(currentUsageRaw);
   const turnCachedWrite = turnCacheCreation.total;
 
-  let usedTokens: number | undefined;
+  let derivedTurnUsedTokens: number | undefined;
   if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {
-    usedTokens = (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
+    derivedTurnUsedTokens = (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
   }
+  const explicitContextTokens =
+    asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
+  const useDerivedTurnUsedTokens =
+    derivedTurnUsedTokens !== undefined &&
+    (derivedTurnUsedTokens > 0 || explicitContextTokens === undefined);
+  const usedTokens = useDerivedTurnUsedTokens ? derivedTurnUsedTokens : explicitContextTokens;
 
   const cwEnv = parseContextWindowOverride(options?.env);
   const modelContextHint =
@@ -306,8 +313,10 @@ export function parseClaudePayload(
     maxTokens,
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
+    usableThreshold: asPosNumber(cwRaw?.auto_compact_threshold_percent),
     overrideMaxTokens: cwEnv.override,
     fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
+    usedTokensFromCurrentUsage: useDerivedTurnUsedTokens,
   });
 
   // Cumulative session totals (`total_input_tokens`/`total_output_tokens`) + turn-scoped

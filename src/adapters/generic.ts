@@ -8,6 +8,7 @@ import {
   asBoolean,
   asNonNegNumber,
   asNumber,
+  asPosNumber,
   asString,
   clamp,
   computeAdditiveCacheHitRatio,
@@ -15,7 +16,9 @@ import {
   deriveContextWindow,
   extractAnthropicCacheCreationTokens,
   extractWorktreeBasename,
+  inferModelContextWindow,
   isRecord,
+  parseContextWindowOverride,
   parsePromptCacheTtl,
   parseTimestampToEpochMs,
   resolveColorLevel,
@@ -103,12 +106,25 @@ export function parseGenericPayload(
       : (turnInput ?? 0) + (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
   }
 
+  const explicitContextTokens =
+    asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
+  const cwEnv = parseContextWindowOverride(options?.env);
+  const modelContextHint =
+    inferModelContextWindow(model?.id) ?? inferModelContextWindow(model?.displayName);
   const contextWindow = deriveContextWindow({
-    usedTokens:
-      asNumber(cwRaw?.used_tokens) ?? asNumber(cwRaw?.context_tokens) ?? derivedTurnUsedTokens,
-    maxTokens: asNumber(cwRaw?.context_window_size) ?? asNumber(cwRaw?.max_tokens),
+    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    maxTokens:
+      asPosNumber(cwRaw?.context_window_size) ??
+      asPosNumber(cwRaw?.model_context_window) ??
+      asPosNumber(cwRaw?.max_tokens),
     usedPercent: asNumber(cwRaw?.used_percentage) ?? asNumber(cwRaw?.used_percent),
     remainingPercent: asNumber(cwRaw?.remaining_percentage) ?? asNumber(cwRaw?.remaining_percent),
+    usableThreshold: asPosNumber(cwRaw?.auto_compact_threshold_percent),
+    autoCompactTokenLimit: asPosNumber(cwRaw?.auto_compact_token_limit),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
+    usedTokensFromCurrentUsage:
+      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
   });
 
   const tokensPromptDetails =

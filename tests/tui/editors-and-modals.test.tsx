@@ -1182,5 +1182,18 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
     expect(updates.at(-1)?.glyph).toBeUndefined();
 
     unmount();
+
+    // context-usable Compact Threshold supports `auto` (undefined) and numeric thresholds
+    const usableFields = buildFieldsForWidget({ id: 'cu-1', type: 'context-usable' });
+    const thrField = usableFields.find((f) => f.kind === 'cycle' && f.key === 'threshold');
+    expect(thrField?.kind).toBe('cycle');
+    if (thrField?.kind === 'cycle') {
+      expect(thrField.options[0]).toEqual({ value: undefined, display: 'auto' });
+      expect(thrField.getValue({ id: 'cu-1', type: 'context-usable' })).toBeUndefined();
+      const with70 = thrField.setValue({ id: 'cu-1', type: 'context-usable' }, 70);
+      expect(with70.threshold).toBe(70);
+      const resetAuto = thrField.setValue(with70, undefined);
+      expect('threshold' in resetAuto).toBe(false);
+    }
   });
 });

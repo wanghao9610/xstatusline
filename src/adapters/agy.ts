@@ -12,6 +12,7 @@ import {
   asBoolean,
   asNonNegNumber,
   asNumber,
+  asPosNumber,
   asString,
   clamp,
   computeAdditiveCacheHitRatio,
@@ -19,6 +20,7 @@ import {
   deriveContextWindow,
   detectModelFamily,
   extractAnthropicCacheCreationTokens,
+  inferModelContextWindow,
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
@@ -325,7 +327,7 @@ export function parseAgyPayload(
     : undefined;
 
   // Context window & current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
-  const maxTokens = asNumber(cwRaw?.context_window_size);
+  const maxTokens = asPosNumber(cwRaw?.context_window_size) ?? asPosNumber(cwRaw?.max_tokens);
   const currentPromptDetails =
     currentUsageRaw && isRecord(currentUsageRaw.prompt_tokens_details)
       ? currentUsageRaw.prompt_tokens_details
@@ -364,21 +366,29 @@ export function parseAgyPayload(
     (additiveTurnInput === undefined && inclusiveTurnInput !== undefined) ||
     (additiveTurnCachedRead === undefined && inclusiveTurnCachedRead !== undefined);
 
-  let usedTokens: number | undefined;
+  let derivedTurnUsedTokens: number | undefined;
   if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {
-    usedTokens = turnInputIncludesCache
+    derivedTurnUsedTokens = turnInputIncludesCache
       ? Math.max(turnInput ?? 0, (turnCachedWrite ?? 0) + (turnCachedRead ?? 0))
       : (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
   }
+  const explicitContextTokens =
+    asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
+  const usedTokens = explicitContextTokens ?? derivedTurnUsedTokens;
 
   const cwEnv = parseContextWindowOverride(options?.env);
+  const modelContextHint =
+    inferModelContextWindow(modelId) ?? inferModelContextWindow(rawModelDisplayName);
   const contextWindow = deriveContextWindow({
     usedTokens,
     maxTokens,
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
+    usableThreshold: asPosNumber(cwRaw?.auto_compact_threshold_percent),
     overrideMaxTokens: cwEnv.override,
-    fallbackMaxTokens: cwEnv.fallback,
+    fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
+    usedTokensFromCurrentUsage:
+      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
   });
 
   // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)

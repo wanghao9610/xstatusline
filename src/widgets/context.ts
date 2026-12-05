@@ -44,14 +44,30 @@ function formatTokens(
 function resolveContextUsedPercent(status: NormalizedStatusContext): number | undefined {
   const cw = status.contextWindow;
   if (!cw) return undefined;
-  if (typeof cw.usedPercent === 'number' && Number.isFinite(cw.usedPercent)) {
-    return Math.max(0, cw.usedPercent);
+  if (
+    typeof cw.usedPercent === 'number' &&
+    Number.isFinite(cw.usedPercent) &&
+    cw.usedPercent >= 0
+  ) {
+    return cw.usedPercent;
   }
-  if (typeof cw.remainingPercent === 'number' && Number.isFinite(cw.remainingPercent)) {
+  if (
+    typeof cw.remainingPercent === 'number' &&
+    Number.isFinite(cw.remainingPercent) &&
+    cw.remainingPercent >= 0 &&
+    cw.remainingPercent <= 100
+  ) {
     return Math.max(0, 100 - cw.remainingPercent);
   }
-  if (typeof cw.usedTokens === 'number' && typeof cw.maxTokens === 'number' && cw.maxTokens > 0) {
-    return Math.max(0, (cw.usedTokens / cw.maxTokens) * 100);
+  if (
+    typeof cw.usedTokens === 'number' &&
+    Number.isFinite(cw.usedTokens) &&
+    cw.usedTokens >= 0 &&
+    typeof cw.maxTokens === 'number' &&
+    Number.isFinite(cw.maxTokens) &&
+    cw.maxTokens > 0
+  ) {
+    return (cw.usedTokens / cw.maxTokens) * 100;
   }
   return undefined;
 }
@@ -145,9 +161,14 @@ export const contextPercentageWidget: WidgetDefinition = {
     }
 
     const mode = widgetConfig.mode === 'remaining' ? 'remaining' : 'used';
+    const rawRemaining = ctx.status.contextWindow?.remainingPercent;
     const remainingPct =
-      typeof ctx.status.contextWindow?.remainingPercent === 'number'
-        ? Math.max(0, ctx.status.contextWindow.remainingPercent)
+      typeof rawRemaining === 'number' &&
+      Number.isFinite(rawRemaining) &&
+      rawRemaining >= 0 &&
+      rawRemaining <= 100 &&
+      !(usedPct === 0 && rawRemaining === 0)
+        ? rawRemaining
         : Math.max(0, 100 - usedPct);
 
     const warnAt = widgetConfig.warnAt ?? 70;
@@ -185,20 +206,24 @@ export const contextUsableWidget: WidgetDefinition = {
   compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
-  defaultOptions: { threshold: 80, warnAt: 70, dangerAt: 85 },
+  defaultOptions: { warnAt: 70, dangerAt: 85 },
   render(widgetConfig, ctx) {
     const cw = ctx.status.contextWindow;
     let usablePct: number | undefined;
 
-    if (widgetConfig.threshold !== undefined) {
+    if (typeof widgetConfig.threshold === 'number' && Number.isFinite(widgetConfig.threshold)) {
       // Explicit user threshold takes precedence over adapter pre-computed usablePercent.
       const usedPct = resolveContextUsedPercent(ctx.status);
       if (usedPct !== undefined) {
         const threshold = Math.max(1, Math.min(100, widgetConfig.threshold));
         usablePct = Math.min(100, (usedPct / threshold) * 100);
       }
-    } else if (typeof cw?.usablePercent === 'number' && Number.isFinite(cw.usablePercent)) {
-      usablePct = Math.max(0, cw.usablePercent);
+    } else if (
+      typeof cw?.usablePercent === 'number' &&
+      Number.isFinite(cw.usablePercent) &&
+      cw.usablePercent >= 0
+    ) {
+      usablePct = Math.min(100, cw.usablePercent);
     } else {
       const usedPct = resolveContextUsedPercent(ctx.status);
       if (usedPct !== undefined) {
@@ -252,11 +277,15 @@ export const contextLengthWidget: WidgetDefinition = {
     const cw = ctx.status.contextWindow;
     const derivedUsedPct = resolveContextUsedPercent(ctx.status);
 
-    let rawUsed = cw?.usedTokens;
+    let rawUsed =
+      typeof cw?.usedTokens === 'number' && Number.isFinite(cw.usedTokens) && cw.usedTokens >= 0
+        ? cw.usedTokens
+        : undefined;
     if (
       rawUsed === undefined &&
       derivedUsedPct !== undefined &&
       typeof cw?.maxTokens === 'number' &&
+      Number.isFinite(cw.maxTokens) &&
       cw.maxTokens > 0
     ) {
       rawUsed = Math.round((derivedUsedPct / 100) * cw.maxTokens);
@@ -265,14 +294,17 @@ export const contextLengthWidget: WidgetDefinition = {
     if (rawUsed === undefined && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
     }
-    const used = rawUsed !== undefined && Number.isFinite(rawUsed) ? Math.max(0, rawUsed) : 0;
+    const used = rawUsed !== undefined ? rawUsed : 0;
     const isZero = rawUsed === undefined || used <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
 
     const showMax =
-      widgetConfig.showMax !== false && typeof cw?.maxTokens === 'number' && cw.maxTokens > 0;
+      widgetConfig.showMax !== false &&
+      typeof cw?.maxTokens === 'number' &&
+      Number.isFinite(cw.maxTokens) &&
+      cw.maxTokens > 0;
     const core = showMax
       ? `${formatTokens(used, widgetConfig, ctx)}/${formatTokens(cw!.maxTokens!, widgetConfig, ctx)}`
       : formatTokens(used, widgetConfig, ctx);

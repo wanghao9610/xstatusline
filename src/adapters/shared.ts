@@ -19,6 +19,10 @@ export function asNonNegNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+export function asPosNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
 export interface TokenCacheSemantics {
   /** Whether `tokens.cachedRead`/`tokens.cachedWrite` hold turn-only or full-session totals. */
   cacheScope?: 'turn' | 'session';
@@ -364,11 +368,11 @@ export interface ContextWindowOverride {
 
 const CONTEXT_SIZE_RE = /^(\d+(?:[,_]\d+)*(?:\.\d+)?|\.\d+)\s*([kKmM])?$/;
 const MODEL_CONTEXT_BRACKET_RE =
-  /\[\s*(\d+(?:\.\d+)?)\s*([kKmM])(?:\s*(?:context|ctx|tokens?))?\s*\]/;
+  /\[\s*(\d+(?:\.\d+)?)\s*([kKmM])(?:\s*(?:(?:context|ctx)(?:\s+window)?|tokens?|window))?\s*\]/i;
 const MODEL_CONTEXT_PAREN_RE =
-  /\(\s*(\d+(?:\.\d+)?)\s*([kKmM])(?:\s*(?:context|ctx|tokens?))?\s*\)/;
+  /\(\s*(\d+(?:\.\d+)?)\s*([kKmM])(?:\s*(?:(?:context|ctx)(?:\s+window)?|tokens?|window))?\s*\)/i;
 const MODEL_CONTEXT_EXPLICIT_RE =
-  /(?:^|[\s_-])(\d+(?:\.\d+)?)\s*([kKmM])[\s_-]*(?:context|ctx|tokens?)\b/i;
+  /(?:^|[\s_([/-])(\d+(?:\.\d+)?)\s*([kKmM])[\s_-]*(?:(?:context|ctx)(?:[\s_-]+window)?|tokens?|window)\b/i;
 
 const PURE_DURATION_NUM_RE = /^\d+(?:\.\d+)?$/;
 const DURATION_TOKEN_RE =
@@ -510,16 +514,53 @@ export function parseDurationSeconds(value: unknown): number | undefined {
   return Number.isFinite(total) ? Math.round(total * 1_000) / 1_000 : undefined;
 }
 
+export interface ContextWindowMeta {
+  /** Explicit auto-compact / usable threshold percentage in (0, 100] reported by host harness. */
+  usableThreshold?: number;
+  /** Explicit auto-compact token limit (e.g. Codex `auto_compact_token_limit`) preserved for deferred maxTokens hydration. */
+  autoCompactTokenLimit?: number;
+  /** True when `usedTokens` was synthesized from `usedPercent * maxTokens` rather than from explicit tokens/`current_usage`. */
+  usedTokensSynthetic?: boolean;
+}
+
+const contextWindowMetaMap = new WeakMap<
+  NonNullable<NormalizedStatusContext['contextWindow']>,
+  ContextWindowMeta
+>();
+
+export function setContextWindowMeta(
+  cw: NonNullable<NormalizedStatusContext['contextWindow']> | undefined,
+  meta: ContextWindowMeta,
+): void {
+  if (cw) {
+    contextWindowMetaMap.set(cw, meta);
+  }
+}
+
+export function getContextWindowMeta(
+  cw: NonNullable<NormalizedStatusContext['contextWindow']> | undefined,
+): ContextWindowMeta | undefined {
+  return cw ? contextWindowMetaMap.get(cw) : undefined;
+}
+
 export interface ContextWindowInput {
   usedTokens?: number;
   maxTokens?: number;
   usedPercent?: number;
   remainingPercent?: number;
   usableThreshold?: number;
+  /** Explicit auto-compact token limit used to derive `usableThreshold` once `maxTokens` is known. */
+  autoCompactTokenLimit?: number;
   /** Explicit hard override (e.g. env); recalculates percentages when `usedTokens` is known. */
   overrideMaxTokens?: number;
   /** Fallback size (e.g. model hint or env fallback) applied when payload omits `maxTokens`. */
   fallbackMaxTokens?: number;
+  /**
+   * True when `usedTokens` was summed from `current_usage` buckets rather than an explicit
+   * `used_tokens`/`context_tokens` field, so an all-zero `current_usage` alongside positive
+   * host-reported `usedPercent` (or uninitialized Go `0/0` floats) defers to host/transcript recovery.
+   */
+  usedTokensFromCurrentUsage?: boolean;
 }
 
 /**
@@ -530,36 +571,131 @@ export function deriveContextWindow(
   input: ContextWindowInput,
 ): NormalizedStatusContext['contextWindow'] {
   const payloadMaxTokens =
-    input.maxTokens !== undefined && input.maxTokens > 0 ? input.maxTokens : undefined;
+    input.maxTokens !== undefined && Number.isFinite(input.maxTokens) && input.maxTokens > 0
+      ? input.maxTokens
+      : undefined;
   const hasExplicitOverride =
-    input.overrideMaxTokens !== undefined && input.overrideMaxTokens >= MIN_CONTEXT_WINDOW_TOKENS;
+    input.overrideMaxTokens !== undefined &&
+    Number.isFinite(input.overrideMaxTokens) &&
+    input.overrideMaxTokens >= MIN_CONTEXT_WINDOW_TOKENS;
+  const fallbackMaxTokens =
+    input.fallbackMaxTokens !== undefined &&
+    Number.isFinite(input.fallbackMaxTokens) &&
+    input.fallbackMaxTokens >= MIN_CONTEXT_WINDOW_TOKENS
+      ? input.fallbackMaxTokens
+      : undefined;
   const maxTokens = hasExplicitOverride
     ? input.overrideMaxTokens
-    : (payloadMaxTokens ??
-      (input.fallbackMaxTokens !== undefined && input.fallbackMaxTokens >= MIN_CONTEXT_WINDOW_TOKENS
-        ? input.fallbackMaxTokens
-        : undefined));
+    : (payloadMaxTokens ?? fallbackMaxTokens);
 
-  let usedTokens = input.usedTokens;
-  let usedPercent = hasExplicitOverride && usedTokens !== undefined ? undefined : input.usedPercent;
-  let remainingPercent =
-    hasExplicitOverride && usedTokens !== undefined ? undefined : input.remainingPercent;
-
-  if (usedPercent === undefined && usedTokens !== undefined && maxTokens && maxTokens > 0) {
-    usedPercent = Math.round((usedTokens / maxTokens) * 1000) / 10;
+  let usedTokens = asNonNegNumber(input.usedTokens);
+  let rawUsedPercent = asNonNegNumber(input.usedPercent);
+  let rawRemainingPercent: number | undefined;
+  if (input.remainingPercent !== undefined && Number.isFinite(input.remainingPercent)) {
+    if (input.remainingPercent >= 0 && input.remainingPercent <= 100) {
+      rawRemainingPercent = input.remainingPercent;
+    } else if (
+      input.remainingPercent < 0 &&
+      rawUsedPercent !== undefined &&
+      rawUsedPercent >= 100
+    ) {
+      rawRemainingPercent = 0;
+    }
   }
+
+  // Simultaneous 0% used and 0% remaining is mathematically impossible and occurs when a host
+  // serializes zero-initialized float fields (e.g. Go structs without `omitempty` on Turn 0).
+  const wasZeroZeroPct = rawUsedPercent === 0 && rawRemainingPercent === 0;
+  if (wasZeroZeroPct) {
+    rawUsedPercent = undefined;
+    rawRemainingPercent = undefined;
+  } else if (
+    rawUsedPercent !== undefined &&
+    rawUsedPercent > 0 &&
+    rawUsedPercent < 99 &&
+    rawRemainingPercent === 0
+  ) {
+    // Single-side zero-initialized `remaining_percentage: 0` alongside non-saturated `used_percentage`.
+    rawRemainingPercent = undefined;
+  } else if (
+    rawRemainingPercent !== undefined &&
+    rawRemainingPercent > 0 &&
+    rawRemainingPercent < 99 &&
+    rawUsedPercent === 0
+  ) {
+    // Single-side zero-initialized `used_percentage: 0` alongside partial `remaining_percentage`.
+    rawUsedPercent = undefined;
+  }
+
+  let usedPercent = rawUsedPercent;
+  let remainingPercent = rawRemainingPercent;
+  let usedTokensSynthetic = false;
+
+  // Clear all-zero `current_usage` BEFORE override handling so an env override still recovers
+  // `usedTokens` from `usedPercent * payloadMaxTokens` and uninitialized Go `0/0` structs with
+  // zeroed `current_usage` allow transcript recovery on resumed Turn 0.
+  if (
+    usedTokens === 0 &&
+    input.usedTokensFromCurrentUsage === true &&
+    (wasZeroZeroPct ||
+      (usedPercent !== undefined && usedPercent > 0) ||
+      (remainingPercent !== undefined && remainingPercent < 100))
+  ) {
+    usedTokens = undefined;
+  }
+
+  if (hasExplicitOverride) {
+    if (usedTokens === undefined && payloadMaxTokens !== undefined) {
+      const basePct =
+        usedPercent ??
+        (remainingPercent !== undefined
+          ? clamp(round1(100 - remainingPercent), 0, 100)
+          : undefined);
+      if (basePct !== undefined) {
+        usedTokens = Math.round((basePct / 100) * payloadMaxTokens);
+        usedTokensSynthetic = true;
+      }
+    }
+    if (usedTokens !== undefined) {
+      usedPercent = undefined;
+      remainingPercent = undefined;
+    }
+  }
+
+  // Prefer host-reported remainingPercent over usedTokens/maxTokens so host-adjusted
+  // percentages (e.g. Codex baseline-adjusted remaining_percentage or Claude auto-compact window)
+  // keep `usedPercent + remainingPercent === 100`.
   if (usedPercent === undefined && remainingPercent !== undefined) {
     usedPercent = clamp(round1(100 - remainingPercent), 0, 100);
+  }
+  if (usedPercent === undefined && usedTokens !== undefined && maxTokens && maxTokens > 0) {
+    usedPercent = Math.round((usedTokens / maxTokens) * 1000) / 10;
   }
   if (remainingPercent === undefined && usedPercent !== undefined) {
     remainingPercent = clamp(round1(100 - usedPercent), 0, 100);
   }
   if (usedTokens === undefined && usedPercent !== undefined && maxTokens && maxTokens > 0) {
     usedTokens = Math.round((usedPercent / 100) * maxTokens);
+    usedTokensSynthetic = true;
   }
 
-  const usableThreshold =
-    input.usableThreshold !== undefined && input.usableThreshold > 0 ? input.usableThreshold : 80;
+  const explicitUsableThreshold =
+    input.usableThreshold !== undefined &&
+    Number.isFinite(input.usableThreshold) &&
+    input.usableThreshold > 0 &&
+    input.usableThreshold <= 100
+      ? input.usableThreshold
+      : undefined;
+  const validAutoCompactTokenLimit = asPosNumber(input.autoCompactTokenLimit);
+  const derivedTokenLimitThreshold =
+    explicitUsableThreshold === undefined &&
+    validAutoCompactTokenLimit !== undefined &&
+    maxTokens !== undefined &&
+    maxTokens > 0
+      ? clamp(round1((validAutoCompactTokenLimit / maxTokens) * 100), 1, 100)
+      : undefined;
+  const effectiveExplicitThreshold = explicitUsableThreshold ?? derivedTokenLimitThreshold;
+  const usableThreshold = effectiveExplicitThreshold ?? 80;
   const usablePercent =
     usedPercent !== undefined
       ? clamp(Math.round((usedPercent / usableThreshold) * 1000) / 10, 0, 100)
@@ -574,11 +710,27 @@ export function deriveContextWindow(
     return undefined;
   }
 
-  return {
+  const result: NonNullable<NormalizedStatusContext['contextWindow']> = {
     usedTokens,
     maxTokens,
     usedPercent,
     remainingPercent,
     usablePercent,
   };
+  if (
+    effectiveExplicitThreshold !== undefined ||
+    validAutoCompactTokenLimit !== undefined ||
+    usedTokensSynthetic
+  ) {
+    setContextWindowMeta(result, {
+      ...(effectiveExplicitThreshold !== undefined
+        ? { usableThreshold: effectiveExplicitThreshold }
+        : {}),
+      ...(validAutoCompactTokenLimit !== undefined
+        ? { autoCompactTokenLimit: validAutoCompactTokenLimit }
+        : {}),
+      ...(usedTokensSynthetic ? { usedTokensSynthetic: true } : {}),
+    });
+  }
+  return result;
 }

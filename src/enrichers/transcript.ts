@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   asNonNegNumber,
+  deriveContextWindow,
   extractAnthropicCacheCreationDetails,
+  getContextWindowMeta,
   getTokenCacheSemantics,
   setTokenCacheSemantics,
 } from '../adapters/shared.js';
@@ -65,6 +67,9 @@ const SESSION_SCAN_CACHE_NAMESPACE = 'transcript-session-cache';
 const SESSION_SCAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const TOKEN_LOWER_NEEDLE = Buffer.from('token');
 const TOKEN_UPPER_NEEDLE = Buffer.from('Token');
+const COMPACT_LOWER_NEEDLE = Buffer.from('compact');
+const COMPACT_UPPER_NEEDLE = Buffer.from('COMPACT');
+const COMPACT_CAP_NEEDLE = Buffer.from('Compact');
 const UNICODE_ESCAPE_NEEDLE = Buffer.from('\\u');
 const HEAD_PEEK_BYTES = 8 * 1024;
 const MAX_ACTIVE_TURN_MS = 5 * 60 * 1000; // 5 minutes max active turn window
@@ -488,7 +493,7 @@ interface SerializedKeyedUsage {
 }
 
 interface FullSessionScanCacheEntry {
-  version: 2;
+  version: 3;
   harnessId: string;
   ino?: number;
   mtimeMs?: number;
@@ -539,6 +544,9 @@ function lineMayContainUsage(lineBuf: Buffer): boolean {
   return (
     lineBuf.includes(TOKEN_LOWER_NEEDLE) ||
     lineBuf.includes(TOKEN_UPPER_NEEDLE) ||
+    lineBuf.includes(COMPACT_LOWER_NEEDLE) ||
+    lineBuf.includes(COMPACT_UPPER_NEEDLE) ||
+    lineBuf.includes(COMPACT_CAP_NEEDLE) ||
     lineBuf.includes(UNICODE_ESCAPE_NEEDLE)
   );
 }
@@ -731,12 +739,29 @@ function processFullSessionLine(
   if (!isRecord(parsed) || isApiErrorRecord(parsed)) {
     return;
   }
+  const rawType = (asString(parsed.type) ?? '').toUpperCase();
+  const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
+  const isSidechain = isSidechainRecord(parsed);
+  const compactMeta =
+    (isRecord(parsed.compactMetadata) ? parsed.compactMetadata : undefined) ??
+    (isRecord(parsed.compact_metadata) ? parsed.compact_metadata : undefined);
+  const isExplicitCompaction =
+    !isSidechain &&
+    (rawSubtype === 'compact_boundary' ||
+      rawType.includes('COMPACT') ||
+      rawSubtype.includes('compact') ||
+      (rawType === 'SYSTEM' && compactMeta !== undefined));
+  if (isExplicitCompaction) {
+    const compaction = extractCompactionMetadata(parsed, compactMeta);
+    state.latestContextTokens = compaction.postTokens;
+  }
+
   const usage = extractUsage(parsed);
   if (!usage) {
     return;
   }
-  const rawType = (asString(parsed.type) ?? '').toUpperCase();
-  if (isTerminalSummaryRecordType(rawType)) {
+  const isSummaryRecord = isTerminalSummaryRecordType(rawType);
+  if (isSummaryRecord) {
     if (state.sawPerStepUsage) {
       return;
     }
@@ -744,11 +769,21 @@ function processFullSessionLine(
     state.sawPerStepUsage = true;
   }
   applyAllUsageToAccumulator(state, usage);
-  if (!isSidechainRecord(parsed)) {
+  if (!isSidechain) {
     const merged = applyMainUsageToAccumulator(state, usage, harnessId);
-    const stepContext = computeUsageStepInputTokens(merged, harnessId);
-    if (stepContext > 0) {
-      state.latestContextTokens = stepContext;
+    if (!isSummaryRecord) {
+      const stepContext = computeUsageStepInputTokens(merged, harnessId);
+      if (stepContext > 0) {
+        const prevCtx = state.latestContextTokens;
+        const isTinyGlitch =
+          !isExplicitCompaction &&
+          prevCtx !== undefined &&
+          prevCtx >= MIN_COMPACTION_BASELINE_TOKENS &&
+          stepContext / prevCtx < GLITCH_MIN_RETAIN_RATIO;
+        if (!isTinyGlitch) {
+          state.latestContextTokens = stepContext;
+        }
+      }
     }
     const ts = extractTimestampMs(parsed);
     if (
@@ -804,7 +839,7 @@ async function tryResumeFullSessionCache(
     SESSION_SCAN_CACHE_TTL_MS,
     cacheOpts,
   );
-  if (!cached || typeof cached !== 'object' || cached.version !== 2) {
+  if (!cached || typeof cached !== 'object' || cached.version !== 3) {
     return null;
   }
   if (
@@ -984,7 +1019,7 @@ async function scanFullSessionCache(
       ]);
       if (headHash && midHash && endHash) {
         const entry: FullSessionScanCacheEntry = {
-          version: 2,
+          version: 3,
           harnessId,
           ...(stat.ino > 0 ? { ino: stat.ino } : {}),
           ...(Number.isFinite(stat.mtimeMs) ? { mtimeMs: stat.mtimeMs } : {}),
@@ -1493,10 +1528,10 @@ export async function enrichTranscript(
         }
         compactionReclaimedTokens += compaction.reclaimedTokens;
         prevContextTokens = 0;
-        if (compaction.postTokens !== undefined) {
-          latestContextTokens = compaction.postTokens;
-          latestContextFromCompaction = true;
-        }
+        // Always update `latestContextTokens` on explicit compaction (clearing it to `undefined`
+        // when `postTokens` is omitted) so stale pre-compaction context never persists.
+        latestContextTokens = compaction.postTokens;
+        latestContextFromCompaction = true;
       }
 
       const rawUsage = extractUsage(parsed);
@@ -1574,7 +1609,6 @@ export async function enrichTranscript(
       if (mergedUsage && usage && !isApiError) {
         const stepIn = mergedUsage.inputTokens ?? 0;
         const stepOut = mergedUsage.outputTokens ?? 0;
-        const stepContext = computeUsageStepInputTokens(mergedUsage, status.harness.id);
 
         // Compute incremental token deltas for keyed streaming chunks so repeated
         // records with the same `message.id`/`requestId` never inflate throughput speed.
@@ -1590,24 +1624,40 @@ export async function enrichTranscript(
           });
         }
 
-        if (!isSidechain && !isApiError && stepContext > 0) {
-          latestContextTokens = stepContext;
-          latestContextFromCompaction = false;
+        if (
+          !isSidechain &&
+          !isApiError &&
+          !isTerminalSummaryRecordType(rawType) &&
+          mergedMainUsage
+        ) {
+          const mainStepContext = computeUsageStepInputTokens(mergedMainUsage, status.harness.id);
+          if (mainStepContext > 0) {
+            const baselineContext =
+              prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
+                ? prevContextTokens
+                : latestContextTokens !== undefined &&
+                    latestContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
+                  ? latestContextTokens
+                  : 0;
+            const isTinyGlitch =
+              !isExplicitCompaction &&
+              baselineContext >= MIN_COMPACTION_BASELINE_TOKENS &&
+              mainStepContext / baselineContext < GLITCH_MIN_RETAIN_RATIO;
 
-          // Context-drop compaction heuristic: >40% drop, ignoring <1% glitch/sub-call
-          if (!isExplicitCompaction) {
-            if (prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS) {
-              const retainRatio = stepContext / prevContextTokens;
-              if (retainRatio < GLITCH_MIN_RETAIN_RATIO) {
-                // Ignore tiny <1% glitch without resetting baseline
-              } else if (retainRatio < 1 - COMPACTION_DROP_RATIO) {
-                compactionUnknown += 1;
-                prevContextTokens = stepContext;
-              } else {
-                prevContextTokens = stepContext;
+            if (!isTinyGlitch) {
+              latestContextTokens = mainStepContext;
+              latestContextFromCompaction = false;
+
+              // Context-drop compaction heuristic: >40% drop, ignoring <1% glitch/sub-call
+              if (!isExplicitCompaction) {
+                if (prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS) {
+                  const retainRatio = mainStepContext / prevContextTokens;
+                  if (retainRatio < 1 - COMPACTION_DROP_RATIO) {
+                    compactionUnknown += 1;
+                  }
+                }
+                prevContextTokens = mainStepContext;
               }
-            } else {
-              prevContextTokens = stepContext;
             }
           }
         }
@@ -1735,10 +1785,19 @@ export async function enrichTranscript(
         observedCacheTtlSeconds === undefined) ||
         lastCacheAnchorMs === undefined);
 
+    const maxGlitchTokens = Math.max(
+      MIN_COMPACTION_BASELINE_TOKENS,
+      Math.round((status.contextWindow?.maxTokens ?? 0) * GLITCH_MIN_RETAIN_RATIO),
+    );
+    const wantFullSessionContext =
+      status.contextWindow?.usedTokens === undefined &&
+      !latestContextFromCompaction &&
+      (latestContextTokens === undefined || latestContextTokens < maxGlitchTokens);
+
     if (
       tailOffset > 0 &&
       stat.size <= maxSessionScanBytes &&
-      (wantFullSessionCache || wantFullSessionTtl)
+      (wantFullSessionCache || wantFullSessionTtl || wantFullSessionContext)
     ) {
       const fullTotals = await scanFullSessionCache(handle, resolvedPath, stat, status.harness.id, {
         cacheDir: options?.cacheDir,
@@ -1764,10 +1823,7 @@ export async function enrichTranscript(
         ) {
           lastCacheAnchorMs = fullTotals.lastCacheAnchorMs;
         }
-        if (
-          fullTotals.latestContextTokens !== undefined &&
-          (latestContextTokens === undefined || !latestContextFromCompaction)
-        ) {
+        if (fullTotals.latestContextTokens !== undefined && !latestContextFromCompaction) {
           latestContextTokens = fullTotals.latestContextTokens;
         }
       }
@@ -1971,30 +2027,33 @@ export async function enrichTranscript(
 
     let nextContextWindow = status.contextWindow;
     if (latestContextTokens !== undefined && status.contextWindow?.usedTokens === undefined) {
-      const maxTokens = status.contextWindow?.maxTokens;
-      const usedPercent =
-        status.contextWindow?.usedPercent ??
-        (maxTokens && maxTokens > 0
-          ? Math.round((latestContextTokens / maxTokens) * 1000) / 10
-          : undefined);
-      const remainingPercent =
-        status.contextWindow?.remainingPercent ??
-        (usedPercent !== undefined
-          ? Math.min(100, Math.max(0, Math.round((100 - usedPercent) * 10) / 10))
-          : undefined);
-      const usablePercent =
-        status.contextWindow?.usablePercent ??
-        (usedPercent !== undefined
-          ? Math.min(100, Math.max(0, Math.round((usedPercent / 80) * 1000) / 10))
-          : undefined);
-
-      nextContextWindow = {
-        ...status.contextWindow,
+      const existingCw = status.contextWindow;
+      const existingMeta = getContextWindowMeta(existingCw);
+      const staleZeroPct =
+        latestContextTokens > 0 &&
+        existingCw?.usedPercent === 0 &&
+        (existingCw.remainingPercent === undefined ||
+          existingCw.remainingPercent === 0 ||
+          existingCw.remainingPercent === 100);
+      const derivedCw = deriveContextWindow({
         usedTokens: latestContextTokens,
-        usedPercent,
-        remainingPercent,
-        usablePercent,
-      };
+        maxTokens: existingCw?.maxTokens,
+        usedPercent: staleZeroPct ? undefined : existingCw?.usedPercent,
+        remainingPercent: staleZeroPct ? undefined : existingCw?.remainingPercent,
+        usableThreshold: existingMeta?.usableThreshold,
+        autoCompactTokenLimit: existingMeta?.autoCompactTokenLimit,
+      });
+      if (
+        derivedCw &&
+        !staleZeroPct &&
+        existingMeta?.usableThreshold === undefined &&
+        existingMeta?.autoCompactTokenLimit === undefined &&
+        existingCw?.usablePercent !== undefined &&
+        existingCw.usedPercent !== undefined
+      ) {
+        derivedCw.usablePercent = existingCw.usablePercent;
+      }
+      nextContextWindow = derivedCw;
     }
 
     const totalCompactions = compactionAuto + compactionManual + compactionUnknown;

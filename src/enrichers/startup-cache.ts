@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import { detectModelFamily } from '../adapters/shared.js';
+import {
+  deriveContextWindow,
+  detectModelFamily,
+  getContextWindowMeta,
+} from '../adapters/shared.js';
 import type { NormalizedStatusContext, QuotaBucket } from '../core/types.js';
 import { deepEqual } from '../installers/json-editor.js';
 import { readCacheEntry, writeCache } from './cache.js';
@@ -37,10 +41,6 @@ interface StartupCacheRecord {
   /** Per-scope quota cache (prevents AGY cross-model-family or cross-account quota bleed). */
   quotasByScope?: Record<string, CachedQuotaPair>;
   maxTokensByModel?: Record<string, number>;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
 }
 
 function getQuotaScopeKey(status: NormalizedStatusContext): string {
@@ -466,32 +466,33 @@ export async function enrichStartupCache(
       const cachedMaxTokens = lookupCachedMaxTokens(cached.maxTokensByModel, status);
       if (cachedMaxTokens !== undefined) {
         const existingCw = status.contextWindow;
-        const usedTokens = existingCw?.usedTokens;
-        let usedPercent = existingCw?.usedPercent;
-        if (usedPercent === undefined && usedTokens !== undefined && Number.isFinite(usedTokens)) {
-          usedPercent =
-            usedTokens <= 0
-              ? 0
-              : Math.round((Math.max(0, usedTokens) / cachedMaxTokens) * 1000) / 10;
-        }
-        const remainingPercent =
-          existingCw?.remainingPercent ??
-          (usedPercent !== undefined
-            ? clamp(Math.round((100 - usedPercent) * 10) / 10, 0, 100)
-            : undefined);
-        const usablePercent =
-          existingCw?.usablePercent ??
-          (usedPercent !== undefined
-            ? clamp(Math.round((usedPercent / 80) * 1000) / 10, 0, 100)
-            : undefined);
-
-        nextContextWindow = {
-          ...(existingCw ?? {}),
+        const existingMeta = getContextWindowMeta(existingCw);
+        const staleZeroPct =
+          existingCw?.usedTokens !== undefined &&
+          existingCw.usedTokens > 0 &&
+          existingCw.usedPercent === 0 &&
+          (existingCw.remainingPercent === undefined ||
+            existingCw.remainingPercent === 0 ||
+            existingCw.remainingPercent === 100);
+        const derivedCw = deriveContextWindow({
+          usedTokens: existingCw?.usedTokens,
           maxTokens: cachedMaxTokens,
-          ...(usedPercent !== undefined ? { usedPercent } : {}),
-          ...(remainingPercent !== undefined ? { remainingPercent } : {}),
-          ...(usablePercent !== undefined ? { usablePercent } : {}),
-        };
+          usedPercent: staleZeroPct ? undefined : existingCw?.usedPercent,
+          remainingPercent: staleZeroPct ? undefined : existingCw?.remainingPercent,
+          usableThreshold: existingMeta?.usableThreshold,
+          autoCompactTokenLimit: existingMeta?.autoCompactTokenLimit,
+        });
+        if (
+          derivedCw &&
+          !staleZeroPct &&
+          existingMeta?.usableThreshold === undefined &&
+          existingMeta?.autoCompactTokenLimit === undefined &&
+          existingCw?.usablePercent !== undefined &&
+          existingCw.usedPercent !== undefined
+        ) {
+          derivedCw.usablePercent = existingCw.usablePercent;
+        }
+        nextContextWindow = derivedCw;
       }
     }
 

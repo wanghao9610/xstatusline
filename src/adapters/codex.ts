@@ -8,11 +8,13 @@ import { getTerminalWidth } from '../render/width.js';
 import {
   asNonNegNumber,
   asNumber,
+  asPosNumber,
   asString,
   clamp,
   computeInclusiveCacheHitRatio,
   deriveContextWindow,
   extractAnthropicCacheCreationTokens,
+  inferModelContextWindow,
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
@@ -260,20 +262,69 @@ export function parseCodexPayload(
       }
     : undefined;
 
-  // Context window
-  const cwEnv = parseContextWindowOverride(options?.env);
-  const contextWindow = deriveContextWindow({
-    usedTokens: asNumber(usageContextRaw?.used_tokens),
-    maxTokens: asNumber(usageContextRaw?.context_window_size),
-    usedPercent: asNumber(usageContextRaw?.used_percentage),
-    remainingPercent: asNumber(usageContextRaw?.remaining_percentage),
-    overrideMaxTokens: cwEnv.override,
-    fallbackMaxTokens: cwEnv.fallback,
-  });
-
   // Total token breakdown + optional turn-level breakdown (`usage.last` / `usage.last_token_usage` / `usage.current`)
   const totalBucket = parseCodexUsageBucket(usageTotalRaw);
   const turnBucket = parseCodexUsageBucket(usageTurnRaw);
+
+  // Context window: prefer explicit `usage.context.used_tokens` / `context_tokens`, falling back
+  // to single-turn `usage.last` / `usage.last_token_usage` / `usage.current` (`total_tokens -
+  // reasoning_output_tokens`, matching Codex's `TokenUsage::tokens_in_context_window()`, or `input`).
+  const turnOutputDetails =
+    usageTurnRaw && isRecord(usageTurnRaw.output_tokens_details)
+      ? usageTurnRaw.output_tokens_details
+      : undefined;
+  const turnCompletionDetails =
+    usageTurnRaw && isRecord(usageTurnRaw.completion_tokens_details)
+      ? usageTurnRaw.completion_tokens_details
+      : undefined;
+  const turnTotalTokens = asNonNegNumber(usageTurnRaw?.total_tokens);
+  const turnReasoningOutput =
+    asNonNegNumber(usageTurnRaw?.reasoning_output_tokens) ??
+    asNonNegNumber(turnOutputDetails?.reasoning_tokens) ??
+    asNonNegNumber(turnCompletionDetails?.reasoning_tokens) ??
+    0;
+  const lastUsageIncludesReasoning =
+    usageRaw?.last_usage_includes_reasoning === true || usageTurnRaw?.includes_reasoning === true;
+  const derivedTurnUsedTokens =
+    turnTotalTokens !== undefined
+      ? Math.max(
+          turnBucket.input ?? 0,
+          lastUsageIncludesReasoning
+            ? turnTotalTokens
+            : Math.max(0, turnTotalTokens - turnReasoningOutput),
+        )
+      : turnBucket.input;
+  const explicitContextTokens =
+    asNonNegNumber(usageContextRaw?.used_tokens) ?? asNonNegNumber(usageContextRaw?.context_tokens);
+  const payloadMaxTokens =
+    asPosNumber(usageContextRaw?.context_window_size) ??
+    asPosNumber(usageContextRaw?.model_context_window) ??
+    asPosNumber(usageContextRaw?.max_tokens) ??
+    asPosNumber(usageRaw?.model_context_window) ??
+    asPosNumber(usageRaw?.context_window_size);
+  const cwEnv = parseContextWindowOverride(options?.env);
+  const modelContextHint =
+    inferModelContextWindow(asString(modelRaw?.id)) ??
+    inferModelContextWindow(asString(modelRaw?.display_name));
+  const autoCompactLimit =
+    asPosNumber(usageContextRaw?.auto_compact_token_limit) ??
+    asPosNumber(usageContextRaw?.model_auto_compact_token_limit) ??
+    asPosNumber(usageRaw?.auto_compact_token_limit) ??
+    asPosNumber(usageRaw?.model_auto_compact_token_limit) ??
+    asPosNumber(configRaw?.model_auto_compact_token_limit);
+
+  const contextWindow = deriveContextWindow({
+    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    maxTokens: payloadMaxTokens,
+    usedPercent: asNumber(usageContextRaw?.used_percentage),
+    remainingPercent: asNumber(usageContextRaw?.remaining_percentage),
+    usableThreshold: asPosNumber(usageContextRaw?.auto_compact_threshold_percent),
+    autoCompactTokenLimit: autoCompactLimit,
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
+    usedTokensFromCurrentUsage:
+      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+  });
   const hasSessionCache =
     totalBucket.cachedRead !== undefined || totalBucket.cachedWrite !== undefined;
   const hasTurnCache = turnBucket.cachedRead !== undefined || turnBucket.cachedWrite !== undefined;

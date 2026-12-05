@@ -775,4 +775,90 @@ describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', ()
     expect(alice20m.quotas?.weekly).toBeUndefined();
     expect(alice20m.contextWindow?.maxTokens).toBe(200_000);
   });
+
+  it('derives missing usedTokens from percentages, clears stale 0% when usedTokens > 0, and preserves usableThreshold on maxTokens hydration', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    // Seed 200k maxTokens for model
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+        contextWindow: { maxTokens: 200_000 },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    // 1. Hydrating maxTokens when only usedPercent is present derives usedTokens
+    const pctOnly = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+        contextWindow: { usedPercent: 35 },
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    expect(pctOnly.contextWindow?.maxTokens).toBe(200_000);
+    expect(pctOnly.contextWindow?.usedTokens).toBe(70_000);
+    expect(pctOnly.contextWindow?.remainingPercent).toBe(65);
+
+    // 2. Hydrating maxTokens clears stale Turn-0 `usedPercent: 0` when `usedTokens > 0`
+    const staleZero = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+        contextWindow: { usedTokens: 80_000, usedPercent: 0, remainingPercent: 100 },
+      }),
+      { cacheDir, now: NOW + 6_000 },
+    );
+    expect(staleZero.contextWindow?.maxTokens).toBe(200_000);
+    expect(staleZero.contextWindow?.usedPercent).toBe(40);
+    expect(staleZero.contextWindow?.remainingPercent).toBe(60);
+    expect(staleZero.contextWindow?.usablePercent).toBe(50);
+
+    // 3. Hydrating maxTokens preserves explicit usableThreshold metadata (e.g. 90% from adapter)
+    const { deriveContextWindow, getContextWindowMeta } = await import('../src/adapters/shared.js');
+    const cwWithMeta = deriveContextWindow({ usedTokens: 90_000, usableThreshold: 90 });
+    const withCustomThreshold = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+        contextWindow: cwWithMeta,
+      }),
+      { cacheDir, now: NOW + 7_000 },
+    );
+    expect(withCustomThreshold.contextWindow?.usedPercent).toBe(45);
+    expect(withCustomThreshold.contextWindow?.usablePercent).toBe(50);
+    expect(getContextWindowMeta(withCustomThreshold.contextWindow)?.usableThreshold).toBe(90);
+
+    // 4. Hydrating maxTokens on Codex resolves deferred `autoCompactTokenLimit` into usableThreshold
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'codex', displayName: 'Codex' },
+        model: { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+        contextWindow: { maxTokens: 200_000 },
+      }),
+      { cacheDir, now: NOW + 8_000 },
+    );
+    const deferredCodexCw = deriveContextWindow({
+      usedTokens: 90_000,
+      usedPercent: 45,
+      autoCompactTokenLimit: 180_000,
+    });
+    // Before maxTokens hydration, usablePercent fell back to 80% (45 / 80 * 100 = 56.3)
+    expect(deferredCodexCw?.usablePercent).toBe(56.3);
+    const hydratedDeferredCodex = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'codex', displayName: 'Codex' },
+        model: { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+        contextWindow: deferredCodexCw,
+      }),
+      { cacheDir, now: NOW + 9_000 },
+    );
+    expect(hydratedDeferredCodex.contextWindow?.maxTokens).toBe(200_000);
+    expect(hydratedDeferredCodex.contextWindow?.usedPercent).toBe(45);
+    // After maxTokens hydration: 180k / 200k = 90% threshold -> 45 / 90 * 100 = 50% (NOT stale 56.3%)
+    expect(hydratedDeferredCodex.contextWindow?.usablePercent).toBe(50);
+    expect(getContextWindowMeta(hydratedDeferredCodex.contextWindow)?.usableThreshold).toBe(90);
+  });
 });

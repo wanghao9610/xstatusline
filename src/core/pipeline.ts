@@ -7,9 +7,10 @@ import {
 import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { parsePayload } from '../adapters/registry.js';
+import { getContextWindowMeta } from '../adapters/shared.js';
 import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
-import { enrichClaudeSettings, readClaudeLocalAccountEmail } from '../enrichers/claude-settings.js';
+import { enrichClaudeSettings, readClaudeLocalGlobalConfig } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
@@ -344,16 +345,18 @@ export async function runPipeline(
     const needClaudeSettings =
       status.harness.id === 'claude' && hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES);
     const claudeSettingsOpts = options?.env ? { env: options.env } : undefined;
-    // Resolve local Claude account email before `enrichStartupCache` so startup-cache
-    // lookups and writes use the email-scoped key (`enrichClaudeSettings` still runs after
-    // `enrichTranscript` and `enrichStartupCache` so `contextWindow.usablePercent` uses
-    // hydrated totals/maxTokens).
+    // Resolve local Claude `.claude.json` once before `enrichStartupCache` so startup-cache
+    // lookups and writes use the email-scoped key and `enrichClaudeSettings` never re-reads
+    // `.claude.json` (`enrichClaudeSettings` still runs after `enrichTranscript` and
+    // `enrichStartupCache` so `contextWindow.usablePercent` uses hydrated totals/maxTokens).
+    let legacyAutoCompactEnabled: boolean | null | undefined;
     if (needClaudeSettings && !status.harness.accountEmail) {
-      const localEmail = readClaudeLocalAccountEmail(claudeSettingsOpts);
-      if (localEmail) {
+      const localGlobal = readClaudeLocalGlobalConfig(claudeSettingsOpts);
+      legacyAutoCompactEnabled = localGlobal.autoCompactEnabled ?? null;
+      if (localGlobal.accountEmail) {
         status = {
           ...status,
-          harness: { ...status.harness, accountEmail: localEmail },
+          harness: { ...status.harness, accountEmail: localGlobal.accountEmail },
         };
       }
     }
@@ -453,8 +456,16 @@ export async function runPipeline(
 
     status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });
 
-    if (needClaudeSettings) {
-      status = enrichClaudeSettings(status, { ...claudeSettingsOpts, skipAccountEmail: true });
+    const needClaudeSyntheticContextFix =
+      status.harness.id === 'claude' &&
+      activeWidgets.has('context-length') &&
+      getContextWindowMeta(status.contextWindow)?.usedTokensSynthetic === true;
+    if (needClaudeSettings || needClaudeSyntheticContextFix) {
+      status = enrichClaudeSettings(status, {
+        ...claudeSettingsOpts,
+        skipAccountEmail: true,
+        ...(legacyAutoCompactEnabled !== undefined ? { legacyAutoCompactEnabled } : {}),
+      });
     }
 
     if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {

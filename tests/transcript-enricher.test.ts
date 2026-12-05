@@ -2361,5 +2361,317 @@ describe('Transcript Enricher Phase 2', () => {
         fs.readdirSync(grokSkipCacheDir).some((f) => f.startsWith('transcript-session-cache-')),
       ).toBe(false);
     });
+
+    it('preserves usableThreshold, ignores summary/glitch context pollution, clears post-compaction context, and recovers AGY Turn-0 context', async () => {
+      const dir = createTempDir('xsl-tr-ctx-audit-');
+      const t0 = 1_796_600_000_000;
+
+      // 1. Grok custom auto_compact_threshold_percent (85) is preserved when transcript fills usedTokens
+      const grokPath = path.join(dir, 'grok-thr85.jsonl');
+      writeJsonl(grokPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'g-1',
+            role: 'assistant',
+            usage: { input_tokens: 22_400, cache_read_input_tokens: 80_000, output_tokens: 500 },
+          },
+        },
+      ]);
+      const grokParsed = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: grokPath,
+        context_window: {
+          context_window_size: 256_000,
+          auto_compact_threshold_percent: 85,
+        },
+      });
+      const grokEnriched = await enrichTranscript(grokParsed, { now: t0 + 2_000 });
+      expect(grokEnriched.contextWindow?.usedTokens).toBe(102_400);
+      expect(grokEnriched.contextWindow?.usedPercent).toBe(40);
+      expect(grokEnriched.contextWindow?.remainingPercent).toBe(60);
+      // 40 / 85 * 100 = 47.1 (NOT 50 from hardcoded / 80)
+      expect(grokEnriched.contextWindow?.usablePercent).toBe(47.1);
+
+      // 2. Terminal summary record (`type: 'result'` / `'end'`) does NOT pollute contextWindow.usedTokens
+      const summaryOnlyPath = path.join(dir, 'summary-only.jsonl');
+      writeJsonl(summaryOnlyPath, [
+        {
+          type: 'user',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'run task' },
+        },
+        {
+          type: 'result',
+          timestamp: new Date(t0 + 5_000).toISOString(),
+          usage: { input_tokens: 500_000, output_tokens: 12_000 },
+        },
+      ]);
+      const claudeSummary = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: summaryOnlyPath,
+        context_window: { context_window_size: 200_000 },
+      });
+      const enrichedSummary = await enrichTranscript(claudeSummary, { now: t0 + 6_000 });
+      expect(enrichedSummary.tokens?.input).toBe(500_000);
+      expect(enrichedSummary.contextWindow?.usedTokens).toBeUndefined();
+
+      // 3. Tiny <1% side-call glitch at end of transcript does NOT overwrite latestContextTokens
+      //    (both small tail scan AND >128KB full-session scan)
+      const glitchPath = path.join(dir, 'glitch-tail.jsonl');
+      writeJsonl(glitchPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'main-1',
+            role: 'assistant',
+            usage: { input_tokens: 10_000, cache_read_input_tokens: 140_000, output_tokens: 400 },
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 2_000).toISOString(),
+          message: {
+            id: 'tiny-sidecall',
+            role: 'assistant',
+            usage: { input_tokens: 400, output_tokens: 20 },
+          },
+        },
+      ]);
+      const glitchStatus = claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: glitchPath,
+        context_window: { context_window_size: 200_000 },
+      });
+      const enrichedGlitch = await enrichTranscript(glitchStatus, { now: t0 + 3_000 });
+      expect(enrichedGlitch.contextWindow?.usedTokens).toBe(150_000);
+      expect(enrichedGlitch.contextWindow?.usedPercent).toBe(75);
+
+      const largeGlitchPath = path.join(dir, 'glitch-large.jsonl');
+      const pad = 'x'.repeat(2_000);
+      const largeGlitchRows: unknown[] = [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'lg-main-1',
+            role: 'assistant',
+            usage: { input_tokens: 20_000, cache_read_input_tokens: 130_000, output_tokens: 300 },
+          },
+        },
+      ];
+      for (let i = 0; i < 80; i++) {
+        largeGlitchRows.push({
+          type: 'user',
+          timestamp: new Date(t0 + 2_000 + i * 10).toISOString(),
+          message: { role: 'user', content: pad },
+        });
+      }
+      largeGlitchRows.push({
+        type: 'assistant',
+        timestamp: new Date(t0 + 5_000).toISOString(),
+        message: {
+          id: 'lg-tiny',
+          role: 'assistant',
+          usage: { input_tokens: 500, output_tokens: 10 },
+        },
+      });
+      writeJsonl(largeGlitchPath, largeGlitchRows);
+      const largeGlitchCache = createTempDir('xsl-lg-glitch-cache-');
+      const enrichedLargeGlitch = await enrichTranscript(
+        claudeAdapter.parse({
+          cwd: dir,
+          transcript_path: largeGlitchPath,
+          context_window: { context_window_size: 200_000 },
+        }),
+        { needSessionCache: true, cacheDir: largeGlitchCache, now: t0 + 6_000 },
+      );
+      expect(enrichedLargeGlitch.contextWindow?.usedTokens).toBe(150_000);
+
+      // 4. Explicit compact_boundary WITHOUT postTokens clears stale pre-compaction context
+      //    (both in small tail and >128KB transcripts so fullTotals does not resurrect pre-compaction)
+      const compactNoPostPath = path.join(dir, 'compact-no-post.jsonl');
+      writeJsonl(compactNoPostPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'pre-cmp-1',
+            role: 'assistant',
+            usage: { input_tokens: 160_000, output_tokens: 500 },
+          },
+        },
+        ...Array.from({ length: 75 }, (_, i) => ({
+          type: 'user',
+          timestamp: new Date(t0 + 2_000 + i * 10).toISOString(),
+          message: { role: 'user', content: pad },
+        })),
+        {
+          type: 'system',
+          subtype: 'compact_boundary',
+          timestamp: new Date(t0 + 5_000).toISOString(),
+          compactMetadata: { trigger: 'auto', preTokens: 160_000 },
+        },
+      ]);
+      const compactCache = createTempDir('xsl-compact-clear-cache-');
+      const enrichedCompact = await enrichTranscript(
+        claudeAdapter.parse({
+          cwd: dir,
+          transcript_path: compactNoPostPath,
+          context_window: { context_window_size: 200_000 },
+        }),
+        { needSessionCache: true, cacheDir: compactCache, now: t0 + 6_000 },
+      );
+      expect(enrichedCompact.contextWindow?.usedTokens).toBeUndefined();
+
+      // 5. Resumed AGY Turn-0 (0% used, 0% remaining OR 0% used, 100% remaining with no usedTokens)
+      //    recovers context tokens from transcript and recomputes non-zero percentages
+      const agyResumedPath = path.join(dir, 'agy-resumed.jsonl');
+      writeJsonl(agyResumedPath, [
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 5,
+          created_at: new Date(t0 + 1_000).toISOString(),
+          usage: { input_tokens: 10_000, cache_read_tokens: 190_000, output_tokens: 500 },
+        },
+      ]);
+      const agyTurn0 = parseAgyPayload({
+        product: 'Antigravity',
+        cwd: dir,
+        transcript_path: agyResumedPath,
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5 (1M) (Max)' },
+        context_window: {
+          context_window_size: 0,
+          used_percentage: 0,
+          remaining_percentage: 0,
+          current_usage: null,
+        },
+      });
+      const agyEnriched = await enrichTranscript(agyTurn0, { now: t0 + 2_000 });
+      expect(agyEnriched.contextWindow?.usedTokens).toBe(200_000);
+      expect(agyEnriched.contextWindow?.maxTokens).toBe(1_000_000);
+      expect(agyEnriched.contextWindow?.usedPercent).toBe(20);
+      expect(agyEnriched.contextWindow?.remainingPercent).toBe(80);
+      expect(agyEnriched.contextWindow?.usablePercent).toBe(25);
+
+      // 6. Resumed AGY Turn-0 with Go 0/0 floats AND all-zero current_usage also recovers from transcript
+      const agyTurn0ZeroUsage = parseAgyPayload({
+        product: 'Antigravity',
+        cwd: dir,
+        transcript_path: agyResumedPath,
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5 (1M) (Max)' },
+        context_window: {
+          context_window_size: 1_000_000,
+          used_percentage: 0,
+          remaining_percentage: 0,
+          current_usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      });
+      const agyZeroUsageEnriched = await enrichTranscript(agyTurn0ZeroUsage, { now: t0 + 2_500 });
+      expect(agyZeroUsageEnriched.contextWindow?.usedTokens).toBe(200_000);
+      expect(agyZeroUsageEnriched.contextWindow?.usedPercent).toBe(20);
+
+      // 7. Large (>128KB) transcript ending in <1% glitch recovers baseline even when tokens &
+      //    promptCache are already populated (e.g. Grok payload omitting context_tokens)
+      const grokGlitchCache = createTempDir('xsl-grok-glitch-cache-');
+      const grokWithSessionUsage = grokAdapter.parse({
+        trigger: 'state',
+        cwd: dir,
+        transcript_path: largeGlitchPath,
+        context_window: {
+          context_window_size: 200_000,
+          session_input_tokens: 150_500,
+          session_output_tokens: 310,
+          session_usage: {
+            input_tokens: 20_500,
+            output_tokens: 310,
+            cache_read_input_tokens: 130_000,
+          },
+          auto_compact_threshold_percent: 85,
+        },
+      });
+      const grokGlitchEnriched = await enrichTranscript(grokWithSessionUsage, {
+        cacheDir: grokGlitchCache,
+        now: t0 + 7_000,
+      });
+      expect(grokGlitchEnriched.contextWindow?.usedTokens).toBe(150_000);
+      expect(grokGlitchEnriched.contextWindow?.usedPercent).toBe(75);
+      expect(grokGlitchEnriched.contextWindow?.usablePercent).toBe(88.2);
+
+      // 8. Incremental >128KB cache v3 resumption clears latestContextTokens across appends when
+      //    compact_boundary (without postTokens) is pushed BEFORE the 128KB tail
+      const incrPath = path.join(dir, 'incr-compact-before-tail.jsonl');
+      const incrCache = createTempDir('xsl-incr-compact-cache-');
+      const step1Rows: unknown[] = [
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 1_000).toISOString(),
+          message: {
+            id: 'incr-1',
+            role: 'assistant',
+            usage: { input_tokens: 150_000, output_tokens: 300 },
+          },
+        },
+        ...Array.from({ length: 75 }, (_, i) => ({
+          type: 'user',
+          timestamp: new Date(t0 + 2_000 + i * 10).toISOString(),
+          message: { role: 'user', content: pad },
+        })),
+      ];
+      writeJsonl(incrPath, step1Rows);
+      const parseIncrStatus = () =>
+        claudeAdapter.parse({
+          cwd: dir,
+          transcript_path: incrPath,
+          context_window: { context_window_size: 200_000 },
+        });
+      const pass1 = await enrichTranscript(parseIncrStatus(), {
+        cacheDir: incrCache,
+        now: t0 + 10_000,
+      });
+      expect(pass1.contextWindow?.usedTokens).toBe(150_000);
+
+      // Append compact_boundary without postTokens -> cache updates to cleared latestContextTokens
+      fs.appendFileSync(
+        incrPath,
+        `${JSON.stringify({
+          type: 'system',
+          subtype: 'compact_boundary',
+          timestamp: new Date(t0 + 11_000).toISOString(),
+          compactMetadata: { trigger: 'auto', preTokens: 150_000 },
+        })}\n`,
+        'utf8',
+      );
+      const pass2 = await enrichTranscript(parseIncrStatus(), {
+        cacheDir: incrCache,
+        now: t0 + 12_000,
+      });
+      expect(pass2.contextWindow?.usedTokens).toBeUndefined();
+
+      // Append >128KB of non-usage padding so compact_boundary now sits BEFORE the 128KB tail
+      const extraPadding = Array.from(
+        { length: 75 },
+        (_, i) =>
+          `${JSON.stringify({
+            type: 'user',
+            timestamp: new Date(t0 + 13_000 + i * 10).toISOString(),
+            message: { role: 'user', content: pad },
+          })}\n`,
+      ).join('');
+      fs.appendFileSync(incrPath, extraPadding, 'utf8');
+      const pass3 = await enrichTranscript(parseIncrStatus(), {
+        cacheDir: incrCache,
+        now: t0 + 15_000,
+      });
+      expect(pass3.contextWindow?.usedTokens).toBeUndefined();
+    });
   });
 });

@@ -17,6 +17,8 @@ import {
   parsePayload,
 } from '../src/adapters/registry.js';
 import {
+  deriveContextWindow,
+  getContextWindowMeta,
   getTokenCacheSemantics,
   inferModelContextWindow,
   parseContextWindowOverride,
@@ -2882,5 +2884,473 @@ describe('Enrichers (cache, git, transcript)', () => {
       },
     });
     expect(getTokenCacheSemantics(agyNegTotalWithGeminiTurn.tokens)?.inputIncludesCache).toBe(true);
+  });
+
+  it('derives accurate context windows across all harnesses, edge values, overrides, and model hints', () => {
+    // 1. Shared deriveContextWindow invariants
+    // Simultaneous 0% used + 0% remaining (Go zero-value floats) are treated as unset
+    expect(
+      deriveContextWindow({
+        usedPercent: 0,
+        remainingPercent: 0,
+        maxTokens: 0,
+      }),
+    ).toBeUndefined();
+    const goZeroWithFallback = deriveContextWindow({
+      usedPercent: 0,
+      remainingPercent: 0,
+      fallbackMaxTokens: 1_000_000,
+    });
+    expect(goZeroWithFallback).toEqual({
+      usedTokens: undefined,
+      maxTokens: 1_000_000,
+      usedPercent: undefined,
+      remainingPercent: undefined,
+      usablePercent: undefined,
+    });
+
+    // Legitimate empty Turn-0 (0% used, 100% remaining) is preserved
+    expect(
+      deriveContextWindow({
+        usedTokens: 0,
+        maxTokens: 200_000,
+        usedPercent: 0,
+        remainingPercent: 100,
+      }),
+    ).toEqual({
+      usedTokens: 0,
+      maxTokens: 200_000,
+      usedPercent: 0,
+      remainingPercent: 100,
+      usablePercent: 0,
+    });
+
+    // Negative/invalid numbers are rejected; negative remainingPercent clamps to 0 only when used >= 100
+    expect(
+      deriveContextWindow({
+        usedTokens: -50,
+        usedPercent: -10,
+        remainingPercent: 75,
+        maxTokens: 200_000,
+        usableThreshold: 150,
+      }),
+    ).toEqual({
+      usedTokens: 50_000,
+      maxTokens: 200_000,
+      usedPercent: 25,
+      remainingPercent: 75,
+      usablePercent: 31.3,
+    });
+    expect(
+      deriveContextWindow({
+        usedPercent: 105,
+        remainingPercent: -5,
+        maxTokens: 200_000,
+      }),
+    ).toEqual({
+      usedTokens: 210_000,
+      maxTokens: 200_000,
+      usedPercent: 105,
+      remainingPercent: 0,
+      usablePercent: 100,
+    });
+
+    // Host remainingPercent takes precedence over usedTokens/maxTokens so used + remaining === 100
+    expect(
+      deriveContextWindow({
+        usedTokens: 40_000,
+        maxTokens: 200_000,
+        remainingPercent: 88,
+      }),
+    ).toEqual({
+      usedTokens: 40_000,
+      maxTokens: 200_000,
+      usedPercent: 12,
+      remainingPercent: 88,
+      usablePercent: 15,
+    });
+
+    // overrideMaxTokens recovers usedTokens from payloadMaxTokens when usedTokens is omitted
+    expect(
+      deriveContextWindow({
+        maxTokens: 200_000,
+        usedPercent: 40,
+        overrideMaxTokens: 1_000_000,
+      }),
+    ).toEqual({
+      usedTokens: 80_000,
+      maxTokens: 1_000_000,
+      usedPercent: 8,
+      remainingPercent: 92,
+      usablePercent: 10,
+    });
+    expect(
+      deriveContextWindow({
+        maxTokens: 200_000,
+        remainingPercent: 60,
+        overrideMaxTokens: 1_000_000,
+      }),
+    ).toEqual({
+      usedTokens: 80_000,
+      maxTokens: 1_000_000,
+      usedPercent: 8,
+      remainingPercent: 92,
+      usablePercent: 10,
+    });
+
+    // Case-insensitive inferModelContextWindow handles uppercase Context/CTX and multi-paren names
+    expect(inferModelContextWindow('Claude Opus 4.6 (1M Context)')).toBe(1_000_000);
+    expect(inferModelContextWindow('Custom Model [200K CTX]')).toBe(200_000);
+    expect(inferModelContextWindow('Claude Opus 5.5 (1M) (Max)')).toBe(1_000_000);
+
+    // 2. Claude: used_tokens/context_tokens fallback, zero-filled current_usage + positive %, usableThreshold meta
+    const claudeExplicitTokens = claudeAdapter.parse({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 60_000,
+        auto_compact_threshold_percent: 85,
+      },
+    });
+    expect(claudeExplicitTokens.contextWindow).toEqual({
+      usedTokens: 60_000,
+      maxTokens: 200_000,
+      usedPercent: 30,
+      remainingPercent: 70,
+      usablePercent: 35.3,
+    });
+    expect(getContextWindowMeta(claudeExplicitTokens.contextWindow)?.usableThreshold).toBe(85);
+
+    const claudeZeroCurrentPositivePct = claudeAdapter.parse({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        context_window_size: 200_000,
+        used_percentage: 25,
+        current_usage: {
+          input_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    });
+    expect(claudeZeroCurrentPositivePct.contextWindow?.usedTokens).toBe(50_000);
+    expect(claudeZeroCurrentPositivePct.contextWindow?.usedPercent).toBe(25);
+
+    // 3. AGY: Turn-0 Go zero-value floats + model display_name (1M) hint + zero current_usage guard
+    const agyTurn0GoZero = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5 (1M) (Max)' },
+      context_window: {
+        context_window_size: 0,
+        used_percentage: 0,
+        remaining_percentage: 0,
+        current_usage: null,
+      },
+    });
+    expect(agyTurn0GoZero.contextWindow).toEqual({
+      usedTokens: undefined,
+      maxTokens: 1_000_000,
+      usedPercent: undefined,
+      remainingPercent: undefined,
+      usablePercent: undefined,
+    });
+
+    const agyZeroCurrentPositivePct = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        used_percentage: 30,
+        current_usage: { input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    });
+    expect(agyZeroCurrentPositivePct.contextWindow?.usedTokens).toBe(60_000);
+
+    // 4. Grok: current_usage & used_tokens fallback, never cumulative session_usage, max_tokens/model hint, usableThreshold meta
+    const grokCurrentFallback = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      model: { id: 'grok-4 (256K Context)' },
+      context_window: {
+        context_window_size: 0,
+        auto_compact_threshold_percent: 85,
+        session_input_tokens: 500_000,
+        current_usage: {
+          input_tokens: 20_000,
+          cache_read_input_tokens: 44_000,
+          output_tokens: 500,
+        },
+      },
+    });
+    expect(grokCurrentFallback.contextWindow).toEqual({
+      usedTokens: 64_000,
+      maxTokens: 256_000,
+      usedPercent: 25,
+      remainingPercent: 75,
+      usablePercent: 29.4,
+    });
+    expect(getContextWindowMeta(grokCurrentFallback.contextWindow)?.usableThreshold).toBe(85);
+
+    // Grok session-only usage NEVER leaks cumulative tokens into contextWindow.usedTokens
+    const grokSessionOnly = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 256_000,
+        session_input_tokens: 900_000,
+        session_usage: {
+          input_tokens: 200_000,
+          cache_read_input_tokens: 700_000,
+        },
+      },
+    });
+    expect(grokSessionOnly.contextWindow?.usedTokens).toBeUndefined();
+    expect(grokSessionOnly.contextWindow?.usedPercent).toBeUndefined();
+
+    // 5. Codex: rollout last_token_usage (total_tokens - reasoning_output_tokens), model_context_window,
+    //    auto_compact_token_limit, remaining_percentage consistency, and 0 fallthrough
+    const codexRollout = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_ctx_rollout',
+        workspace: { cwd: '/repo' },
+        model: { id: 'gpt-5.4' },
+        usage: {
+          context: {
+            context_window_size: 0,
+            auto_compact_threshold_percent: 150, // invalid -> falls through to auto_compact_token_limit
+          },
+          model_context_window: 272_000,
+          auto_compact_token_limit: 217_600, // 80% of 272k
+          last_token_usage: {
+            input_tokens: 50_000,
+            cached_input_tokens: 30_000,
+            output_tokens: 4_400,
+            reasoning_output_tokens: 1_400,
+            total_tokens: 54_400, // tokens_in_context_window = 54_400 - 1_400 = 53_000
+          },
+        },
+      },
+    });
+    expect(codexRollout.contextWindow?.usedTokens).toBe(53_000);
+    expect(codexRollout.contextWindow?.maxTokens).toBe(272_000);
+    expect(codexRollout.contextWindow?.usedPercent).toBe(19.5);
+    expect(codexRollout.contextWindow?.remainingPercent).toBe(80.5);
+    expect(getContextWindowMeta(codexRollout.contextWindow)?.usableThreshold).toBe(80);
+
+    const codexRemainingOnly = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_ctx_rem',
+        workspace: { cwd: '/repo' },
+        usage: {
+          context: {
+            context_window_size: 272_000,
+            used_tokens: 50_000,
+            remaining_percentage: 85, // baseline-adjusted by Codex TUI
+          },
+        },
+      },
+    });
+    expect(codexRemainingOnly.contextWindow?.usedPercent).toBe(15);
+    expect(codexRemainingOnly.contextWindow?.remainingPercent).toBe(85);
+
+    // 6. Generic: env override, model context hint, model_context_window, auto_compact_threshold_percent
+    const genericWithOverride = genericAdapter.parse(
+      {
+        cwd: '/work',
+        model: { id: 'custom-model (128K Context)' },
+        context_window: {
+          context_window_size: 0,
+          used_tokens: 50_000,
+          auto_compact_threshold_percent: 90,
+        },
+      },
+      { env: { XSTATUSLINE_CONTEXT_WINDOW_SIZE: '250k' } },
+    );
+    expect(genericWithOverride.contextWindow).toEqual({
+      usedTokens: 50_000,
+      maxTokens: 250_000,
+      usedPercent: 20,
+      remainingPercent: 80,
+      usablePercent: 22.2,
+    });
+    expect(getContextWindowMeta(genericWithOverride.contextWindow)?.usableThreshold).toBe(90);
+
+    const genericModelHint = genericAdapter.parse(
+      {
+        cwd: '/work',
+        model: 'custom-model (128K Context)',
+        context_window: {
+          context_window_size: 0,
+          used_tokens: 32_000,
+        },
+      },
+      { env: {} },
+    );
+    expect(genericModelHint.contextWindow?.maxTokens).toBe(128_000);
+    expect(genericModelHint.contextWindow?.usedPercent).toBe(25);
+
+    // 7. Regression checks: overrideMaxTokens + all-zero current_usage, Go 0/0 + zero current_usage,
+    //    single-side zero-value contradictions, model window phrases, Claude explicit used_tokens over
+    //    all-zero current_usage, Grok totalProvesInclusive, Codex last_usage_includes_reasoning & deferred token limit
+    expect(
+      deriveContextWindow({
+        usedTokens: 0,
+        usedTokensFromCurrentUsage: true,
+        maxTokens: 200_000,
+        usedPercent: 40,
+        remainingPercent: 60,
+        overrideMaxTokens: 1_000_000,
+      }),
+    ).toEqual({
+      usedTokens: 80_000,
+      maxTokens: 1_000_000,
+      usedPercent: 8,
+      remainingPercent: 92,
+      usablePercent: 10,
+    });
+
+    // Go 0/0 floats + all-zero current_usage clears usedTokens to undefined for transcript recovery
+    expect(
+      deriveContextWindow({
+        usedTokens: 0,
+        usedTokensFromCurrentUsage: true,
+        maxTokens: 1_000_000,
+        usedPercent: 0,
+        remainingPercent: 0,
+      }),
+    ).toEqual({
+      usedTokens: undefined,
+      maxTokens: 1_000_000,
+      usedPercent: undefined,
+      remainingPercent: undefined,
+      usablePercent: undefined,
+    });
+
+    // Single-side zero-value contradictions derive missing sibling while preserving valid 99.6/0
+    expect(
+      deriveContextWindow({
+        usedTokens: 84_000,
+        maxTokens: 200_000,
+        usedPercent: 42,
+        remainingPercent: 0,
+      }),
+    ).toEqual({
+      usedTokens: 84_000,
+      maxTokens: 200_000,
+      usedPercent: 42,
+      remainingPercent: 58,
+      usablePercent: 52.5,
+    });
+    expect(
+      deriveContextWindow({
+        usedTokens: 84_000,
+        maxTokens: 200_000,
+        usedPercent: 0,
+        remainingPercent: 58,
+      }),
+    ).toEqual({
+      usedTokens: 84_000,
+      maxTokens: 200_000,
+      usedPercent: 42,
+      remainingPercent: 58,
+      usablePercent: 52.5,
+    });
+    expect(
+      deriveContextWindow({
+        maxTokens: 200_000,
+        usedPercent: 99.6,
+        remainingPercent: 0,
+      }),
+    ).toEqual({
+      usedTokens: 199_200,
+      maxTokens: 200_000,
+      usedPercent: 99.6,
+      remainingPercent: 0,
+      usablePercent: 100,
+    });
+
+    expect(inferModelContextWindow('Claude Opus 4.6 (1M context window)')).toBe(1_000_000);
+    expect(inferModelContextWindow('Custom Model (200k window)')).toBe(200_000);
+    expect(inferModelContextWindow('Custom Model [1M ctx window]')).toBe(1_000_000);
+
+    // Claude all-zero current_usage alongside explicit positive used_tokens preserves used_tokens
+    const claudeExplicitOverZeroCurrent = claudeAdapter.parse({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 60_000,
+        current_usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    });
+    expect(claudeExplicitOverZeroCurrent.contextWindow?.usedTokens).toBe(60_000);
+    expect(claudeExplicitOverZeroCurrent.contextWindow?.usedPercent).toBe(30);
+
+    // Grok inclusive current_usage proven by total_tokens === input_tokens + output_tokens
+    const grokInclusiveCurrent = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        current_usage: {
+          input_tokens: 100_000,
+          output_tokens: 500,
+          cache_read_input_tokens: 80_000,
+          total_tokens: 100_500,
+        },
+      },
+    });
+    expect(grokInclusiveCurrent.contextWindow?.usedTokens).toBe(100_000);
+    expect(grokInclusiveCurrent.contextWindow?.usedPercent).toBe(50);
+
+    // Codex `last_usage_includes_reasoning: true` keeps reasoning tokens in context window
+    const codexIncludesReasoning = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_inc_reason',
+        workspace: { cwd: '/repo' },
+        usage: {
+          model_context_window: 200_000,
+          model_auto_compact_token_limit: 180_000,
+          last_usage_includes_reasoning: true,
+          last_token_usage: {
+            input_tokens: 80_000,
+            output_tokens: 15_000,
+            reasoning_output_tokens: 5_000,
+            total_tokens: 95_000,
+          },
+        },
+      },
+    });
+    expect(codexIncludesReasoning.contextWindow?.usedTokens).toBe(95_000);
+    expect(codexIncludesReasoning.contextWindow?.usedPercent).toBe(47.5);
+    expect(getContextWindowMeta(codexIncludesReasoning.contextWindow)?.usableThreshold).toBe(90);
+
+    // Codex deferred auto_compact_token_limit preserved in meta even when maxTokens is omitted
+    const codexDeferredLimit = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_defer_limit',
+        workspace: { cwd: '/repo' },
+        usage: {
+          auto_compact_token_limit: 180_000,
+          last_token_usage: {
+            input_tokens: 80_000,
+            output_tokens: 15_000,
+            reasoning_output_tokens: 5_000,
+            total_tokens: 95_000,
+          },
+        },
+      },
+    });
+    expect(codexDeferredLimit.contextWindow?.usedTokens).toBe(90_000);
+    expect(getContextWindowMeta(codexDeferredLimit.contextWindow)?.autoCompactTokenLimit).toBe(
+      180_000,
+    );
   });
 });

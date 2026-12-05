@@ -7,11 +7,13 @@ import { detectLiveTerminalWidth } from '../render/width.js';
 import {
   asNonNegNumber,
   asNumber,
+  asPosNumber,
   asString,
   clamp,
   deriveContextWindow,
   extractAnthropicCacheCreationTokens,
   extractWorktreeBasename,
+  inferModelContextWindow,
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
@@ -117,27 +119,7 @@ export function parseGrokPayload(
   const turnDurationMs =
     turnStartedAtMs !== undefined ? Math.max(0, now - turnStartedAtMs) : undefined;
 
-  // Context window: live window uses `context_tokens`
-  const cwEnv = parseContextWindowOverride(options?.env);
-  const contextWindow = deriveContextWindow({
-    usedTokens: asNumber(cwRaw?.context_tokens),
-    maxTokens: asNumber(cwRaw?.context_window_size),
-    usedPercent: asNumber(cwRaw?.used_percentage),
-    remainingPercent: asNumber(cwRaw?.remaining_percentage),
-    usableThreshold: asNumber(cwRaw?.auto_compact_threshold_percent),
-    overrideMaxTokens: cwEnv.override,
-    fallbackMaxTokens: cwEnv.fallback,
-  });
-
-  // Cumulative session token counters (+ optional turn breakdown if current_usage is present)
-  const sessionInputTokens = asNonNegNumber(cwRaw?.session_input_tokens);
-  const sessionUsageRawInput =
-    asNonNegNumber(sessionUsageRaw?.input_tokens) ?? asNonNegNumber(sessionUsageRaw?.inputTokens);
-  const sessionUsagePromptInput = asNonNegNumber(sessionUsageRaw?.prompt_tokens);
-  const sessionUsageInput = sessionUsageRawInput ?? sessionUsagePromptInput;
-  const cwInputTokens =
-    asNonNegNumber(cwRaw?.input_tokens) ?? asNonNegNumber(cwRaw?.total_input_tokens);
-
+  // Current-turn breakdown (when `current_usage` is present)
   const currentPromptDetails =
     currentUsageRaw && isRecord(currentUsageRaw.prompt_tokens_details)
       ? currentUsageRaw.prompt_tokens_details
@@ -171,9 +153,55 @@ export function parseGrokPayload(
     asNonNegNumber(currentUsageRaw?.cache_write_tokens) ??
     asNonNegNumber(currentUsageRaw?.cacheWriteTokens) ??
     asNonNegNumber(currentUsageRaw?.cacheCreationInputTokens);
+  const currentTotalTokens =
+    asNonNegNumber(currentUsageRaw?.total_tokens) ?? asNonNegNumber(currentUsageRaw?.totalTokens);
+  const turnCacheSum = (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
+  const turnTotalProvesInclusive =
+    currentTotalTokens !== undefined &&
+    turnInput !== undefined &&
+    turnOutput !== undefined &&
+    turnCacheSum > 0 &&
+    turnInput >= turnCacheSum &&
+    currentTotalTokens === turnInput + turnOutput;
   const turnExplicitInclusive =
     (currentRawInput === undefined && currentPromptInput !== undefined) ||
-    (currentStdCachedRead === undefined && currentInclusiveCachedRead !== undefined);
+    (currentStdCachedRead === undefined && currentInclusiveCachedRead !== undefined) ||
+    turnTotalProvesInclusive;
+
+  // Context window: live window prefers explicit `context_tokens`/`used_tokens`, falling back
+  // only to single-turn `current_usage` (never cumulative `session_usage` / `session_input_tokens`).
+  let derivedTurnUsedTokens: number | undefined;
+  if (turnInput !== undefined || turnCachedRead !== undefined || turnCachedWrite !== undefined) {
+    derivedTurnUsedTokens = turnExplicitInclusive
+      ? Math.max(turnInput ?? 0, (turnCachedRead ?? 0) + (turnCachedWrite ?? 0))
+      : (turnInput ?? 0) + (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
+  }
+  const explicitContextTokens =
+    asNonNegNumber(cwRaw?.context_tokens) ?? asNonNegNumber(cwRaw?.used_tokens);
+  const cwEnv = parseContextWindowOverride(options?.env);
+  const modelContextHint =
+    inferModelContextWindow(asString(modelRaw?.id)) ??
+    inferModelContextWindow(asString(modelRaw?.display_name));
+  const contextWindow = deriveContextWindow({
+    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    maxTokens: asPosNumber(cwRaw?.context_window_size) ?? asPosNumber(cwRaw?.max_tokens),
+    usedPercent: asNumber(cwRaw?.used_percentage),
+    remainingPercent: asNumber(cwRaw?.remaining_percentage),
+    usableThreshold: asPosNumber(cwRaw?.auto_compact_threshold_percent),
+    overrideMaxTokens: cwEnv.override,
+    fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
+    usedTokensFromCurrentUsage:
+      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+  });
+
+  // Cumulative session token counters (+ optional turn breakdown if current_usage is present)
+  const sessionInputTokens = asNonNegNumber(cwRaw?.session_input_tokens);
+  const sessionUsageRawInput =
+    asNonNegNumber(sessionUsageRaw?.input_tokens) ?? asNonNegNumber(sessionUsageRaw?.inputTokens);
+  const sessionUsagePromptInput = asNonNegNumber(sessionUsageRaw?.prompt_tokens);
+  const sessionUsageInput = sessionUsageRawInput ?? sessionUsagePromptInput;
+  const cwInputTokens =
+    asNonNegNumber(cwRaw?.input_tokens) ?? asNonNegNumber(cwRaw?.total_input_tokens);
 
   const tokensInput = pickTokenCount(
     sessionInputTokens,

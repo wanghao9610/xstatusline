@@ -104,7 +104,7 @@ function formatWidgetOptionsSummary(
     parts.push(widget.mode ?? 'used');
   }
   if (widget.type === 'context-usable') {
-    parts.push(`thr:${widget.threshold ?? 80}`);
+    parts.push(`thr:${widget.threshold ?? 'auto'}`);
   }
   if (widget.type === 'context-length') {
     if (widget.showMax === false) parts.push('no-max');

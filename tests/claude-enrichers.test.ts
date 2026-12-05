@@ -334,6 +334,314 @@ describe('claude-settings enricher', () => {
     const agyStatus = getMockStatusContext('agy', { now: BASE_NOW });
     expect(enrichClaudeSettings(agyStatus, { env: {}, homeDir })).toBe(agyStatus);
   });
+
+  it('prevents double-division on Claude 2.1+ auto-compact scaled used_percentage and supports settings.env + byModel/auto', () => {
+    const root = createTempDir('xsl-claude-21-ctx-');
+    const homeDir = path.join(root, 'home');
+    const claudeDir = path.join(homeDir, '.claude');
+    const projectDir = path.join(root, 'project');
+
+    // 1. Claude Code 2.1+ computes `used_percentage` against autoCompactWindow (200k) while
+    //    reporting full `context_window_size: 1_000_000`. With 80k tokens, payload has
+    //    used_percentage: 40 (80k / 200k). `usablePercent` MUST be 50% (80k / 160k), NOT 100%!
+    const cc21Payload = makeClaudeStatus({
+      cwd: projectDir,
+      workspace: { current_dir: projectDir, project_dir: projectDir },
+      model: { id: 'claude-opus-4-6[1m]', display_name: 'Claude Opus 4.6 (1M context)' },
+      context_window: {
+        context_window_size: 1_000_000,
+        used_percentage: 40,
+        remaining_percentage: 60,
+        current_usage: { input_tokens: 1_000, cache_read_input_tokens: 79_000 },
+      },
+    });
+    const cc21Enriched = enrichClaudeSettings(cc21Payload, {
+      env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200k' },
+      homeDir,
+    });
+    expect(cc21Enriched.contextWindow?.usablePercent).toBe(50);
+
+    // 2. Server/model-default auto-compact window (no local autoCompactWindow configured):
+    //    200k tokens on 1M window with server 500k compact window -> payload used_percentage: 40.
+    //    Preserves server-scaled percentage so usablePercent = 40 / 80 * 100 = 50%.
+    const cc21ServerWindow = makeClaudeStatus({
+      cwd: projectDir,
+      workspace: { current_dir: projectDir, project_dir: projectDir },
+      model: { id: 'claude-sonnet-5', display_name: 'Sonnet 5' },
+      context_window: {
+        context_window_size: 1_000_000,
+        used_percentage: 40,
+        remaining_percentage: 60,
+        current_usage: { input_tokens: 200_000 },
+      },
+    });
+    expect(
+      enrichClaudeSettings(cc21ServerWindow, { env: {}, homeDir }).contextWindow?.usablePercent,
+    ).toBe(50);
+
+    // 3. When tokenUsedPercent & payloadUsedPercent agree within integer rounding (<= 1%),
+    //    prefers exact tokenUsedPercent (8_800 / 1M = 0.88% -> 1.1% usable, not 1% -> 1.3%).
+    const cc21Rounding = makeClaudeStatus({
+      cwd: projectDir,
+      workspace: { current_dir: projectDir, project_dir: projectDir },
+      context_window: {
+        context_window_size: 1_000_000,
+        used_percentage: 1,
+        current_usage: { input_tokens: 8_800 },
+      },
+    });
+    expect(
+      enrichClaudeSettings(cc21Rounding, { env: {}, homeDir }).contextWindow?.usablePercent,
+    ).toBe(1.1);
+
+    // 4. settings.json `env` block fallback + process env override (including falsy '0')
+    writeJson(path.join(claudeDir, 'settings.json'), {
+      env: {
+        DISABLE_AUTO_COMPACT: '1',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400k',
+        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '50',
+      },
+    });
+    expect(resolveClaudeUsableContextRatio(1_000_000, projectDir, { env: {}, homeDir })).toBe(1);
+    // Process env DISABLE_AUTO_COMPACT='0' overrides settings.env '1' -> applies 400k & 50% from settings.env
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: { DISABLE_AUTO_COMPACT: '0' },
+        homeDir,
+      }),
+    ).toBeCloseTo(0.2, 6);
+
+    // 5. Object-shaped `autoCompactWindow: { default, byModel }` + `"auto"` reset across layers
+    writeJson(path.join(claudeDir, 'settings.json'), {
+      autoCompactWindow: {
+        default: '400k',
+        byModel: {
+          'claude-opus-4-6': '200k',
+          'claude-sonnet-4-6': '300k',
+        },
+      },
+    });
+    writeJson(path.join(projectDir, '.claude', 'settings.json'), {
+      autoCompactWindow: {
+        byModel: {
+          'claude-opus-4-6': 'auto',
+        },
+      },
+    });
+    // Opus 4.6 was explicitly reset to "auto" in project layer -> does NOT fall back to 400k default!
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-opus-4-6[1m]',
+      }),
+    ).toBeCloseTo(0.8, 6);
+    // Sonnet 4.6 still matches user layer byModel = 300k -> (300k / 1M) * 0.8 = 0.24
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-sonnet-4-6-20260101',
+      }),
+    ).toBeCloseTo(0.24, 6);
+    // Unknown model uses user layer default = 400k -> (400k / 1M) * 0.8 = 0.32
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-haiku-4-5',
+      }),
+    ).toBeCloseTo(0.32, 6);
+    // Higher-layer top-level `"auto"` resets lower-layer default
+    writeJson(path.join(projectDir, '.claude', 'settings.local.json'), {
+      autoCompactWindow: 'auto',
+    });
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-haiku-4-5',
+      }),
+    ).toBeCloseTo(0.8, 6);
+
+    // 6. remainingPercent-only contextWindow fallback in enrichClaudeSettings
+    const remOnlyStatus = {
+      ...makeClaudeStatus({
+        cwd: projectDir,
+        workspace: { current_dir: projectDir, project_dir: projectDir },
+      }),
+      contextWindow: {
+        maxTokens: 200_000,
+        remainingPercent: 60,
+      },
+    };
+    const remEnriched = enrichClaudeSettings(remOnlyStatus, {
+      env: { DISABLE_AUTO_COMPACT: '1' },
+      homeDir,
+    });
+    expect(remEnriched.contextWindow?.usablePercent).toBe(40);
+  });
+
+  it('supports official Claude 2.1+ modelSettings.<model>.autoCompactWindow, Bedrock/Vertex canonicalization, ALn precedence, legacy .claude.json, and synthetic-token rescaling', () => {
+    const root = createTempDir('xsl-claude-21-real-');
+    const homeDir = path.join(root, 'home');
+    const claudeDir = path.join(homeDir, '.claude');
+    const projectDir = path.join(root, 'project');
+
+    // 1. Real Claude Code 2.1+ on-disk schema (`modelSettings.<model>.autoCompactWindow`)
+    //    overrides top-level `autoCompactWindow` in the same file, including Bedrock/Vertex IDs
+    writeJson(path.join(claudeDir, 'settings.json'), {
+      autoCompactWindow: 400_000,
+      modelSettings: {
+        'claude-opus-4-6': { autoCompactWindow: 200_000 },
+        'claude-sonnet-4-5': { autoCompactWindow: 'auto' },
+        'claude-opus-4': { autoCompactWindow: 300_000 },
+      },
+    });
+    // Bedrock cross-region & ARN spellings match `claude-opus-4-6` -> (200k / 1M) * 0.8 = 0.16
+    for (const bedrockId of [
+      'us.anthropic.claude-opus-4-6-20260101-v1:0',
+      'eu.anthropic.claude-opus-4-6-v1:0[1m]',
+      'arn:aws:bedrock:us-east-1:123456789012:inference-profile/global.anthropic.claude-opus-4-6-v1:0',
+      'claude-opus-4-6@20260101',
+    ]) {
+      expect(
+        resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+          env: {},
+          homeDir,
+          modelId: bedrockId,
+        }),
+      ).toBeCloseTo(0.16, 6);
+    }
+    // Vertex dated Sonnet 4.5 matches explicit `"auto"` reset -> does NOT fall back to 400k top-level!
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-sonnet-4-5@20250929',
+      }),
+    ).toBeCloseTo(0.8, 6);
+    // Prefix boundary protection: `claude-opus-4` must NOT match `claude-opus-40` (falls back to 400k)
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-opus-40',
+      }),
+    ).toBeCloseTo(0.32, 6);
+
+    // 2. Higher-layer variant spelling (`claude-opus-4-6[1m]`) beats lower-layer canonical key
+    writeJson(path.join(projectDir, '.claude', 'settings.json'), {
+      modelSettings: {
+        'claude-opus-4-6[1m]': { autoCompactWindow: 500_000 },
+      },
+    });
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-opus-4-6',
+      }),
+    ).toBeCloseTo(0.4, 6);
+
+    // 3. Cross-layer ALn() precedence: higher-layer top-level `autoCompactWindow` supersedes
+    //    lower-layer `modelSettings` overrides (while keeping its own layer's `modelSettings`)
+    writeJson(path.join(projectDir, '.claude', 'settings.local.json'), {
+      autoCompactWindow: 600_000,
+      modelSettings: {
+        'claude-sonnet-4-6': { autoCompactWindow: 250_000 },
+      },
+    });
+    // Lower-layer opus 500k/200k is superseded by project.local top-level 600k -> (600k/1M)*0.8 = 0.48
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-opus-4-6',
+      }),
+    ).toBeCloseTo(0.48, 6);
+    // Same-layer sonnet 250k wins over project.local top-level 600k -> (250k/1M)*0.8 = 0.2
+    expect(
+      resolveClaudeUsableContextRatio(1_000_000, projectDir, {
+        env: {},
+        homeDir,
+        modelId: 'claude-sonnet-4-6',
+      }),
+    ).toBeCloseTo(0.2, 6);
+
+    // 4. 2M window (`[2m]`) does not prematurely cap CLAUDE_CODE_AUTO_COMPACT_WINDOW at 1M
+    expect(
+      resolveClaudeUsableContextRatio(2_000_000, projectDir, {
+        env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1.5M' },
+        homeDir,
+      }),
+    ).toBeCloseTo(0.6, 6);
+
+    // 5. Legacy `~/.claude.json` top-level `autoCompactEnabled: false` fallback when settings*.json omits it
+    const legacyHome = path.join(root, 'legacy-home');
+    const legacyProj = path.join(root, 'legacy-proj');
+    writeJson(path.join(legacyHome, '.claude.json'), {
+      autoCompactEnabled: false,
+      oauthAccount: { emailAddress: 'legacy@example.com' },
+    });
+    expect(
+      resolveClaudeUsableContextRatio(200_000, legacyProj, { env: {}, homeDir: legacyHome }),
+    ).toBe(1);
+    // settings.json explicit `autoCompactEnabled: true` overrides legacy `.claude.json`
+    writeJson(path.join(legacyProj, '.claude', 'settings.json'), {
+      autoCompactEnabled: true,
+    });
+    expect(
+      resolveClaudeUsableContextRatio(200_000, legacyProj, { env: {}, homeDir: legacyHome }),
+    ).toBeCloseTo(0.8, 6);
+
+    // 6. Claude 2.1+ payload WITHOUT `current_usage` (`usedTokensSynthetic: true`) + autoCompactWindow:
+    //    does NOT double-divide `used_percentage: 40` to 100%, and rescales synthetic `usedTokens` to 80k
+    const syntheticHome = path.join(root, 'synth-home');
+    const syntheticProj = path.join(root, 'synth-proj');
+    writeJson(path.join(syntheticProj, '.claude', 'settings.json'), {
+      modelSettings: {
+        'claude-opus-4-6': { autoCompactWindow: 200_000 },
+      },
+    });
+    const cc21NoCurrentUsage = makeClaudeStatus({
+      version: '2.1.337',
+      cwd: syntheticProj,
+      workspace: { current_dir: syntheticProj, project_dir: syntheticProj },
+      model: { id: 'claude-opus-4-6[1m]', display_name: 'Claude Opus 4.6 (1M context)' },
+      context_window: {
+        context_window_size: 1_000_000,
+        used_percentage: 40,
+        remaining_percentage: 60,
+        current_usage: null,
+      },
+    });
+    const cc21SynthEnriched = enrichClaudeSettings(cc21NoCurrentUsage, {
+      env: {},
+      homeDir: syntheticHome,
+    });
+    expect(cc21SynthEnriched.contextWindow?.usedTokens).toBe(80_000);
+    expect(cc21SynthEnriched.contextWindow?.usablePercent).toBe(50);
+
+    // Pre-2.1 Claude (`version: '2.0.70'`) without `current_usage` keeps full-window semantics
+    const cc20NoCurrentUsage = makeClaudeStatus({
+      version: '2.0.70',
+      cwd: syntheticProj,
+      workspace: { current_dir: syntheticProj, project_dir: syntheticProj },
+      model: { id: 'claude-opus-4-6[1m]', display_name: 'Claude Opus 4.6 (1M context)' },
+      context_window: {
+        context_window_size: 1_000_000,
+        used_percentage: 8,
+        current_usage: null,
+      },
+    });
+    const cc20Enriched = enrichClaudeSettings(cc20NoCurrentUsage, {
+      env: {},
+      homeDir: syntheticHome,
+    });
+    expect(cc20Enriched.contextWindow?.usedTokens).toBe(80_000);
+    expect(cc20Enriched.contextWindow?.usablePercent).toBe(50);
+  });
 });
 
 // ============================================================================

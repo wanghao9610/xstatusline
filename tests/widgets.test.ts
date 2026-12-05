@@ -3762,4 +3762,102 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       )?.text,
     ).toBe('💾 W:40k');
   });
+
+  it('defaults context-usable to auto threshold, renders AGY Turn-0 remaining as 100% left, and guards non-finite context numbers', async () => {
+    // 1. context-usable defaultOptions does NOT hardcode threshold: 80 so TUI-added widgets honor
+    //    Grok auto_compact_threshold_percent & Claude layered settings automatically
+    expect(WIDGET_REGISTRY['context-usable'].defaultOptions?.threshold).toBeUndefined();
+
+    const grok85Ctx = makeCtx(
+      parsePayload(
+        {
+          trigger: 'state',
+          cwd: '/repo',
+          context_window: {
+            context_window_size: 256_000,
+            context_tokens: 102_400,
+            auto_compact_threshold_percent: 85,
+          },
+        },
+        { harness: 'grok' },
+      ),
+    );
+    const autoUsable = await evalOne(
+      {
+        id: 'cu-auto',
+        type: 'context-usable',
+        ...(WIDGET_REGISTRY['context-usable'].defaultOptions ?? {}),
+      },
+      grok85Ctx,
+    );
+    expect(autoUsable?.text).toBe('usable 47%');
+
+    // 2. AGY Turn-0 Go zero-value floats render `100% left` (NOT `0% left`)
+    const agyTurn0Ctx = makeCtx(
+      parsePayload(
+        {
+          product: 'Antigravity',
+          cwd: '/repo',
+          model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5 (1M) (Max)' },
+          context_window: {
+            context_window_size: 0,
+            used_percentage: 0,
+            remaining_percentage: 0,
+            current_usage: null,
+          },
+        },
+        { harness: 'agy' },
+      ),
+    );
+    expect(
+      (
+        await evalOne(
+          { id: 'agy-t0-rem', type: 'context-percentage', mode: 'remaining' },
+          agyTurn0Ctx,
+        )
+      )?.text,
+    ).toBe('100% left');
+    expect(
+      (await evalOne({ id: 'agy-t0-used', type: 'context-percentage', mode: 'used' }, agyTurn0Ctx))
+        ?.text,
+    ).toBe('0%');
+    expect((await evalOne({ id: 'agy-t0-len', type: 'context-length' }, agyTurn0Ctx))?.text).toBe(
+      '0/1M',
+    );
+
+    // 3. Non-finite / negative values in contextWindow never leak NaN or negative outputs
+    const badCwCtx = makeCtx({
+      contextWindow: {
+        usedTokens: Number.NaN,
+        maxTokens: 200_000,
+        usedPercent: -15,
+        remainingPercent: Number.NaN,
+        usablePercent: Number.POSITIVE_INFINITY,
+      },
+    });
+    expect(
+      (await evalOne({ id: 'nan-rem', type: 'context-percentage', mode: 'remaining' }, badCwCtx))
+        ?.text,
+    ).toBe('100% left');
+    expect(
+      (await evalOne({ id: 'nan-usable', type: 'context-usable', threshold: Number.NaN }, badCwCtx))
+        ?.text,
+    ).toBe('usable 0%');
+    expect((await evalOne({ id: 'nan-len', type: 'context-length' }, badCwCtx))?.text).toBe(
+      '0/200k',
+    );
+
+    // 4. Defense-in-depth: raw un-normalized 0/0 contextWindow still displays 100% left
+    const rawZeroZeroCtx = makeCtx({
+      contextWindow: { usedPercent: 0, remainingPercent: 0 },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'raw-00-rem', type: 'context-percentage', mode: 'remaining' },
+          rawZeroZeroCtx,
+        )
+      )?.text,
+    ).toBe('100% left');
+  });
 });
