@@ -7,7 +7,7 @@ import type {
   QuotaBucket,
   SubagentSummary,
 } from '../core/types.js';
-import { detectLiveTerminalWidth, probeTmuxPaneWidth } from '../render/width.js';
+import { getTerminalWidth, probeTmuxPaneWidth } from '../render/width.js';
 import {
   asBoolean,
   asNonNegNumber,
@@ -374,7 +374,11 @@ export function parseAgyPayload(
   }
   const explicitContextTokens =
     asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
-  const usedTokens = explicitContextTokens ?? derivedTurnUsedTokens;
+  const hasPositiveExplicitContext =
+    explicitContextTokens !== undefined && explicitContextTokens > 0;
+  const usedTokens = hasPositiveExplicitContext
+    ? explicitContextTokens
+    : (derivedTurnUsedTokens ?? explicitContextTokens);
 
   const cwEnv = parseContextWindowOverride(options?.env);
   const modelContextHint =
@@ -388,7 +392,8 @@ export function parseAgyPayload(
     overrideMaxTokens: cwEnv.override,
     fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
     usedTokensFromCurrentUsage:
-      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+      !hasPositiveExplicitContext &&
+      (derivedTurnUsedTokens !== undefined || explicitContextTokens === 0),
   });
 
   // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
@@ -594,14 +599,23 @@ export function parseAgyPayload(
   } else {
     const payloadWidth = asNumber(root.terminal_width);
     const flooredPayload =
-      payloadWidth !== undefined && payloadWidth > 0 ? Math.floor(payloadWidth) : undefined;
+      payloadWidth !== undefined && Math.floor(payloadWidth) > 0
+        ? Math.floor(payloadWidth)
+        : undefined;
     const env = options?.env ?? process.env;
     const inTmux = Boolean(env.TMUX?.trim() && env.TMUX_PANE?.trim());
-    const tmuxWidth = inTmux
+    const rawTmuxWidth = inTmux
       ? options?.probeTmuxPane
         ? options.probeTmuxPane()
         : probeTmuxPaneWidth(env)
       : undefined;
+    const tmuxWidth =
+      typeof rawTmuxWidth === 'number' &&
+      Number.isFinite(rawTmuxWidth) &&
+      Math.floor(rawTmuxWidth) > 0 &&
+      rawTmuxWidth <= 10000
+        ? Math.floor(rawTmuxWidth)
+        : undefined;
 
     // Tmux width disambiguation:
     // 1. Missing payload width -> probe tmux pane or live TTY.
@@ -611,7 +625,11 @@ export function parseAgyPayload(
     if (flooredPayload === undefined) {
       rawWidth =
         tmuxWidth ??
-        (options?.detectWidth ? options.detectWidth(120) : detectLiveTerminalWidth(120));
+        (options?.detectWidth
+          ? options.detectWidth(120)
+          : options?.env !== undefined && options.env !== process.env
+            ? getTerminalWidth(120, env, { probeTty: false })
+            : getTerminalWidth(120, process.env, { probeTty: true, skipTmuxProbe: inTmux }));
     } else if (
       tmuxWidth !== undefined &&
       ((flooredPayload === 80 && tmuxWidth !== 80) || flooredPayload > tmuxWidth)

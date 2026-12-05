@@ -392,5 +392,33 @@ describe('Context calculation end-to-end across all harnesses', () => {
     expect(codexDeferredRes.status.contextWindow?.usablePercent).toBe(49.9);
     expect(codexDeferredRes.plain).toContain('90k/258k');
     expect(codexDeferredRes.plain).toContain('usable 50%');
+
+    // 10. AGY Go 0/0 resumed session with explicit `used_tokens: 0` still recovers exact context tokens from transcript
+    const agyZeroExplicitResumed = await runPipeline(
+      {
+        product: 'Antigravity',
+        cwd: projectDir,
+        transcript_path: agyTranscript,
+        model: { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' },
+        context_window: {
+          context_window_size: 200_000,
+          used_tokens: 0,
+          used_percentage: 0,
+          remaining_percentage: 0,
+          current_usage: null,
+        },
+      },
+      {
+        harness: 'agy',
+        config: ctxCfg,
+        cacheDir,
+        env: { HOME: homeDir },
+        terminalWidth: 140,
+        now: now + 13_000,
+      },
+    );
+    expect(agyZeroExplicitResumed.status.contextWindow?.usedTokens).toBe(50_000);
+    expect(agyZeroExplicitResumed.status.contextWindow?.usedPercent).toBe(25);
+    expect(agyZeroExplicitResumed.plain).toContain('50k/200k');
   });
 });

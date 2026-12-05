@@ -3359,7 +3359,8 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
     ).toBe('110k');
 
     // 5. tokens-cached falls back to promptCache.cacheWriteTokens and ignores negative sentinels
-    //    (including negative cachedWrite!)
+    //    (including negative cachedWrite!), while refusing to mix turn-scoped cachedRead with
+    //    session-cumulative promptCache.cacheWriteTokens
     const fallbackWriteCachedCtx = makeCtx({
       tokens: { input: 10_000, cachedRead: -50, cachedWrite: -10 },
       promptCache: { cacheWriteTokens: 12_000 },
@@ -3372,6 +3373,46 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
         )
       )?.text,
     ).toBe('12k');
+
+    const claudeTurnReadWithSessionWrite = parseClaudePayload({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        total_input_tokens: 118_400,
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 60_000,
+        },
+      },
+      prompt_cache: {
+        cache_write_tokens: 45_000,
+      },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-no-mix', type: 'tokens-cached', rawValue: true },
+          makeCtx(claudeTurnReadWithSessionWrite),
+        )
+      )?.text,
+    ).toBe('60k');
+
+    const sessionScopedReadTokens = { input: 118_400, cachedRead: 60_000 };
+    setTokenCacheSemantics(sessionScopedReadTokens, {
+      cacheScope: 'session',
+      inputIncludesCache: false,
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-sess-sum', type: 'tokens-cached', rawValue: true },
+          makeCtx({
+            tokens: sessionScopedReadTokens,
+            promptCache: { cacheWriteTokens: 45_000 },
+          }),
+        )
+      )?.text,
+    ).toBe('105k');
 
     // 6. Claude mode='both', scope='session' without session cachedRead must NOT fabricate a
     //    bogus share % from promptCache.cacheWriteTokens alone (both synthetic and real parsed payload)

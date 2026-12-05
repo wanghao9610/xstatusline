@@ -108,11 +108,16 @@ export function parseGenericPayload(
 
   const explicitContextTokens =
     asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
+  const hasPositiveExplicitContext =
+    explicitContextTokens !== undefined && explicitContextTokens > 0;
+  const usedTokens = hasPositiveExplicitContext
+    ? explicitContextTokens
+    : (derivedTurnUsedTokens ?? explicitContextTokens);
   const cwEnv = parseContextWindowOverride(options?.env);
   const modelContextHint =
     inferModelContextWindow(model?.id) ?? inferModelContextWindow(model?.displayName);
   const contextWindow = deriveContextWindow({
-    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    usedTokens,
     maxTokens:
       asPosNumber(cwRaw?.context_window_size) ??
       asPosNumber(cwRaw?.model_context_window) ??
@@ -124,7 +129,8 @@ export function parseGenericPayload(
     overrideMaxTokens: cwEnv.override,
     fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
     usedTokensFromCurrentUsage:
-      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+      !hasPositiveExplicitContext &&
+      (derivedTurnUsedTokens !== undefined || explicitContextTokens === 0),
   });
 
   const tokensPromptDetails =
@@ -182,13 +188,25 @@ export function parseGenericPayload(
     (additiveSessionRead === undefined && inclusiveSessionRead !== undefined);
 
   const hasSessionCache = sessionCachedRead !== undefined || sessionCachedWrite !== undefined;
+  const hasTurnCache = turnCachedRead !== undefined || turnCachedWrite !== undefined;
   // Keep cachedRead/cachedWrite in the same scope so session read never mixes with turn write.
   const cachedRead = hasSessionCache ? sessionCachedRead : turnCachedRead;
   const cachedWrite = hasSessionCache ? sessionCachedWrite : turnCachedWrite;
+  const sessionCacheSum = (sessionCachedRead ?? 0) + (sessionCachedWrite ?? 0);
+  const turnCacheSum = (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
+  const totalInputForTotal = hasSessionCache
+    ? sessionInputIncludesCache
+      ? Math.max(tokensInput ?? 0, sessionCacheSum)
+      : (tokensInput ?? 0) + sessionCacheSum
+    : hasTurnCache && sessionInput === undefined
+      ? turnInputIncludesCache
+        ? Math.max(turnInput ?? 0, turnCacheSum)
+        : (turnInput ?? 0) + turnCacheSum
+      : tokensInput;
   const tokensTotal =
     asNonNegNumber(tokensRaw?.total) ??
-    (tokensInput !== undefined || tokensOutput !== undefined
-      ? (tokensInput ?? 0) + (tokensOutput ?? 0)
+    (totalInputForTotal !== undefined || tokensOutput !== undefined
+      ? (totalInputForTotal ?? 0) + (tokensOutput ?? 0)
       : undefined);
 
   const tokens =
@@ -211,16 +229,16 @@ export function parseGenericPayload(
       : undefined;
 
   const effectiveInputIncludesCache =
-    sessionInput === undefined ? turnInputIncludesCache : sessionInputIncludesCache;
+    sessionInput === undefined && !hasSessionCache
+      ? turnInputIncludesCache
+      : sessionInputIncludesCache;
   setTokenCacheSemantics(tokens, {
     ...(hasSessionCache
       ? { cacheScope: 'session' as const, inputIncludesCache: effectiveInputIncludesCache }
-      : turnCachedRead !== undefined || turnCachedWrite !== undefined
+      : hasTurnCache
         ? { cacheScope: 'turn' as const, inputIncludesCache: effectiveInputIncludesCache }
         : { inputIncludesCache: effectiveInputIncludesCache }),
-    ...(turnCachedRead !== undefined || turnCachedWrite !== undefined
-      ? { turnInputIncludesCache }
-      : {}),
+    ...(hasTurnCache ? { turnInputIncludesCache } : {}),
   });
 
   const cachingExplicitlyUnobserved = promptCacheRaw?.caching_observed === false;
@@ -291,10 +309,12 @@ export function parseGenericPayload(
     extractWorktreeBasename(asString(vcsRaw?.path));
   const dirty = asBoolean(vcsRaw?.dirty);
   const vcsType = asString(vcsRaw?.type)?.toLowerCase();
+  const resolvedVcsType: 'git' | 'jj' | 'hg' =
+    vcsType === 'jj' ? 'jj' : vcsType === 'hg' ? 'hg' : 'git';
   const vcs =
     branch !== undefined || worktree !== undefined || dirty !== undefined || vcsType !== undefined
       ? {
-          type: (vcsType === 'jj' ? 'jj' : 'git') as 'git' | 'jj',
+          type: resolvedVcsType,
           ...(branch !== undefined ? { branch } : {}),
           ...(worktree !== undefined ? { worktree } : {}),
           ...(dirty !== undefined ? { dirty } : {}),

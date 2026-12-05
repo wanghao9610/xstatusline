@@ -422,9 +422,18 @@ export async function runPipeline(
           ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
           now,
         }),
-        needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),
+        needGrokUsage
+          ? enrichGrokUsage(status, {
+              now,
+              ...(options?.env ? { env: options.env } : {}),
+            })
+          : Promise.resolve(status),
         needClaudeStatus
-          ? enrichClaudeStatus(status, { now, cacheDir: effectiveCacheDir })
+          ? enrichClaudeStatus(status, {
+              now,
+              cacheDir: effectiveCacheDir,
+              ...(options?.env ? { env: options.env } : {}),
+            })
           : Promise.resolve(status),
       ]);
 

@@ -296,6 +296,11 @@ export function parseCodexPayload(
       : turnBucket.input;
   const explicitContextTokens =
     asNonNegNumber(usageContextRaw?.used_tokens) ?? asNonNegNumber(usageContextRaw?.context_tokens);
+  const hasPositiveExplicitContext =
+    explicitContextTokens !== undefined && explicitContextTokens > 0;
+  const usedTokens = hasPositiveExplicitContext
+    ? explicitContextTokens
+    : (derivedTurnUsedTokens ?? explicitContextTokens);
   const payloadMaxTokens =
     asPosNumber(usageContextRaw?.context_window_size) ??
     asPosNumber(usageContextRaw?.model_context_window) ??
@@ -314,7 +319,7 @@ export function parseCodexPayload(
     asPosNumber(configRaw?.model_auto_compact_token_limit);
 
   const contextWindow = deriveContextWindow({
-    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    usedTokens,
     maxTokens: payloadMaxTokens,
     usedPercent: asNumber(usageContextRaw?.used_percentage),
     remainingPercent: asNumber(usageContextRaw?.remaining_percentage),
@@ -323,7 +328,8 @@ export function parseCodexPayload(
     overrideMaxTokens: cwEnv.override,
     fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
     usedTokensFromCurrentUsage:
-      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+      !hasPositiveExplicitContext &&
+      (derivedTurnUsedTokens !== undefined || explicitContextTokens === 0),
   });
   const hasSessionCache =
     totalBucket.cachedRead !== undefined || totalBucket.cachedWrite !== undefined;

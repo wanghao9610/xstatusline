@@ -2560,4 +2560,70 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       expect(file.toLowerCase()).not.toContain('bob');
     }
   });
+
+  it('forwards options.env to enrichGrokUsage and enrichClaudeStatus', async () => {
+    const tmpRoot = createTempDir('xsl-pipe-env-fwd-');
+    const grokHome = path.join(tmpRoot, 'isolated-grok-home');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    fs.mkdirSync(grokHome, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+
+    const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+
+    // 1. Grok usage enricher reads isolated GROK_HOME from options.env instead of host ~/.grok
+    fs.writeFileSync(
+      path.join(grokHome, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: Math.floor(now / 1000) - 30,
+        used_pct: 42,
+        cycle_end: new Date(now + 2 * 3_600_000).toISOString(),
+        period: '5h',
+        plan: 'SuperGrok',
+      }),
+      'utf8',
+    );
+    const grokCfg = createDefaultConfig();
+    grokCfg.lines = [[{ id: '1', type: 'rate-limit-5h' }]];
+    const grokRes = await runPipeline(
+      { trigger: 'state', cwd: tmpRoot },
+      {
+        harness: 'grok',
+        config: grokCfg,
+        cacheDir,
+        env: { GROK_HOME: grokHome, HOME: tmpRoot, XSTATUSLINE_GROK_USAGE_NETWORK: '0' },
+        terminalWidth: 120,
+        now,
+      },
+    );
+    expect(grokRes.status.quotas?.fiveHour?.usedPercent).toBe(42);
+    expect(grokRes.status.harness.planTier).toBe('SuperGrok');
+    expect(grokRes.plain).toContain('42%');
+
+    // 2. Claude status enricher honors XSTATUSLINE_NO_NETWORK from options.env (serves stale cache without fetching)
+    fs.writeFileSync(
+      path.join(cacheDir, 'claude-status.json'),
+      JSON.stringify({
+        fetchedAt: now - 10 * 60_000, // stale (> 5m TTL, < 60m stale window)
+        indicator: 'minor',
+        description: 'Partially Degraded Service',
+        history: ['none', 'none', 'none', 'none', 'none', 'none', 'none', 'minor'],
+      }),
+      'utf8',
+    );
+    const claudeStatusCfg = createDefaultConfig();
+    claudeStatusCfg.lines = [[{ id: '1', type: 'claude-status' }]];
+    const claudeStatusRes = await runPipeline(
+      { session_id: 'cc-env-status', cwd: tmpRoot, output_style: { name: 'default' } },
+      {
+        harness: 'claude',
+        config: claudeStatusCfg,
+        cacheDir,
+        env: { HOME: tmpRoot, XSTATUSLINE_NO_NETWORK: '1' },
+        terminalWidth: 120,
+        now,
+      },
+    );
+    expect(claudeStatusRes.status.harness.serviceStatus?.indicator).toBe('minor');
+    expect(claudeStatusRes.status.harness.serviceStatus?.stale).toBe(true);
+  });
 });

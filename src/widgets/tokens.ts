@@ -216,10 +216,21 @@ export const tokensCachedWidget: WidgetDefinition = {
   supportsCustomLabel: true,
   defaultOptions: { showIcon: true },
   render(widgetConfig, ctx) {
-    const read = toNonNeg(ctx.status.tokens?.cachedRead);
-    const write =
-      toNonNeg(ctx.status.tokens?.cachedWrite) ??
-      toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
+    const t = ctx.status.tokens;
+    const read = toNonNeg(t?.cachedRead);
+    const directWrite = toNonNeg(t?.cachedWrite);
+    const nativeCacheWrite = toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
+    const semantics = getTokenCacheSemantics(t);
+    // Avoid mixing turn-scoped `cachedRead` with session-cumulative `promptCache.cacheWriteTokens`.
+    const isTurnOnlyCachedRead =
+      read !== undefined &&
+      directWrite === undefined &&
+      (semantics?.cacheScope === 'turn' ||
+        (semantics?.cacheScope === undefined &&
+          (ctx.status.harness.id === 'claude' || ctx.status.harness.id === 'agy') &&
+          t?.turnCachedRead !== undefined &&
+          read === toNonNeg(t.turnCachedRead)));
+    const write = directWrite ?? (isTurnOnlyCachedRead ? undefined : nativeCacheWrite);
     const hasCached = read !== undefined || write !== undefined;
     if (!hasCached && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;

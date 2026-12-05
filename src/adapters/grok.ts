@@ -3,7 +3,7 @@ import type {
   HarnessAdapter,
   NormalizedStatusContext,
 } from '../core/types.js';
-import { detectLiveTerminalWidth } from '../render/width.js';
+import { getTerminalWidth } from '../render/width.js';
 import {
   asNonNegNumber,
   asNumber,
@@ -178,12 +178,17 @@ export function parseGrokPayload(
   }
   const explicitContextTokens =
     asNonNegNumber(cwRaw?.context_tokens) ?? asNonNegNumber(cwRaw?.used_tokens);
+  const hasPositiveExplicitContext =
+    explicitContextTokens !== undefined && explicitContextTokens > 0;
+  const usedTokens = hasPositiveExplicitContext
+    ? explicitContextTokens
+    : (derivedTurnUsedTokens ?? explicitContextTokens);
   const cwEnv = parseContextWindowOverride(options?.env);
   const modelContextHint =
     inferModelContextWindow(asString(modelRaw?.id)) ??
     inferModelContextWindow(asString(modelRaw?.display_name));
   const contextWindow = deriveContextWindow({
-    usedTokens: explicitContextTokens ?? derivedTurnUsedTokens,
+    usedTokens,
     maxTokens: asPosNumber(cwRaw?.context_window_size) ?? asPosNumber(cwRaw?.max_tokens),
     usedPercent: asNumber(cwRaw?.used_percentage),
     remainingPercent: asNumber(cwRaw?.remaining_percentage),
@@ -191,7 +196,8 @@ export function parseGrokPayload(
     overrideMaxTokens: cwEnv.override,
     fallbackMaxTokens: modelContextHint ?? cwEnv.fallback,
     usedTokensFromCurrentUsage:
-      explicitContextTokens === undefined && derivedTurnUsedTokens !== undefined,
+      !hasPositiveExplicitContext &&
+      (derivedTurnUsedTokens !== undefined || explicitContextTokens === 0),
   });
 
   // Cumulative session token counters (+ optional turn breakdown if current_usage is present)
@@ -459,7 +465,7 @@ export function parseGrokPayload(
     },
     vcs,
     terminal: {
-      width: options?.terminalWidth ?? detectLiveTerminalWidth(120),
+      width: options?.terminalWidth ?? getTerminalWidth(120, options?.env ?? process.env),
       colorLevel: resolveColorLevel(options?.colorLevel, options?.env),
     },
     rawPayload: payload,

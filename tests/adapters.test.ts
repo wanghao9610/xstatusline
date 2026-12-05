@@ -23,6 +23,7 @@ import {
   inferModelContextWindow,
   parseContextWindowOverride,
   parseDurationSeconds,
+  parsePromptCacheTtl,
 } from '../src/adapters/shared.js';
 import { detectHarnessFromPayload } from '../src/core/detect.js';
 import { PRIMARY_HARNESS_IDS } from '../src/core/types.js';
@@ -1818,7 +1819,7 @@ describe('Enrichers (cache, git, transcript)', () => {
       output: 1200,
       cachedRead: 3000,
       cachedWrite: undefined,
-      total: 6200,
+      total: 9200,
     });
     expect(genCtx.cost).toEqual({ linesAdded: 12, linesRemoved: 4 });
     expect(genCtx.vcs).toBeUndefined();
@@ -3381,5 +3382,269 @@ describe('Enrichers (cache, git, transcript)', () => {
     expect(getContextWindowMeta(codexDeferredLimit.contextWindow)?.autoCompactTokenLimit).toBe(
       180_000,
     );
+  });
+
+  it('handles generic additive/inclusive tokens.total & hg VCS, negative TTL strings, AGY/Grok width env, and zero explicit context_tokens fallback', () => {
+    // 1. parseGenericPayload additive session cache tokens in tokens.total + hg VCS preservation
+    const genericCacheAndOutput = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { cache_read_input_tokens: 50_000, output_tokens: 100 },
+    });
+    expect(genericCacheAndOutput.tokens?.total).toBe(50_100);
+
+    const genericCacheOnly = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { cache_read_input_tokens: 50_000 },
+    });
+    expect(genericCacheOnly.tokens?.total).toBe(50_000);
+
+    const genericAdditiveFull = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { input: 2_000, output: 500, cachedRead: 6_000, cachedWrite: 2_000 },
+    });
+    expect(genericAdditiveFull.tokens?.total).toBe(10_500);
+
+    const genericInclusiveSession = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { prompt_tokens: 100_000, cached_input_tokens: 80_000, output_tokens: 500 },
+    });
+    expect(genericInclusiveSession.tokens?.total).toBe(100_500);
+
+    const genericExplicitTotal = genericAdapter.parse({
+      cwd: '/work',
+      tokens: { input: 2_000, output: 500, cachedRead: 6_000, total: 9_999 },
+    });
+    expect(genericExplicitTotal.tokens?.total).toBe(9_999);
+
+    const genericSessionInputWithTurnCache = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        total_input_tokens: 100_000,
+        total_output_tokens: 5_000,
+        current_usage: { input_tokens: 1_000, cache_read_input_tokens: 9_000 },
+      },
+    });
+    expect(genericSessionInputWithTurnCache.tokens?.total).toBe(105_000);
+
+    const genericTurnOnlyAdditive = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        current_usage: {
+          input_tokens: 1_000,
+          output_tokens: 250,
+          cache_read_input_tokens: 9_000,
+          cache_creation_input_tokens: 500,
+        },
+      },
+    });
+    expect(genericTurnOnlyAdditive.tokens?.total).toBe(10_750);
+
+    const genericHgVcs = genericAdapter.parse({
+      cwd: '/work',
+      vcs: { type: 'hg', branch: 'default', dirty: true },
+    });
+    expect(genericHgVcs.vcs).toEqual({ type: 'hg', branch: 'default', dirty: true });
+
+    // 2. parsePromptCacheTtl rejects negative numeric and duration strings
+    for (const neg of ['-5', '-5m', '-10s', '-1h30m', '-0s', '-0', '-.5', '- 5m', -5, 0, '0s']) {
+      expect(parsePromptCacheTtl(neg)).toEqual({});
+    }
+    expect(parsePromptCacheTtl('5m')).toEqual({ ttlSeconds: 300, ttlLabel: '5m' });
+    expect(parsePromptCacheTtl('HOT')).toEqual({ ttlLabel: 'HOT' });
+
+    // 3. AGY & Grok width fallback: fractional (0, 1) terminal_width, invalid probeTmuxPane, and options.env
+    const agyFractionalWidth = parseAgyPayload(
+      { product: 'Antigravity', cwd: '/repo', terminal_width: 0.5 },
+      { env: { COLUMNS: '110' } },
+    );
+    expect(agyFractionalWidth.terminal.width).toBe(106);
+
+    const agyBadTmuxWidths = [0, -10, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 20_000];
+    for (const badWidth of agyBadTmuxWidths) {
+      const parsed = parseAgyPayload(
+        { product: 'Antigravity', cwd: '/repo' },
+        {
+          env: { TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1', COLUMNS: '104' },
+          probeTmuxPane: () => badWidth,
+        },
+      );
+      expect(parsed.terminal.width).toBe(100);
+    }
+
+    const agyEnvFallback = parseAgyPayload(
+      { product: 'Antigravity', cwd: '/repo' },
+      {
+        env: { TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1', COLUMNS: '96' },
+        probeTmuxPane: () => undefined,
+      },
+    );
+    expect(agyEnvFallback.terminal.width).toBe(92);
+
+    const grokEnvWidth = grokAdapter.parse(
+      { trigger: 'state', cwd: '/repo' },
+      { env: { COLUMNS: '98' } },
+    );
+    expect(grokEnvWidth.terminal.width).toBe(98);
+
+    const grokEmptyEnvWidth = grokAdapter.parse({ trigger: 'state', cwd: '/repo' }, { env: {} });
+    expect(grokEmptyEnvWidth.terminal.width).toBe(120);
+
+    // 4. Explicit zero used_tokens / context_tokens across AGY, Grok, Codex, Generic:
+    //    must not override positive current_usage, must recover from positive used_percentage,
+    //    must clear on Go 0/0 structs, and must preserve genuine Turn-0 (0% used, 100% remaining).
+    const agyZeroOverCurrent = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        current_usage: { input_tokens: 10_000, cache_read_input_tokens: 40_000 },
+      },
+    });
+    expect(agyZeroOverCurrent.contextWindow?.usedTokens).toBe(50_000);
+    expect(agyZeroOverCurrent.contextWindow?.usedPercent).toBe(25);
+
+    const agyZeroWithPct = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        used_percentage: 40,
+      },
+    });
+    expect(agyZeroWithPct.contextWindow?.usedTokens).toBe(80_000);
+    expect(agyZeroWithPct.contextWindow?.usedPercent).toBe(40);
+
+    const agyZeroGoZeroZero = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        used_percentage: 0,
+        remaining_percentage: 0,
+      },
+    });
+    expect(agyZeroGoZeroZero.contextWindow?.usedTokens).toBeUndefined();
+    expect(agyZeroGoZeroZero.contextWindow?.usedPercent).toBeUndefined();
+
+    const agyGenuineTurn0 = parseAgyPayload({
+      product: 'Antigravity',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        used_percentage: 0,
+        remaining_percentage: 100,
+      },
+    });
+    expect(agyGenuineTurn0.contextWindow?.usedTokens).toBe(0);
+    expect(agyGenuineTurn0.contextWindow?.usedPercent).toBe(0);
+    expect(agyGenuineTurn0.contextWindow?.remainingPercent).toBe(100);
+
+    const grokZeroOverCurrent = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        context_tokens: 0,
+        current_usage: { input_tokens: 20_000, cache_read_input_tokens: 60_000 },
+      },
+    });
+    expect(grokZeroOverCurrent.contextWindow?.usedTokens).toBe(80_000);
+    expect(grokZeroOverCurrent.contextWindow?.usedPercent).toBe(40);
+
+    const grokZeroWithPct = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        context_tokens: 0,
+        used_percentage: 40,
+      },
+    });
+    expect(grokZeroWithPct.contextWindow?.usedTokens).toBe(80_000);
+
+    const grokZeroGoZeroZero = grokAdapter.parse({
+      trigger: 'state',
+      cwd: '/repo',
+      context_window: {
+        context_window_size: 200_000,
+        context_tokens: 0,
+        used_percentage: 0,
+        remaining_percentage: 0,
+      },
+    });
+    expect(grokZeroGoZeroZero.contextWindow?.usedTokens).toBeUndefined();
+
+    const codexZeroOverLast = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_zero_ctx',
+        workspace: { cwd: '/repo' },
+        usage: {
+          context: {
+            context_window_size: 200_000,
+            used_tokens: 0,
+          },
+          last_token_usage: {
+            input_tokens: 60_000,
+            output_tokens: 5_000,
+            total_tokens: 65_000,
+          },
+        },
+      },
+    });
+    expect(codexZeroOverLast.contextWindow?.usedTokens).toBe(65_000);
+    expect(codexZeroOverLast.contextWindow?.usedPercent).toBe(32.5);
+
+    const codexZeroGoZeroZero = codexAdapter.parse({
+      app: { cli_version: '0.174.0' },
+      thread: {
+        id: 'thr_zero_00',
+        workspace: { cwd: '/repo' },
+        usage: {
+          context: {
+            context_window_size: 200_000,
+            used_tokens: 0,
+            used_percentage: 0,
+            remaining_percentage: 0,
+          },
+        },
+      },
+    });
+    expect(codexZeroGoZeroZero.contextWindow?.usedTokens).toBeUndefined();
+
+    const genericZeroOverCurrent = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        current_usage: { input_tokens: 15_000, cache_read_input_tokens: 35_000 },
+      },
+    });
+    expect(genericZeroOverCurrent.contextWindow?.usedTokens).toBe(50_000);
+
+    const genericZeroWithPct = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        used_percentage: 35,
+      },
+    });
+    expect(genericZeroWithPct.contextWindow?.usedTokens).toBe(70_000);
+
+    const genericZeroGoZeroZero = genericAdapter.parse({
+      cwd: '/work',
+      context_window: {
+        context_window_size: 200_000,
+        used_tokens: 0,
+        used_percentage: 0,
+        remaining_percentage: 0,
+      },
+    });
+    expect(genericZeroGoZeroZero.contextWindow?.usedTokens).toBeUndefined();
   });
 });

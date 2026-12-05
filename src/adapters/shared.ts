@@ -227,6 +227,12 @@ export function parsePromptCacheTtl(raw: unknown): { ttlSeconds?: number; ttlLab
     if (!trimmed) {
       return {};
     }
+    if (trimmed.startsWith('-')) {
+      const unsigned = trimmed.slice(1).trim();
+      if (parseDurationSeconds(unsigned) !== undefined || /^\.\d+$/.test(unsigned)) {
+        return {};
+      }
+    }
     const ttlSeconds = parseDurationSeconds(trimmed);
     if (ttlSeconds !== undefined && ttlSeconds <= 0) {
       return {};
