@@ -77,7 +77,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function asString(value: unknown): string | undefined {
+function asTrimmedString(value: unknown): string | undefined {
   if (typeof value === 'string') {
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : undefined;
@@ -133,6 +133,10 @@ export function parseSshConfigHostMap(content: string): Map<string, string> {
   return hostMap;
 }
 
+/**
+ * Resolve an SSH host alias to its canonical `HostName` using `~/.ssh/config` (or explicit
+ * override content/path), returning `rawHost` unchanged when no alias mapping exists.
+ */
 export function resolveCanonicalHost(
   rawHost: string,
   options?: { sshConfigPath?: string; sshConfigContent?: string },
@@ -153,6 +157,10 @@ export function resolveCanonicalHost(
   return hostMap.get(rawHost.toLowerCase()) ?? rawHost;
 }
 
+/**
+ * Parse opt-in self-hosted/enterprise review hosts from `XSTATUSLINE_REVIEW_HOSTS` and
+ * explicit `allowedHosts` options into a validated lowercase hostname-to-provider map.
+ */
 export function parseAllowedReviewHosts(
   rawEnv?: string,
   explicit?: readonly string[],
@@ -208,6 +216,10 @@ export function parseAllowedReviewHosts(
   return map;
 }
 
+/**
+ * Classify a canonical git remote hostname as `'github'`, `'gitlab'`, or `'unknown'`,
+ * matching public `github.com`/`gitlab.com` and any validated opt-in enterprise hosts.
+ */
 export function detectReviewProvider(
   canonicalHost: string,
   allowedHosts?: readonly string[] | Map<string, ReviewProvider>,
@@ -297,7 +309,7 @@ export function parseGitHubCiChecks(rollup: unknown): PullRequestCiChecks | unde
     } else if (isRecord(rollup.contexts) && Array.isArray(rollup.contexts.nodes)) {
       items = rollup.contexts.nodes;
     } else {
-      const topState = asString(rollup.state)?.toUpperCase();
+      const topState = asTrimmedString(rollup.state)?.toUpperCase();
       if (topState === 'SUCCESS') {
         return { state: 'passing', failing: 0, pending: 0, success: 1 };
       }
@@ -322,10 +334,10 @@ export function parseGitHubCiChecks(rollup: unknown): PullRequestCiChecks | unde
       continue;
     }
 
-    const typename = asString(item.__typename)?.toUpperCase();
-    const status = asString(item.status)?.toUpperCase();
-    const conclusion = asString(item.conclusion)?.toUpperCase();
-    const state = asString(item.state)?.toUpperCase();
+    const typename = asTrimmedString(item.__typename)?.toUpperCase();
+    const status = asTrimmedString(item.status)?.toUpperCase();
+    const conclusion = asTrimmedString(item.conclusion)?.toUpperCase();
+    const state = asTrimmedString(item.state)?.toUpperCase();
 
     if (
       typename === 'STATUSCONTEXT' ||
@@ -381,14 +393,18 @@ export function parseGitLabCiChecks(input: unknown): PullRequestCiChecks | undef
   let rawStatus: string | undefined;
 
   if (typeof input === 'string') {
-    rawStatus = asString(input);
+    rawStatus = asTrimmedString(input);
   } else if (isRecord(input)) {
     const headStatus = isRecord(input.head_pipeline)
-      ? asString(input.head_pipeline.status)
+      ? asTrimmedString(input.head_pipeline.status)
       : undefined;
-    const pipelineStatus = isRecord(input.pipeline) ? asString(input.pipeline.status) : undefined;
+    const pipelineStatus = isRecord(input.pipeline)
+      ? asTrimmedString(input.pipeline.status)
+      : undefined;
     const directStatus =
-      !('head_pipeline' in input) && !('pipeline' in input) ? asString(input.status) : undefined;
+      !('head_pipeline' in input) && !('pipeline' in input)
+        ? asTrimmedString(input.status)
+        : undefined;
     rawStatus = headStatus ?? pipelineStatus ?? directStatus;
   }
 
@@ -409,7 +425,7 @@ export function parseGitLabCiChecks(input: unknown): PullRequestCiChecks | undef
   }
 
   if (isRecord(input)) {
-    const detailed = asString(input.detailed_merge_status)?.toLowerCase();
+    const detailed = asTrimmedString(input.detailed_merge_status)?.toLowerCase();
     if (detailed === 'ci_still_running') {
       return { state: 'pending', failing: 0, pending: 1, success: 0 };
     }
@@ -421,6 +437,10 @@ export function parseGitLabCiChecks(input: unknown): PullRequestCiChecks | undef
   return undefined;
 }
 
+/**
+ * Parse `gh pr view --json ...` stdout into `PullRequestInfo`, returning `null` for
+ * malformed JSON, missing URL/number, or closed/merged pull requests.
+ */
 export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
   if (!rawJson.trim()) {
     return null;
@@ -437,18 +457,19 @@ export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
 
   const num =
     typeof parsed.number === 'number' && Number.isFinite(parsed.number) ? parsed.number : 0;
-  const url = asString(parsed.url);
+  const url = asTrimmedString(parsed.url);
   if (num <= 0 || !url) {
     return null;
   }
 
-  const stateUpper = asString(parsed.state)?.toUpperCase();
+  const stateUpper = asTrimmedString(parsed.state)?.toUpperCase();
   if (stateUpper === 'CLOSED' || stateUpper === 'MERGED') {
     return null;
   }
 
-  const reviewState = asString(parsed.reviewDecision) ?? asString(parsed.review_state);
-  const title = asString(parsed.title);
+  const reviewState =
+    asTrimmedString(parsed.reviewDecision) ?? asTrimmedString(parsed.review_state);
+  const title = asTrimmedString(parsed.title);
   const isDraft = typeof parsed.isDraft === 'boolean' ? parsed.isDraft : undefined;
   const ciChecks = parseGitHubCiChecks(parsed.statusCheckRollup);
 
@@ -462,6 +483,10 @@ export function parseGitHubPrJson(rawJson: string): PullRequestInfo | null {
   };
 }
 
+/**
+ * Parse `glab mr view --output json` stdout (object or single-element array) into
+ * `PullRequestInfo`, returning `null` for invalid payloads or closed/merged merge requests.
+ */
 export function parseGitLabMrJson(rawJson: string): PullRequestInfo | null {
   if (!rawJson.trim()) {
     return null;
@@ -479,18 +504,18 @@ export function parseGitLabMrJson(rawJson: string): PullRequestInfo | null {
 
   const rawNum = candidate.iid ?? candidate.number;
   const num = typeof rawNum === 'number' && Number.isFinite(rawNum) ? rawNum : 0;
-  const url = asString(candidate.web_url) ?? asString(candidate.url);
+  const url = asTrimmedString(candidate.web_url) ?? asTrimmedString(candidate.url);
   if (num <= 0 || !url) {
     return null;
   }
 
-  const stateUpper = asString(candidate.state)?.toUpperCase();
+  const stateUpper = asTrimmedString(candidate.state)?.toUpperCase();
   if (stateUpper === 'CLOSED' || stateUpper === 'MERGED') {
     return null;
   }
 
   const isDraft = Boolean(candidate.draft ?? candidate.work_in_progress);
-  const title = asString(candidate.title);
+  const title = asTrimmedString(candidate.title);
   const reviewState = candidate.approved === true ? 'APPROVED' : stateUpper;
   const ciChecks = parseGitLabCiChecks(candidate);
 

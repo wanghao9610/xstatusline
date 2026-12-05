@@ -314,7 +314,7 @@ export const contextLengthWidget: WidgetDefinition = {
     const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
     const text = raw ? core : withIcon(glyph, core);
 
-    const usedPct = resolveContextUsedPercent(ctx.status) ?? 0;
+    const usedPct = derivedUsedPct ?? 0;
     const color = isZero
       ? 'muted'
       : pickThresholdColor(

@@ -26,6 +26,18 @@ export default defineConfig([
     },
   },
   {
+    files: ['src/**/*.ts'],
+    languageOptions: {
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+    },
+  },
+  {
     files: ['src/render/**/*.ts', 'src/tui/hooks/useSafeInput.ts', 'tests/**/*.{ts,tsx}'],
     rules: {
       'no-control-regex': 'off',

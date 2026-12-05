@@ -422,6 +422,31 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     );
     expect(noisy?.used_pct).toBe(44.6);
     expect(noisy?.period).toBe('5h');
+
+    // Out-of-range numeric timestamps (e.g. nanosecond epoch) never throw RangeError
+    const outOfRange = parseGrokCliUsageResponse(
+      JSON.stringify({
+        status: 'ok',
+        usedPercent: 33.4,
+        resetsAt: 1_796_200_000_000_000_000,
+      }),
+      NOW,
+    );
+    expect(outOfRange?.used_pct).toBe(33.4);
+    expect(outOfRange?.cycle_end).toBeUndefined();
+
+    // Standardizes numeric epoch-seconds (< 1e12) vs epoch-ms (>= 1e12)
+    const secTs = Math.floor((NOW + 3_600_000) / 1_000);
+    const fromSec = parseGrokCliUsageResponse(
+      JSON.stringify({ status: 'ok', usedPercent: 12, resetsAt: secTs }),
+      NOW,
+    );
+    expect(fromSec?.cycle_end).toBe(new Date(secTs * 1_000).toISOString());
+    const fromMs = parseGrokCliUsageResponse(
+      JSON.stringify({ status: 'ok', usedPercent: 12, resetsAt: NOW + 3_600_000 }),
+      NOW,
+    );
+    expect(fromMs?.cycle_end).toBe(new Date(NOW + 3_600_000).toISOString());
   });
 
   it('retries error-only cache on trigger === state only after backoff expires and always on refresh_interval', async () => {

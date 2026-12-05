@@ -275,7 +275,11 @@ function selectModelQuotaBucket(
 
   const req = requestedBucket?.trim();
   if (req && req.toLowerCase() !== 'auto') {
-    if (modelQuotas[req] && Number.isFinite(modelQuotas[req].usedPercent)) {
+    if (
+      Object.prototype.hasOwnProperty.call(modelQuotas, req) &&
+      modelQuotas[req] &&
+      Number.isFinite(modelQuotas[req].usedPercent)
+    ) {
       return [req, modelQuotas[req]];
     }
     const reqLower = req.toLowerCase();
@@ -327,6 +331,10 @@ function selectModelQuotaBucket(
   return pool[0] ?? null;
 }
 
+/**
+ * Render a rolling quota bucket (`rate-limit-5h` or `rate-limit-weekly`) with optional
+ * progress bar, pace indicator, projected end-of-window forecast, limit ETA, and reset countdown.
+ */
 function renderQuotaWidget(
   widgetConfig: WidgetConfig,
   ctx: WidgetContext,

@@ -522,6 +522,53 @@ describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', ()
     expect(freshLive.quotas?.weekly?.usedPercent).toBe(99);
   });
 
+  it('parses numeric-string resetsAt timestamps (epoch seconds and ms) and rejects expired ones', async () => {
+    const cacheDir = makeTempCacheDir();
+    const expiredSecStr = String(Math.floor((NOW + 30_000) / 1_000));
+    const validMsStr = String(NOW + 3 * 86_400_000);
+
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'claude', displayName: 'Claude' },
+        model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+        quotas: {
+          fiveHour: {
+            label: '5h',
+            usedPercent: 35,
+            resetsAt: expiredSecStr,
+          },
+          weekly: {
+            label: '7d',
+            usedPercent: 18,
+            resetsAt: validMsStr,
+          },
+        },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    const turn0 = makeBaseStatus({
+      harness: { id: 'claude', displayName: 'Claude' },
+      model: { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+      quotas: undefined,
+    });
+
+    // Before expiry (+10s): both numeric-string buckets are valid
+    expect(peekStartupCacheQuotas(turn0, { cacheDir, now: NOW + 10_000 })).toEqual({
+      hasFiveHour: true,
+      hasWeekly: true,
+    });
+
+    // After fiveHour numeric-string expiry (+60s): fiveHour rejected, weekly hydrated
+    expect(peekStartupCacheQuotas(turn0, { cacheDir, now: NOW + 60_000 })).toEqual({
+      hasFiveHour: false,
+      hasWeekly: true,
+    });
+    const hydrated = await enrichStartupCache(turn0, { cacheDir, now: NOW + 60_000 });
+    expect(hydrated.quotas?.fiveHour).toBeUndefined();
+    expect(hydrated.quotas?.weekly?.usedPercent).toBe(18);
+  });
+
   it('caps maxTokensByModel at 10 entries, skips grok/generic harnesses, and respects TTL', async () => {
     const cacheDir = makeTempCacheDir();
 

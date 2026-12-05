@@ -168,10 +168,18 @@ function isBucketStillValid(
     if (!Number.isFinite(resetsAt) || resetsAt <= 0) {
       return false;
     }
-    const targetMs = resetsAt < 10_000_000_000 ? resetsAt * 1_000 : resetsAt;
+    const targetMs = resetsAt < 1_000_000_000_000 ? resetsAt * 1_000 : resetsAt;
     return targetMs > now;
   }
   const trimmed = resetsAt.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      return false;
+    }
+    const targetMs = numeric < 1_000_000_000_000 ? numeric * 1_000 : numeric;
+    return targetMs > now;
+  }
   if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
     const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed)) {

@@ -101,7 +101,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function asString(value: unknown): string | undefined {
+function asTrimmedString(value: unknown): string | undefined {
   if (typeof value === 'string') {
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : undefined;
@@ -258,15 +258,17 @@ async function defaultGrokCliRunner(
 }
 
 function normalizeIsoTimestamp(value: unknown): string | undefined {
-  const str = asString(value);
+  const str = asTrimmedString(value);
   if (str) {
     return str;
   }
   const num = asNumber(value);
   if (num !== undefined && num > 0) {
-    const ms = num < 10_000_000_000 ? num * 1_000 : num;
-    const iso = new Date(ms).toISOString();
-    return iso;
+    const ms = num < 1_000_000_000_000 ? num * 1_000 : num;
+    const d = new Date(ms);
+    if (Number.isFinite(d.getTime())) {
+      return d.toISOString();
+    }
   }
   return undefined;
 }
@@ -304,7 +306,7 @@ export function parseGrokCliUsageResponse(
     return null;
   }
 
-  const statusVal = asString(parsed.status);
+  const statusVal = asTrimmedString(parsed.status);
   const rawUsedPct =
     asNumber(parsed.usedPercent) ??
     asNumber(parsed.used_pct) ??
@@ -319,8 +321,8 @@ export function parseGrokCliUsageResponse(
     normalizeIsoTimestamp(parsed.resetsAt) ??
     normalizeIsoTimestamp(parsed.resets_at) ??
     normalizeIsoTimestamp(parsed.cycle_end);
-  const period = asString(parsed.period);
-  const plan = asString(parsed.plan);
+  const period = asTrimmedString(parsed.period);
+  const plan = asTrimmedString(parsed.plan);
 
   let odUsed: number | undefined;
   let odLimit: number | undefined;
@@ -376,7 +378,7 @@ function readGrokUsageCache(cachePath: string, nowMs: number): ReadUsageCacheRes
       };
     }
 
-    const sourceRaw = asString(parsed.source);
+    const sourceRaw = asTrimmedString(parsed.source);
     const source: 'cli' | undefined = sourceRaw === 'cli' ? 'cli' : undefined;
 
     const cache: GrokUsageCachePayload = {
@@ -387,15 +389,19 @@ function readGrokUsageCache(cachePath: string, nowMs: number): ReadUsageCacheRes
         ? { attempted_at: asNumber(parsed.attempted_at) }
         : {}),
       ...(asNumber(parsed.used_pct) !== undefined ? { used_pct: asNumber(parsed.used_pct) } : {}),
-      ...(asString(parsed.cycle_end) !== undefined
-        ? { cycle_end: asString(parsed.cycle_end) }
+      ...(asTrimmedString(parsed.cycle_end) !== undefined
+        ? { cycle_end: asTrimmedString(parsed.cycle_end) }
         : {}),
-      ...(asString(parsed.period) !== undefined ? { period: asString(parsed.period) } : {}),
-      ...(asString(parsed.plan) !== undefined ? { plan: asString(parsed.plan) } : {}),
+      ...(asTrimmedString(parsed.period) !== undefined
+        ? { period: asTrimmedString(parsed.period) }
+        : {}),
+      ...(asTrimmedString(parsed.plan) !== undefined ? { plan: asTrimmedString(parsed.plan) } : {}),
       ...(asNumber(parsed.od_used) !== undefined ? { od_used: asNumber(parsed.od_used) } : {}),
       ...(asNumber(parsed.od_limit) !== undefined ? { od_limit: asNumber(parsed.od_limit) } : {}),
       ...(source !== undefined ? { source } : {}),
-      ...(asString(parsed.error) !== undefined ? { error: asString(parsed.error) } : {}),
+      ...(asTrimmedString(parsed.error) !== undefined
+        ? { error: asTrimmedString(parsed.error) }
+        : {}),
     };
 
     const nowSec = nowMs / 1_000;
@@ -545,6 +551,12 @@ function isShortCyclePeriod(period: string | undefined): boolean | undefined {
   return false;
 }
 
+/**
+ * Map a cached `.usage-cache.json` payload into `NormalizedStatusContext['quotas']`,
+ * routing short cycles (explicit `5h`/`hourly`/`short` or `<= 6h` remaining) to `fiveHour`
+ * and longer cycles to `weekly` without overwriting existing buckets, and attaching any
+ * positive pay-as-you-go usage or cap under `extra['on-demand']`.
+ */
 function buildGrokQuotasFromCache(
   cache: GrokUsageCachePayload | null,
   nowMs: number,
@@ -555,7 +567,7 @@ function buildGrokQuotasFromCache(
   }
 
   const usedPct = asNumber(cache.used_pct);
-  const cycleEndRaw = asString(cache.cycle_end);
+  const cycleEndRaw = asTrimmedString(cache.cycle_end);
   let resetsAt: number | undefined;
   if (cycleEndRaw) {
     const parsedMs = Date.parse(cycleEndRaw);
@@ -706,7 +718,7 @@ export async function enrichGrokUsage(
 
     const quotas = buildGrokQuotasFromCache(effectiveCache, nowMs, status.quotas);
     const quotasChanged = Boolean(quotas && quotas !== status.quotas);
-    const planTier = !status.harness.planTier ? asString(effectiveCache?.plan) : undefined;
+    const planTier = !status.harness.planTier ? asTrimmedString(effectiveCache?.plan) : undefined;
 
     if (!quotasChanged && !planTier) {
       return status;

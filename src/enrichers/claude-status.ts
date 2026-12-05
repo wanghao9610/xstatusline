@@ -84,8 +84,8 @@ function isNoNetworkEnv(env: NodeJS.ProcessEnv): boolean {
 }
 
 function isNetworkAllowed(options?: ClaudeStatusEnrichOptions): boolean {
-  if (options?.allowNetwork === false) {
-    return false;
+  if (options?.allowNetwork !== undefined) {
+    return options.allowNetwork;
   }
   const env = options?.env ?? process.env;
   if (isNoNetworkEnv(env)) {

@@ -7,6 +7,7 @@ import { parsePayload } from '../src/adapters/registry.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { runPipeline } from '../src/core/pipeline.js';
 import { writeCache } from '../src/enrichers/cache.js';
+import { CLAUDE_STATUS_SUMMARY_URL, enrichClaudeStatus } from '../src/enrichers/claude-status.js';
 import {
   DEFAULT_GIT_TIMEOUT_MS,
   enrichGit,
@@ -2255,5 +2256,48 @@ describe('Review enricher: GitHub & GitLab CI check rollup parsing', () => {
     });
     expect(seenCwds).toEqual([fallbackRepo, fallbackRepo]);
     expect(enriched2.vcs?.pr?.number).toBe(78);
+  });
+
+  it('enrichClaudeStatus allows explicit allowNetwork: true to override XSTATUSLINE_NO_NETWORK=1', async () => {
+    const cacheDir = createTempDir('xsl-claude-status-net-override-');
+    const claudeStatus = parsePayload({ cwd: '/tmp/repo' }, { harness: 'claude' });
+    let fetchCalls = 0;
+
+    const fetchImpl = async (url: string): Promise<Response> => {
+      fetchCalls += 1;
+      if (url === CLAUDE_STATUS_SUMMARY_URL) {
+        return new Response(
+          JSON.stringify({
+            status: { indicator: 'none', description: 'All Systems Operational' },
+            incidents: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ incidents: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const blocked = await enrichClaudeStatus(claudeStatus, {
+      cacheDir,
+      now: 1_796_200_000_000,
+      env: { XSTATUSLINE_NO_NETWORK: '1' },
+      fetchImpl,
+    });
+    expect(fetchCalls).toBe(0);
+    expect(blocked.harness.serviceStatus).toEqual({ indicator: '?' });
+
+    const overridden = await enrichClaudeStatus(claudeStatus, {
+      cacheDir,
+      now: 1_796_200_000_000,
+      env: { XSTATUSLINE_NO_NETWORK: '1' },
+      allowNetwork: true,
+      fetchImpl,
+    });
+    expect(fetchCalls).toBe(2);
+    expect(overridden.harness.serviceStatus?.indicator).toBe('none');
+    expect(overridden.harness.serviceStatus?.stale).toBe(false);
   });
 });
