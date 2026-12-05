@@ -4,7 +4,7 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-05
 
 ### Removed
 
@@ -17,6 +17,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `model-quota` on Claude Code is now strictly native (`compat.claude = "native"`), consuming `rate_limits.seven_day_sonnet` and `rate_limits.seven_day_opus` directly from official Claude Code `stdin` payloads.
 - Purely local 30-minute rolling 5h forecast samples (`src/enrichers/usage-history.ts`) now store cache files under `$XDG_CACHE_HOME/xstatusline/usage-history/`.
+
+### Fixed
+
+- **Cross-Harness Context, Cache & Throughput Accuracy**: Aligned context window math across all 4 harnesses (including Claude 2.1+ `modelSettings.autoCompactWindow`), unified prompt cache semantics with full-session transcript aggregation, eliminated token throughput spikes across Grok/Codex/AGY/Claude, guarded bogus `cache-io` percentages without `current_usage`, and recovered synthetic context from transcripts.
+- **Git & Codex MCP Latency Hardening**: Added a 3-tier Git timeout fallback with stale cache recovery and soft-timeout background probing, bounded Codex MCP width probing, and enforced MCP soft budgets for `jj` and `review`.
+- **Runtime, Enricher & TUI Reliability**: Hydrated Claude Turn-0 rate limits with per-bucket startup cache TTLs, guarded stale tmux `COLUMNS` width, scoped 5h usage history per harness/account, handled async spawn errors on background updates, and fixed Powerline merge cap inversion, decimal cycling, and harness override display leaks.
 
 ## [0.2.0] - 2026-12-02
 

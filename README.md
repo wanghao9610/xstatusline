@@ -611,9 +611,11 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
-### Unreleased
+### v0.3.0
 
 - **Account-Safety Hardening (Zero OAuth Token Harvesting)**: Removed the Claude OAuth Usage API enricher (`claude-usage.ts`), Grok's direct `auth.json` / billing HTTP API fallback, the OAuth-only `extra-usage` widget (`76 → 75` widgets), and `fable` quota options so `xstatusline` never extracts provider OAuth tokens or calls private quota/billing endpoints directly. Quota telemetry now relies strictly on official host `stdin`/MCP payloads, official `grok usage --json`, and purely local caches (`startup-cache` & `usage-history`).
+- **Cross-Harness Context, Cache & Speed Accuracy**: Aligned context window calculations (including Claude 2.1+ `modelSettings.autoCompactWindow`), unified prompt cache semantics and full-session transcript aggregation, and eliminated token throughput spikes across all 4 harnesses.
+- **Git/MCP Latency & Runtime Hardening**: Added 3-tier Git timeout fallback with stale cache recovery and background probing, bounded Codex MCP width probing, Turn-0 rate limit hydration, and TUI/updater reliability fixes.
 
 ### v0.2.0
 

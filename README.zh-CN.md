@@ -611,9 +611,11 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
-### Unreleased
+### v0.3.0
 
 - **账号安全加固（彻底移除 OAuth 凭证复用）**：完全移除 Claude OAuth Usage API 增强器（`claude-usage.ts`）、Grok 直读 `auth.json` / 账单 HTTP 回退路径、纯 OAuth 组件 `extra-usage`（`76 → 75` 个组件）及 `fable` 配额选项，杜绝第三方复用 OAuth Token 调用私有接口触发风控/封号的风险；额度数据全面回归官方宿主 `stdin`/MCP 下发、官方 `grok usage --json` 与纯本地缓存（`startup-cache`、`usage-history`）。
+- **跨宿主上下文、缓存与速率准确性对齐**：对齐 4 个宿主的上下文窗口计算（支持 Claude 2.1+ `modelSettings.autoCompactWindow`），统一提示词缓存语义与全会话 transcript 聚合，并消除各宿主下的 token 吞吐量毛刺。
+- **Git/MCP 延迟与运行时加固**：新增 3 级 Git 超时回退、过期缓存恢复与后台异步探测，限制 Codex MCP 宽度探测耗时，完善 Turn-0 限流预热及 TUI/更新器稳定性修复。
 
 ### v0.2.0
 
