@@ -162,7 +162,7 @@ xsl uninstall all
 - **顶部粘性多宿主实时预览**：按 `Tab` 或 `1`–`4` 在 **Claude Code / Antigravity (`agy`) / Grok / Codex** 之间实时切换预览；按 `v` 展开**四宿主同屏对比模式**；按 `w` 循环模拟终端宽度（`Auto → 120 → 80 → 60`）即时检验窄屏截断效果。
 - **按宿主覆盖作用域（Harness Override Scope）**：进入 `🔀 Harness Overrides` 选中任意宿主后，顶部切换为对应徽标的作用域标识（`[✻ Claude Override]`、`[✦ AGY Override]`、`[⊘ Grok Override]`、`[❖ Codex Override]`），随后直接复用同一套 **Edit Lines / Edit Colors / Powerline & Themes / Terminal Options / Scope Overrides** 编辑器，未设置的字段自动继承 Global 配置；按 `r` 可随时将单个字段重置回 Global 继承。
 - **OKLab 渐变色、括号淡化与数字格式化**：在 **Edit Colors** 中按 `g` 打开 **OKLab 渐变选择器**（15 套预设或自定义 Hex 色标），按 `d` 循环切换 `dim`（`off → whole → parens`）；在 **Global / Scope Overrides** 中切换 **Minimalist Mode**、**Padding Side**、**Inherit Separator Colors**、按类型编辑 **Number Formatting**，或在 **Override Foreground** 上按 `g` 设置整行连续渐变；在 **Edit Widgets** 中按 `.` 快速切换单组件数字格式，按 `x` 切换 `excludeFromAutoAlign`。
-- **实时同步的 75 组件选项与缓存 TTL**：在 `WidgetConfigModal` 中修改任意组件选项（含自定义 `glyph`、时区/本地化、`effort` 括号与分级着色、`cache-io`/`spend-limit`/`quota-timer`/`model-quota` 模式切换等）时顶部预览即时刷新，按 `Esc` 保留更改并关闭；在 **Terminal Options** 中可直接调整 `Git Cache TTL`、`Custom Cmd Cache TTL` 与 `Width Cache TTL`。
+- **实时同步的 75 组件选项与缓存 TTL**：在 `WidgetConfigModal` 中修改组件选项（含自定义 `glyph`、`effort` 括号与分级着色、`cache-io`、`spend-limit`、`quota-timer` 窗口/指标/时间格式、`model-quota` 等）时顶部预览即时刷新，按 `Esc` 保留更改并关闭（`quota-timer` 的 `timezone`/`locale` 等进阶选项可直接通过 `settings.json` 配置）；在 **Terminal Options** 中可直接调整 `Git Cache TTL`、`Custom Cmd Cache TTL` 与 `Width Cache TTL`。
 - **安全安装中心与宿主参数管理**：进入 `🔌 Install & Manage Harnesses` 一览四大 CLI 的检测版本与 Hook 状态，编辑各宿主运行参数（Claude `refreshInterval` / `hideVimModeIndicator` / `skills` Hook 同步、AGY `stack_with_default`、Grok `refresh_interval`），切换调用方式（`global` / `npx` / `local`）、在落盘前弹窗核对完整 Diff、按 `A` 一键安装全部已检测到但尚未安装的宿主、运行 `🩺 Doctor` 诊断，或导入 `ccstatusline` 配置（`I`）。
 - **配置导出、分享码、合并导入与损坏恢复**：在主菜单进入 `📦 Export / Import Config`，可导出 JSON 或紧凑 `xsl1:...` 分享码（提供 `🔒 Strip Custom Commands` 一键脱敏）；支持从文件、剪贴板或粘贴内容导入（自动识别原生 JSON、`xsl1:...`、`ccstatusline` v1–v4），并可自由选择 **Replace All（全量替换）** 或 **Merge（合并导入）** 查看变更摘要，遇到 `custom-command` 自动弹出安全审查弹窗。若启动时检测到磁盘 `settings.json` 损坏，顶部将显示恢复横幅，并在 `Ctrl+S` 保存前弹出二次确认（同时生成 `.bak` 备份），杜绝误覆写。
 - **输入态防误触锁**：在搜索框、自定义文本、路径/粘贴输入弹窗或 `#RRGGBB` 十六进制输入框中输入文字时，单键导航热键（`j`/`k`/`Tab`/`v`/`w`/`1–4`）会自动暂停，避免打字误触发。
@@ -191,12 +191,13 @@ xsl uninstall all
 | **配色编辑器 (`ColorMenu`)** | `←` / `→` · `f` / `b` / `d` | 切换预设色 · 切换前景/背景目标 / 切换粗体 / 轮换 `dim`（`off → whole → parens`） |
 | **配色编辑器 (`ColorMenu`)** | `a` / `h` / `g` | 打开 ANSI 256 色网格（`↑↓←→`/`hjkl` 移动，`Enter` 确认）/ 输入 `#RRGGBB` Hex / 打开 **OKLab 渐变选择器** |
 | **配色编辑器 (`ColorMenu`)** | `c` / `r` / `[` `]` | 复制当前主题色到本行 / 重置单个 Widget 配色 / 切换编辑行 |
+| **主菜单 / 终端选项** | `u` | 打开 **Update Manager** 更新弹窗（`UpdateModal`），检查或安装 `xstatusline` 更新 |
 | **Powerline / 终端 / 全局覆盖** | `←`/`→`/`Space`/`Enter` · `a`/`h`/`g` · `r` | 调整选项（含 `Minimalist Mode`、`Padding Side`、`Inherit Separator Colors`、`Number Formatting`、缓存 TTL、Codex 选项）· ANSI 256 / Hex / 渐变取色（全局 FG/BG）· 清除颜色或重置回 Global |
 | **宿主覆盖菜单 (`HarnessOverridesMenu`)** | `Enter` / `r` / `g` | 进入选中宿主覆盖作用域 / 重置选中宿主全部覆盖 / 返回 Global 作用域 |
 | **安装管理中心 (`InstallMenu`)** | `←` / `→` | 切换命令调用方式（`global` / `npx` / `local`） |
 | **安装管理中心 (`InstallMenu`)** | `Enter` / `A` | 弹窗确认 Diff 并安装或卸载选中宿主 / 一键安装全部已检测但未安装的宿主（`Enter`/`y` 确认，`Esc`/`n` 取消） |
-| **安装管理中心 (`InstallMenu`)** | `P` / `I` / `D` | 编辑宿主参数与 Claude `skills` Hook / 导入 `ccstatusline` 配置 / 打开 `Doctor` 环境诊断 |
-| **导出与导入 (`TransferMenu`)** | `Enter` · `←`/`→`/`Space` | 执行选中的导出/导入操作（支持 **Replace All** 与 **Merge**）· 切换 `Strip Custom Commands` 开关 |
+| **安装管理中心 (`InstallMenu`)** | `P` / `H` / `I` / `D` | 编辑宿主参数 / 同步 Claude `skills` Hook / 导入 `ccstatusline` 配置 / 打开 `Doctor` 环境诊断 |
+| **导出与导入 (`TransferMenu`)** | `Enter` · `←`/`→`/`Space` · `m` | 执行选中的导出/导入操作 · 切换 `Strip Custom Commands` 开关 · 切换导入模式（**Replace All** 与 **Merge**） |
 | **文本输入弹窗 (`TextInputModal`)** | `Enter` / `Ctrl+U` / `Esc` | 提交文件路径或粘贴的分享码/JSON / 清空输入 / 取消 |
 | **导入安全审查弹窗 (`ImportSecurityModal`)** | `↑`/`↓`（`j`/`k`）+ `Enter` · `V` · `S` / `A` / `Esc` | 审查检测到的 `custom-command` · 展开/折叠全部命令（`V`）· 剥离并加载（`S`）/ 信任并保留（`A`）/ 取消（`Esc`） |
 
@@ -249,7 +250,7 @@ xsl uninstall all
 | `model` | Model | 当前模型名称（可选附带推理档位） | 🟢 | 🟢 | 🟢 | 🟢 | `format`: `full` \| `compact`, `showReasoning` (`true`), `showIcon` |
 | `context-bar` | Context Progress Bar | 带预警阈值变色的上下文占用进度条（支持 16 格 `line` 风格与反向填充） | 🟢 | 🟢 | 🟢 | 🟢 | `width`（默认 `10`，`line` 为 `16`）, `style`: `blocks` \| `line` \| `braille` \| `ascii` \| `dots`, `warnAt` (`70`), `dangerAt` (`85`), `showPercentage` (`false`), `invertFill` (`false`), `hideWhenZero` |
 | `context-percentage` | Context Percentage | 上下文已用或剩余百分比 | 🟢 | 🟢 | 🟢 | 🟢 | `mode`: `used` \| `remaining`, `warnAt` (`70`), `dangerAt` (`85`), `hideWhenZero`, `numberFormat` |
-| `context-usable` | Context Usable % | 按自动压缩阈值归一化的可用上下文占比（兼容 Claude 分层配置与 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`） | 🟢 | 🟢 | 🟢 | 🟢 | `threshold` (`80`), `warnAt` (`70`), `dangerAt` (`85`), `hideWhenZero`, `numberFormat` |
+| `context-usable` | Context Usable % | 按自动压缩阈值归一化的可用上下文占比（兼容 Claude 分层配置与 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`） | 🟢 | 🟢 | 🟢 | 🟢 | `threshold` (`auto`), `warnAt` (`70`), `dangerAt` (`85`), `hideWhenZero`, `numberFormat` |
 | `context-length` | Context Length | 已用 / 上限 Token 数（如 `84.2k/200k`） | 🟢 | 🟢 | 🟢 | 🟢 | `showMax` (`true`), `warnAt` (`70`), `dangerAt` (`85`), `showIcon`, `hideWhenZero`, `numberFormat` |
 | `context-window` | Context Window Size | 模型最大上下文窗口容量（如 `200k`、`1M`；支持环境变量覆盖与 `[1m]` 推断） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `numberFormat`, `rawValue` |
 | `exceeds-200k` | >200k Alert | 上下文超过 200k Token 时的高可见度告警徽标 | 🟢 | 🟢 | ⚫ | ⚫ | `style`: `badge` \| `text`, `rawValue` |
@@ -616,7 +617,8 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 
 ### v0.2.0
 
-- **新增组件与跨宿主能力解锁**：扩增内置组件覆盖全部 5 大分类——新增 `session-id`、`active-agent`、`artifacts`、`background-tasks`、`pending-input`、`profile`、`skills`、`voice-status`、`remote-control`、`claude-status`、`context-window`、`exceeds-200k`、`compaction-count`、`cache-io`、`cache-misses`、`last-cache-miss`、`spend-limit`、`model-quota`、`quota-timer`、`added-dirs`、`git-root-dir`、`git-sha`、`git-ci-status`、`git-fork`、`vcs-revision`、`free-memory`、`terminal-width` 与 `link`；解锁 Codex 有状态 MCP 计时（`session-clock`/`turn-timer`/`turn-count`）、Claude `sandbox`/`account`、Grok `account`/`spend-limit`、AGY `hg` 与 `Accept Edits` 以及 `line` 进度条与时间游标（`▏`）。
+- **28 个新增组件与跨宿主能力解锁**：扩增内置组件覆盖全部 5 大分类——新增 `session-id`、`active-agent`、`artifacts`、`background-tasks`、`pending-input`、`profile`、`skills`、`voice-status`、`remote-control`、`claude-status`、`context-window`、`exceeds-200k`、`compaction-count`、`cache-io`、`cache-misses`、`last-cache-miss`、`spend-limit`、`model-quota`、`quota-timer`、`added-dirs`、`git-root-dir`、`git-sha`、`git-ci-status`、`git-fork`、`vcs-revision`、`free-memory`、`terminal-width` 与 `link`；解锁 Codex 有状态 MCP 计时（`session-clock`/`turn-timer`/`turn-count`）、Claude `sandbox`/`account`、Grok `account`/`spend-limit`、AGY `hg` 与 `Accept Edits` 以及 `line` 进度条与时间游标（`▏`）。
+- **手动与自动更新（`xsl update` 与 `UpdateModal`）**：新增 `xsl update` CLI 命令（`--check`、`--status`、`--dry-run`、`--yes`、`--force`、`--version`、`--channel`、`--method`、`--mode`、`--interval`）、双源版本检查（npm Registry 主源 + GitHub Releases 回退）、安装方式自动识别与可选后台自动更新（`update.mode: "notify" | "auto" | "off"`），以及交互式 TUI **Update Manager** 弹窗（主菜单 / 终端选项按 `u`）。
 - **11 套精选主题与 OKLab 渐变渲染引擎**：新增 4 套 WCAG AA 主题（`monokai`、`solarized`、`one-dark`、`nord-aurora`）、共享零依赖 OKLab 渐变引擎（15 套预设或自定义 Hex 色标，支持单组件与整行前景连续渐变，Codex UI Tree 按胶囊采样严守 256 节点上限）、统一 `numberFormat`（`precise`/`compact`/`whole`）、`minimalistMode`、`dim: "parens"`、`defaultPaddingSide`、`inheritSeparatorColors`、`excludeFromAutoAlign` 及损坏配置保护（`[! config error]` 告警且不覆写磁盘）。
 - **按需懒加载增强器与 `--hook` 集成**：新增共享 HTTP/HTTPS/SOCKS5 代理层、只读 Jujutsu（`jj --ignore-working-copy`）、`.git` mtime 缓存与上游 Fork 探测、`gh`/`glab` CI 检查汇总、Claude 本地分层配置（`CLAUDE_CONFIG_DIR`）、静默 `xsl --hook`/`xsl hook` 技能追踪、`status.claude.com` 48h 健康色条及 30 分钟本地滚动配额预测。
 - **宿主参数安装器、TUI 升级与 `ccstatusline` v4 + 合并导入**：新增 `--refresh-interval`、`--[no-]hide-vim-indicator`、`--[no-]stack-with-default`、`--sync-hooks`、`CLAUDE_CONFIG_DIR` 支持、Codex legacy 自动映射、`ccstatusline` v1–v4 迁移、`xsl import --merge` 以及 TUI 渐变选择器 / 宿主参数编辑 / 合并导入 / 损坏配置覆盖确认。

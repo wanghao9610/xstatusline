@@ -39,6 +39,11 @@ const tokenCacheSemanticsMap = new WeakMap<
   TokenCacheSemantics
 >();
 
+/**
+ * Attach non-enumerable `TokenCacheSemantics` metadata to a `NormalizedStatusContext['tokens']`
+ * object via a `WeakMap` so downstream widgets know cache scope and input denominator semantics
+ * without polluting serialized JSON output.
+ */
 export function setTokenCacheSemantics(
   tokens: NonNullable<NormalizedStatusContext['tokens']> | undefined,
   semantics: TokenCacheSemantics,
@@ -48,6 +53,10 @@ export function setTokenCacheSemantics(
   }
 }
 
+/**
+ * Retrieve the `TokenCacheSemantics` metadata attached to a `NormalizedStatusContext['tokens']`
+ * object, or `undefined` when no scope/denominator metadata was recorded.
+ */
 export function getTokenCacheSemantics(
   tokens: NonNullable<NormalizedStatusContext['tokens']> | undefined,
 ): TokenCacheSemantics | undefined {
@@ -534,6 +543,11 @@ const contextWindowMetaMap = new WeakMap<
   ContextWindowMeta
 >();
 
+/**
+ * Attach non-enumerable `ContextWindowMeta` (`usableThreshold`, `autoCompactTokenLimit`,
+ * `usedTokensSynthetic`) to a `NormalizedStatusContext['contextWindow']` object via a `WeakMap`
+ * so downstream widgets and enrichers share context-window provenance without altering JSON output.
+ */
 export function setContextWindowMeta(
   cw: NonNullable<NormalizedStatusContext['contextWindow']> | undefined,
   meta: ContextWindowMeta,
@@ -543,6 +557,10 @@ export function setContextWindowMeta(
   }
 }
 
+/**
+ * Retrieve the `ContextWindowMeta` attached to a `NormalizedStatusContext['contextWindow']`
+ * object, or `undefined` when no provenance metadata was recorded.
+ */
 export function getContextWindowMeta(
   cw: NonNullable<NormalizedStatusContext['contextWindow']> | undefined,
 ): ContextWindowMeta | undefined {
@@ -621,7 +639,8 @@ export function deriveContextWindow(
     rawUsedPercent < 99 &&
     rawRemainingPercent === 0
   ) {
-    // Single-side zero-initialized `remaining_percentage: 0` alongside non-saturated `used_percentage`.
+    // Single-side zero-initialized `remaining_percentage: 0` alongside non-saturated `used_percentage`
+    // (`< 99` preserves integer-rounded `99.x%` used / `0%` remaining pairs).
     rawRemainingPercent = undefined;
   } else if (
     rawRemainingPercent !== undefined &&
@@ -629,7 +648,8 @@ export function deriveContextWindow(
     rawRemainingPercent < 99 &&
     rawUsedPercent === 0
   ) {
-    // Single-side zero-initialized `used_percentage: 0` alongside partial `remaining_percentage`.
+    // Single-side zero-initialized `used_percentage: 0` alongside partial `remaining_percentage`
+    // (`< 99` preserves integer-rounded `0%` used / `99.x%` remaining pairs).
     rawUsedPercent = undefined;
   }
 

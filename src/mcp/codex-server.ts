@@ -407,7 +407,7 @@ export interface CodexTtyProcessInfo {
 export interface CodexWidthTrackerOptions {
   /** Cache TTL for `stty` / `tmux` width reads (default: 1500ms). */
   widthTtlMs?: number;
-  /** Cache TTL for interactive `codex` TUI process discovery (default: 10_000ms). */
+  /** Cache TTL for interactive `codex` TUI process discovery (default: 5_000ms). */
   discoveryTtlMs?: number;
   /** Maximum time to wait for cold discovery on the first poll (default: 350ms). */
   coldTimeoutMs?: number;
@@ -787,6 +787,8 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
       const now = getNow();
       const isCold = discoveredAt === 0;
       const startMs = performance.now();
+      // Warm polls allow one `stty`/`tmux` subprocess timeout (200ms) plus 50ms scheduling
+      // headroom so cache misses finish cleanly without crowding the 700ms MCP render guard.
       const totalBudgetMs = isCold ? coldTimeoutMs : SUBPROCESS_TTY_TIMEOUT_MS + 50;
       const remainingBudgetMs = (): number =>
         Math.max(0, Math.floor(totalBudgetMs - (performance.now() - startMs)));

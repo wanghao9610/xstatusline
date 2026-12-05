@@ -1006,6 +1006,20 @@ function buildZeroSubprocessFallback(
   };
 }
 
+/**
+ * Execute a 3-tier git probe for `normalizedCwd` and optionally persist the result to disk cache.
+ *
+ * Tier 1 runs `git status`, `diff --numstat`, `rev-parse`, and `remote get-url` (`origin`/`upstream`)
+ * in parallel under `timeoutMs` (default 1500ms blocking, 3000ms background), streaming settled
+ * sub-results into `partialLive` so soft-timeout fallbacks can reuse already-completed metadata.
+ * On transient status timeout/buffer errors, Tier 2 retries tracked-only `git status` under
+ * `Math.min(timeoutMs, fallbackStatusTimeoutMs)` (800ms blocking, 1500ms background; worst-case
+ * cumulative bound `1500+800+1500 = 3800ms` blocking or `3000+1500 = 4500ms` background with
+ * fallback remote resolution). If status still fails, Tier 3 merges stale positive cache and/or
+ * zero-subprocess `.git/HEAD` data with live partial results without poisoning the cache.
+ * Disk persistence is gated by `shouldPersistCache` (monotonic sequence check) and re-verified
+ * against the current `.git` mtime fingerprint.
+ */
 async function executeGitProbe(
   normalizedCwd: string,
   cacheKey: string,
@@ -1360,6 +1374,18 @@ async function executeGitProbe(
   return { result, wroteDiskCache };
 }
 
+/**
+ * Probe git repository metadata for `cwd` with `.git` mtime-fingerprinted disk caching and
+ * optional non-blocking soft timeouts for long-lived daemons (e.g. Codex MCP).
+ *
+ * Checks the mtime-validated disk cache first (self-healing stale negative entries whenever
+ * `.git` exists). Without `softTimeoutMs`, awaits `executeGitProbe` directly. With
+ * `softTimeoutMs`, checks `daemonFallbackCache`, deduplicates concurrent cacheable probes in
+ * `inFlightGitProbes` under a monotonic `latestSoftProbeSeq` sequence guard (so older probes
+ * cannot overwrite newer cache state), and races the probe against `softTimeoutMs`: if the
+ * soft budget expires first, returns an immediate zero-subprocess fallback (enriched with any
+ * settled `partialLive` fields) while the background probe finishes and warms the cache.
+ */
 export async function probeGitStatus(
   cwd: string,
   options?: GitEnrichOptions,
@@ -1554,6 +1580,11 @@ export async function probeGitStatus(
   );
 }
 
+/**
+ * Enrich a `NormalizedStatusContext` with live/cached Git repository metadata from its workspace
+ * directory. Skips Jujutsu (`vcs.type === 'jj'`) repositories, merges probed fields without
+ * clobbering host-provided `vcs` or `workspace.repoRoot` values, and never throws.
+ */
 export async function enrichGit(
   status: NormalizedStatusContext,
   options?: GitEnrichOptions,

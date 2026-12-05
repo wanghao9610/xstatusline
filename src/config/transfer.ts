@@ -684,8 +684,9 @@ function mergeSingleHarnessOverride(
 
 /**
  * Overlay only explicitly present fields from `parsed` onto `current` without mutating either input.
- * Deep-merges `powerline`, `codex`, `numberFormat`, `cache`, and per-harness `overrides` while
- * preserving untouched local settings and harness overrides, then validates against `StatuslineConfigSchema`.
+ * Deep-merges `powerline`, `codex`, `numberFormat`, `cache`, `update`, and per-harness `overrides`
+ * while preserving untouched local settings and harness overrides, then validates against
+ * `StatuslineConfigSchema`.
  */
 export function mergeImportedConfig(
   current: StatuslineConfig,

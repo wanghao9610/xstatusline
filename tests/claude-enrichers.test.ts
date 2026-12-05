@@ -197,7 +197,7 @@ describe('claude-settings enricher', () => {
         homeDir,
       }),
     ).toBeCloseTo(0.08, 6);
-    // Upper clamp at 1_000_000 and capped at maxTokens (200k): (200k / 200k) * 0.8 = 0.8
+    // Capped at maxTokens (200k): (200k / 200k) * 0.8 = 0.8
     expect(
       resolveClaudeUsableContextRatio(200_000, projectDir, {
         env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '2M' },

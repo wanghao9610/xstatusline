@@ -6,6 +6,7 @@ Security fixes are applied to the latest release on the `main` branch:
 
 | Version | Supported |
 | :--- | :--- |
+| `0.2.x` | Yes |
 | `0.1.x` | Yes |
 
 ## Reporting a Vulnerability

@@ -372,7 +372,7 @@ export function TerminalOptionsMenu({
   );
   const hintMaxWidth = Math.max(16, width - 2 - labelColWidth - 2 - valueColWidth - 2);
 
-  // Adaptive rowGap + virtual scroll for 24-row terminals while displaying all 10 rows on >= 30 rows.
+  // Adaptive rowGap + virtual scroll for 24-row terminals while displaying all 13 rows on >= 30 rows.
   const previewCardRows = estimatePreviewCardRows(tokens);
   const chromeRows =
     2 * tokens.pagePaddingY +

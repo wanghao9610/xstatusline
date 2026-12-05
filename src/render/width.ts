@@ -523,7 +523,7 @@ export function probeLiveTerminalWidth(
 /**
  * Detect available terminal column width using:
  * `COLUMNS` env var -> `process.stderr.columns` -> `process.stdout.columns` ->
- * optional live TTY probe (`/dev/tty` -> ancestor TTY `stty size`) -> fallback (120).
+ * optional live probe (`tmux` pane width -> `/dev/tty` -> ancestor TTY `stty size`) -> fallback (120).
  */
 export function getTerminalWidth(
   fallback = 120,
@@ -560,8 +560,8 @@ export function getTerminalWidth(
 }
 
 /**
- * Detect live terminal column width including controlling `/dev/tty` and ancestor-process
- * TTY probing for piped hook subprocesses (e.g. Claude Code statusline).
+ * Detect live terminal column width including `tmux` pane probing, controlling `/dev/tty`,
+ * and ancestor-process TTY probing for piped hook subprocesses (e.g. Claude Code statusline).
  */
 export function detectLiveTerminalWidth(fallback = 120): number {
   return getTerminalWidth(fallback, process.env, { probeTty: true });

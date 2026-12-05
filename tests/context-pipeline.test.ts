@@ -361,7 +361,7 @@ describe('Context calculation end-to-end across all harnesses', () => {
         thread: {
           id: 'thr_defer_e2e',
           workspace: { cwd: projectDir },
-          model: { id: 'gpt-5.4' }, // cached at 258_400 from #8, let's use a fresh model seeded at 200k
+          model: { id: 'gpt-5.4' }, // reuses gpt-5.4's 258_400 maxTokens cached from step #8
           usage: {
             auto_compact_token_limit: 180_000,
             last_token_usage: {

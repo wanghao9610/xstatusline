@@ -826,6 +826,14 @@ async function hashFileSlice(
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+/**
+ * Attempt to resume an incremental v3 full-session transcript scan from the on-disk cache.
+ *
+ * Validates cache schema version (`3`), `harnessId`, integer byte bounds (`0 < offset <= stat.size`),
+ * file inode (`ino`), same-size `mtimeMs` stability (`<= 0.5ms`), accumulator/dedup-map integrity,
+ * and 3-region SHA-256 content hashes (`head`, `mid`, and `end` slices within `[0, offset)`).
+ * Returns `null` on any mismatch so truncated, rotated, or rewritten transcripts trigger a full rescan.
+ */
 async function tryResumeFullSessionCache(
   handle: fs.FileHandle,
   resolvedPath: string,
@@ -1278,6 +1286,12 @@ function hasExactContextTokens(status: NormalizedStatusContext): boolean {
   );
 }
 
+/**
+ * Fast-path gate that determines whether `enrichTranscript` needs to open and inspect the
+ * transcript file for any missing baseline metrics (duration, tokens, exact non-synthetic
+ * context tokens) or opted-in widget requirements (turns, compactions, speed, Claude/AGY
+ * session cache volumes/ratios, or cache TTL anchor). Keeps unused renders at zero disk I/O.
+ */
 function needsTranscriptEnrichment(
   status: NormalizedStatusContext,
   options?: TranscriptEnrichOptions,
@@ -1329,6 +1343,16 @@ function needsTranscriptEnrichment(
   );
 }
 
+/**
+ * Enrich a `NormalizedStatusContext` from its local JSONL transcript file when required by
+ * missing payload fields or active widgets.
+ *
+ * Short-circuits via `needsTranscriptEnrichment`, reads a bounded head peek and tail slice
+ * (plus an incremental v3-cached full-session scan when exact session cache totals or TTL
+ * anchors are requested), and fills missing session duration, exact context tokens, turn and
+ * compaction counts, token throughput (full-session or rolling window), and prompt cache
+ * totals without clobbering authoritative native host values. Never throws.
+ */
 export async function enrichTranscript(
   status: NormalizedStatusContext,
   options?: TranscriptEnrichOptions,

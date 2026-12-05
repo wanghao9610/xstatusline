@@ -836,7 +836,7 @@ export function TransferMenu({
     headingRows +
     (2 + tokens.sectionGap);
   const groupBoundaries = 1;
-  const intraGroupGaps = items.length - 2; // 3 gaps in group 0 + 2 gaps in group 1
+  const intraGroupGaps = items.length - 2; // 3 gaps in group 0 + 3 gaps in group 1
   const fitsWith = (rGap: number, gGap: number): boolean =>
     chromeRows + items.length + intraGroupGaps * rGap + groupBoundaries * gGap <=
     tokens.terminalRows;

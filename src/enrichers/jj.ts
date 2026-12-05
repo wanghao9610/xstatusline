@@ -26,7 +26,11 @@ export interface JjEnrichOptions {
   softTimeoutMs?: number;
   /** Cache TTL in ms (default: 2_000). Set to `0` to bypass caching. */
   cacheTtlMs?: number;
-  /** Optional cache TTL in seconds (overrides `cacheTtlMs` when provided). */
+  /**
+   * Optional cache TTL in seconds (overrides `cacheTtlMs` when provided).
+   * Unlike `cacheTtlMs: 0` (which bypasses caching), `cacheTtlSeconds: 0` falls back to
+   * the default 2_000ms TTL.
+   */
   cacheTtlSeconds?: number;
   cacheDir?: string;
   now?: number;
@@ -202,9 +206,8 @@ export function parseJjLogOutput(stdout: string): ParsedJjLog | null {
       }
       case 'description': {
         matchedAnyField = true;
-        const firstLine = value.split(/\r?\n/)[0]?.trim();
-        if (firstLine) {
-          jjDescription = firstLine;
+        if (value) {
+          jjDescription = value;
         }
         break;
       }

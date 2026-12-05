@@ -23,11 +23,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **29 New Widgets (47 → 76 total)** across all 4 harnesses (**Claude Code**, **Antigravity CLI (`agy`)**, **Grok CLI**, **Codex CLI**):
-  - Context, cache & compaction: `cache-ttl`, `cache-miss`, `compaction-count`
-  - Quotas, billing & spending: `spend-limit`, `extra-usage`, `quota-timer`, `quota-detail`, `model-quotas`
-  - Workspace, VCS & CI: `project-dir`, `added-dirs`, `worktree-origin`, `git-ci-status`, `git-fork`, `vcs-revision` (native Jujutsu `jj` & Mercurial `hg`)
-  - Host, session & status: `model-id`, `provider-id`, `account`, `plan-tier`, `reviewer`, `fs-access`, `skills`, `voice-status`, `remote-control`, `claude-status`
-  - System & custom: `memory-usage`, `cpu-load`, `time`, `date`, `link`
+  - Context, cache & compaction: `context-window`, `exceeds-200k`, `compaction-count`, `cache-io`, `cache-misses`, `last-cache-miss`
+  - Quotas, billing & spending: `spend-limit`, `extra-usage`, `model-quota`, `quota-timer`
+  - Session & agent: `session-id`, `active-agent`, `artifacts`, `background-tasks`, `pending-input`, `profile`, `skills`, `voice-status`, `remote-control`, `claude-status`
+  - Workspace, VCS & CI: `added-dirs`, `git-root-dir`, `git-sha`, `git-ci-status`, `git-fork`, `vcs-revision` (native Jujutsu `jj` & Mercurial `hg`)
+  - System & custom: `free-memory`, `terminal-width`, `link`
 - **Manual & Automatic Updates (`xsl update`)**:
   - New `xsl update` CLI command (`--check`, `--status`, `--dry-run`, `--yes`, `--force`, `--version`, `--channel`, `--method`, `--source`, `--registry`, `--mode`, `--interval`, `--set-channel`, plus shorthand actions `auto`/`notify`/`off`/`check`/`status`).
   - Dual-source release checks (npm Registry primary + GitHub Releases fallback) with automatic install-method detection (`npm`, `pnpm`, `yarn`, `bun`, `npx`/`dlx`, and clean local Git checkout), atomic PID locking, private cache (`0o700`/`0o600`), and opt-in non-blocking background auto-updates (`update.mode: "notify" | "auto" | "off"`).

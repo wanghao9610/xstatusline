@@ -8,7 +8,6 @@ import { hashCacheKey } from './cache.js';
 
 export const CLAUDE_DEFAULT_USABLE_RATIO = 0.8;
 export const CLAUDE_AUTO_COMPACT_WINDOW_MIN = 100_000;
-export const CLAUDE_AUTO_COMPACT_WINDOW_MAX = 1_000_000;
 const MAX_SETTINGS_FILE_BYTES = 2 * 1024 * 1024;
 const TOKEN_COUNT_RE = /^(\d+(?:[,_]\d+)*(?:\.\d+)?|\.\d+)\s*([kKmM])?$/;
 
@@ -21,7 +20,7 @@ export interface ClaudeSettingsOptions {
   claudeConfigDir?: string;
   /** Optional project root directory (checked alongside `cwd` when they differ). */
   projectDir?: string;
-  /** Optional active model identifier used to match `autoCompactWindow.byModel` entries. */
+  /** Optional active model identifier used to match `modelSettings.<model>.autoCompactWindow` and `autoCompactWindow.byModel` entries. */
   modelId?: string;
   /** Skip reading `.claude.json` for `accountEmail` (e.g. when caller already resolved it). */
   skipAccountEmail?: boolean;
@@ -466,7 +465,7 @@ export function readClaudeLayeredSettings(
           if (!extracted.autoCompactWindowIsAuto && extracted.autoCompactWindow !== undefined) {
             merged.autoCompactWindow = extracted.autoCompactWindow;
           }
-          // Matching Claude Code 2.1+'s `ALn()` precedence: a top-level `autoCompactWindow`
+          // Matching Claude Code 2.1+ layered settings precedence: a top-level `autoCompactWindow`
           // in a higher-priority layer supersedes lower-priority layers' defaults AND per-model
           // overrides, while preserving this layer's own `modelSettings`/`byModel` entries.
           stopLowerAutoCompact = true;
@@ -488,7 +487,7 @@ export function readClaudeLayeredSettings(
     }
 
     // Legacy global config fallback (`~/.claude.json` top-level `autoCompactEnabled`), matching
-    // Claude Code's `Ad("autoCompactEnabled", ...)` precedence when unset in `settings*.json`.
+    // Claude Code's fallback to local global config when `autoCompactEnabled` is unset in `settings*.json`.
     if (merged.autoCompactEnabled === undefined) {
       if (options?.legacyAutoCompactEnabled !== undefined) {
         if (typeof options.legacyAutoCompactEnabled === 'boolean') {
@@ -698,8 +697,9 @@ function resolveClaudeUsableContextMeta(
  * Rules:
  * - `DISABLE_AUTO_COMPACT` / `DISABLE_COMPACT` (`1|true|yes|on`, process env or `settings.env`)
  *   or `autoCompactEnabled === false` disables auto-compaction -> `1` (100% of window usable).
- * - `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (number or `k`/`M`, clamped `100_000..1_000_000`, capped at
- *   `maxTokens`) takes precedence over layered `autoCompactWindow` (number/string or `{ default, byModel }`).
+ * - `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (number or `k`/`M`, floored at `100_000` and capped at
+ *   `maxTokens`) takes precedence over layered `modelSettings.<model>.autoCompactWindow` and
+ *   `autoCompactWindow` (number/string/`"auto"` or `{ default, byModel }`).
  * - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (`1..100`) can lower the default 80% threshold, never raise it.
  */
 export function resolveClaudeUsableContextRatio(

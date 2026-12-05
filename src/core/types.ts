@@ -55,7 +55,8 @@ export interface PromptCacheMissCause {
 export interface PromptCacheInfo {
   /**
    * Cache hit ratio in [0, 1], computed using each harness's canonical denominator:
-   * - Claude & AGY: additive (`cacheRead / (input + cacheRead + cacheWrite)`), native `prompt_cache.hit_ratio`, or inclusive for Gemini/OpenAI schemas
+   * - Claude: native `prompt_cache.hit_ratio` when provided, otherwise additive (`cacheRead / (input + cacheRead + cacheWrite)`)
+   * - AGY: additive (`cacheRead / (input + cacheRead + cacheWrite)`), or inclusive for Gemini/OpenAI schemas
    * - Codex: inclusive (`cacheRead / max(total_input_tokens, cacheRead + cacheWrite)`)
    * - Grok: additive (`input_tokens` uncached per `25-status-line.md`) unless explicit OpenAI/xAI inclusive keys or legacy inclusive `session_input_tokens` relationships are present
    * - Generic: native `prompt_cache.hit_ratio`, inclusive for OpenAI/xAI/Gemini schemas, or additive otherwise
@@ -212,13 +213,17 @@ export interface NormalizedStatusContext {
     input?: number;
     output?: number;
     /**
-     * Prompt cache read tokens. Note scope varies by harness payload:
-     * turn-scoped (`current_usage`) on Claude & AGY; session-cumulative on Grok & Codex.
+     * Prompt cache read tokens. Scope varies by payload and enrichment:
+     * turn-scoped from `current_usage`/`last` when only turn metrics are present, or
+     * session-cumulative when reported natively (Grok/Codex) or upgraded by `enrichTranscript`
+     * on Claude/AGY. Inspect `getTokenCacheSemantics(tokens)` for authoritative scope metadata.
      */
     cachedRead?: number;
     /**
-     * Prompt cache write/creation tokens.
-     * Turn-scoped (`current_usage`) on Claude & AGY; session-cumulative on Grok & Codex.
+     * Prompt cache write/creation tokens. Scope varies by payload and enrichment:
+     * turn-scoped from `current_usage`/`last` when only turn metrics are present, or
+     * session-cumulative when reported natively (Grok/Codex) or upgraded by `enrichTranscript`
+     * on Claude/AGY. Inspect `getTokenCacheSemantics(tokens)` for authoritative scope metadata.
      */
     cachedWrite?: number;
     total?: number;
