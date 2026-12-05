@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { agyAdapter, parseAgyPayload } from '../src/adapters/agy.js';
-import { claudeAdapter } from '../src/adapters/claude.js';
+import { claudeAdapter, parseClaudePayload } from '../src/adapters/claude.js';
 import { applyCodexChromeMargin, codexAdapter } from '../src/adapters/codex.js';
 import { MOCK_RAW_PAYLOADS, getMockStatusContext } from '../src/adapters/fixtures.js';
 import { genericAdapter } from '../src/adapters/generic.js';
@@ -2884,6 +2884,35 @@ describe('Enrichers (cache, git, transcript)', () => {
       },
     });
     expect(getTokenCacheSemantics(agyNegTotalWithGeminiTurn.tokens)?.inputIncludesCache).toBe(true);
+
+    //    - Claude without `current_usage` omits `cacheScope` (only tags `'turn'` when turn cache counters exist)
+    const claudeNullCurrentUsage = parseClaudePayload({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        total_input_tokens: 118_400,
+        total_output_tokens: 19_250,
+        current_usage: null,
+      },
+      prompt_cache: {
+        cache_write_tokens: 45_000,
+      },
+    });
+    expect(getTokenCacheSemantics(claudeNullCurrentUsage.tokens)?.cacheScope).toBeUndefined();
+    expect(getTokenCacheSemantics(claudeNullCurrentUsage.tokens)?.inputIncludesCache).toBe(false);
+
+    const claudeWithTurnCache = parseClaudePayload({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        total_input_tokens: 118_400,
+        current_usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 20_000,
+        },
+      },
+    });
+    expect(getTokenCacheSemantics(claudeWithTurnCache.tokens)?.cacheScope).toBe('turn');
   });
 
   it('derives accurate context windows across all harnesses, edge values, overrides, and model hints', () => {

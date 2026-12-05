@@ -624,6 +624,7 @@ export const cacheIoWidget: WidgetDefinition = {
     // by cumulative session `t.input`.
     const isTurnOnlySessionCache =
       scope === 'session' &&
+      hasSessionCache &&
       (semantics?.cacheScope !== undefined
         ? semantics.cacheScope === 'turn'
         : (harnessId === 'claude' || harnessId === 'agy') &&
@@ -643,10 +644,9 @@ export const cacheIoWidget: WidgetDefinition = {
 
     const usedNativeWriteFallback =
       scope === 'session' &&
+      nativeCacheWrite !== undefined &&
       (useNativeSessionWriteOnly ||
-        (!effectiveIsTurnOnlySession &&
-          sessionWrite === undefined &&
-          nativeCacheWrite !== undefined));
+        (hasSessionCache ? !isTurnOnlySessionCache && sessionWrite === undefined : !hasTurnCache));
 
     // Never mix turn-level and session-level read/write counters when one side is omitted:
     // if the requested scope has at least one cache counter, keep both read & write in that scope.

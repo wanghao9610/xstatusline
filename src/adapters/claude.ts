@@ -349,8 +349,9 @@ export function parseClaudePayload(
         }
       : undefined;
 
+  const hasTurnCache = cachedRead !== undefined || cachedWrite !== undefined;
   setTokenCacheSemantics(tokens, {
-    cacheScope: 'turn',
+    ...(hasTurnCache ? { cacheScope: 'turn' as const } : {}),
     inputIncludesCache: false,
     turnInputIncludesCache: false,
   });

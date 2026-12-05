@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { parseClaudePayload } from '../src/adapters/claude.js';
 import { parsePayload } from '../src/adapters/registry.js';
 import { setTokenCacheSemantics } from '../src/adapters/shared.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
@@ -3373,7 +3374,7 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
     ).toBe('12k');
 
     // 6. Claude mode='both', scope='session' without session cachedRead must NOT fabricate a
-    //    bogus share % from promptCache.cacheWriteTokens alone
+    //    bogus share % from promptCache.cacheWriteTokens alone (both synthetic and real parsed payload)
     const claudeNativeWriteBothCtx = makeCtx({
       tokens: { input: 118_400, output: 19_250 },
       promptCache: { cacheWriteTokens: 45_000 },
@@ -3383,6 +3384,55 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
         await evalOne(
           { id: 'cc-both-nw', type: 'cache-io', scope: 'session', mode: 'both' },
           claudeNativeWriteBothCtx,
+        )
+      )?.text,
+    ).toBe('💾 R:0 W:45k');
+
+    const claudeNoCurrentUsage = parseClaudePayload({
+      cwd: '/repo',
+      output_style: { name: 'default' },
+      context_window: {
+        total_input_tokens: 118_400,
+        total_output_tokens: 19_250,
+        current_usage: null,
+      },
+      prompt_cache: {
+        cache_write_tokens: 45_000,
+      },
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-both-nw-parsed', type: 'cache-io', scope: 'session', mode: 'both' },
+          makeCtx(claudeNoCurrentUsage),
+        )
+      )?.text,
+    ).toBe('💾 R:0 W:45k');
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-write-nw-parsed', type: 'cache-io', scope: 'session', mode: 'write' },
+          makeCtx(claudeNoCurrentUsage),
+        )
+      )?.text,
+    ).toBe('💾 W:45k');
+
+    // Even when an adapter/caller explicitly tags cacheScope='turn' with no cache counters,
+    // falling back to native promptCache.cacheWriteTokens must still suppress bogus share %
+    const turnScopedEmptyCacheTokens = { input: 118_400, output: 19_250 };
+    setTokenCacheSemantics(turnScopedEmptyCacheTokens, {
+      cacheScope: 'turn',
+      inputIncludesCache: false,
+      turnInputIncludesCache: false,
+    });
+    expect(
+      (
+        await evalOne(
+          { id: 'cc-both-nw-turn-sem', type: 'cache-io', scope: 'session', mode: 'both' },
+          makeCtx({
+            tokens: turnScopedEmptyCacheTokens,
+            promptCache: { cacheWriteTokens: 45_000 },
+          }),
         )
       )?.text,
     ).toBe('💾 R:0 W:45k');
