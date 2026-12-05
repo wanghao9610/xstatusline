@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { NormalizedStatusContext } from '../core/types.js';
-import { readCache, writeCache } from './cache.js';
+import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
 import { resolveWorkspaceCwd } from './git.js';
 
 const execFileAsync = promisify(execFile);
@@ -17,6 +17,13 @@ export type JjCommandExecutor = (
 export interface JjEnrichOptions {
   /** CLI timeout in ms (default: 1_500). */
   timeoutMs?: number;
+  /**
+   * Optional soft timeout in ms for long-lived daemons (e.g. Codex MCP).
+   * When a cold/expired `jj` probe exceeds this budget, returns stale cached data
+   * (or `null` / unchanged status if cold) immediately while the deduplicated probe
+   * finishes in the background and populates the cache for subsequent polls.
+   */
+  softTimeoutMs?: number;
   /** Cache TTL in ms (default: 2_000). Set to `0` to bypass caching. */
   cacheTtlMs?: number;
   /** Optional cache TTL in seconds (overrides `cacheTtlMs` when provided). */
@@ -77,8 +84,12 @@ export const JJ_LOG_TEMPLATE =
 
 const DEFAULT_TIMEOUT_MS = 1_500;
 const DEFAULT_CACHE_TTL_MS = 2_000;
+const STALE_JJ_FALLBACK_MAX_AGE_MS = 10 * 60_000;
+const MAX_IN_FLIGHT_JJ_PROBES = 64;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_WALK_UP_DEPTH = 64;
+
+const inFlightJjProbes = new Map<string, Promise<JjProbeResult | null>>();
 
 /**
  * Walk upward from `cwd` looking for a `.jj` directory without spawning any process.
@@ -314,32 +325,13 @@ function pickWorkspaceName(workspaces: string[], repoRoot: string | undefined): 
   return workspaces[0];
 }
 
-/**
- * Probe Jujutsu (`jj`) working-copy metadata via read-only commands
- * (`--ignore-working-copy --no-pager --color never`), cached via `src/enrichers/cache.ts`.
- */
-export async function probeJjStatus(
+async function executeJjProbe(
   cwd: string,
+  cacheKey: string,
+  timeoutMs: number,
+  cacheTtlMs: number,
   options?: JjEnrichOptions & { detectedRoot?: string | null },
 ): Promise<JjProbeResult | null> {
-  if (!cwd) {
-    return null;
-  }
-
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const cacheTtlMs = resolveJjCacheTtlMs(options);
-  const cacheKey = path.resolve(cwd);
-
-  if (cacheTtlMs > 0) {
-    const cached = readCache<CachedJjProbe>('jj', cacheKey, cacheTtlMs, {
-      cacheDir: options?.cacheDir,
-      now: options?.now,
-    });
-    if (cached !== null) {
-      return cached.ok ? (cached.data ?? null) : null;
-    }
-  }
-
   const exec = options?.execCommand ?? defaultExecCommand;
   const effectiveEnv: NodeJS.ProcessEnv = {
     ...(options?.env ?? process.env),
@@ -398,6 +390,112 @@ export async function probeJjStatus(
   }
 
   return result;
+}
+
+function readStalePositiveJjCache(
+  cacheKey: string,
+  options?: JjEnrichOptions,
+): JjProbeResult | null {
+  const stale = readCacheEntry<CachedJjProbe>('jj', cacheKey, STALE_JJ_FALLBACK_MAX_AGE_MS, {
+    cacheDir: options?.cacheDir,
+    now: options?.now,
+    allowExpired: true,
+  });
+  return stale?.value.ok && stale.value.data ? stale.value.data : null;
+}
+
+/**
+ * Probe Jujutsu (`jj`) working-copy metadata via read-only commands
+ * (`--ignore-working-copy --no-pager --color never`), cached via `src/enrichers/cache.ts`.
+ * When `softTimeoutMs` is set, returns stale cache (or `null` if cold) once the soft budget
+ * elapses while the deduplicated probe finishes in the background to warm the cache.
+ */
+export async function probeJjStatus(
+  cwd: string,
+  options?: JjEnrichOptions & { detectedRoot?: string | null },
+): Promise<JjProbeResult | null> {
+  if (!cwd) {
+    return null;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const cacheTtlMs = resolveJjCacheTtlMs(options);
+  const cacheKey = path.resolve(cwd);
+
+  if (cacheTtlMs > 0) {
+    const cached = readCache<CachedJjProbe>('jj', cacheKey, cacheTtlMs, {
+      cacheDir: options?.cacheDir,
+      now: options?.now,
+    });
+    if (cached !== null) {
+      return cached.ok ? (cached.data ?? null) : null;
+    }
+  }
+
+  const softTimeoutMs =
+    typeof options?.softTimeoutMs === 'number' &&
+    Number.isFinite(options.softTimeoutMs) &&
+    options.softTimeoutMs >= 0
+      ? Math.floor(options.softTimeoutMs)
+      : undefined;
+
+  if (softTimeoutMs === undefined) {
+    return executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+  }
+
+  let probePromise: Promise<JjProbeResult | null>;
+  if (cacheTtlMs <= 0) {
+    probePromise = executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+    probePromise.catch(() => {});
+  } else {
+    const effectiveCacheDir = options?.cacheDir
+      ? path.resolve(options.cacheDir)
+      : getDefaultCacheDir(options?.env);
+    const softKey = `${effectiveCacheDir}::${cacheKey}`;
+    const existing = inFlightJjProbes.get(softKey);
+    if (existing) {
+      probePromise = existing;
+    } else {
+      probePromise = executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+      probePromise.catch(() => {});
+      if (inFlightJjProbes.size >= MAX_IN_FLIGHT_JJ_PROBES) {
+        const oldestKey = inFlightJjProbes.keys().next().value;
+        if (oldestKey !== undefined) {
+          inFlightJjProbes.delete(oldestKey);
+        }
+      }
+      inFlightJjProbes.set(softKey, probePromise);
+      const clearInFlight = (): void => {
+        if (inFlightJjProbes.get(softKey) === probePromise) {
+          inFlightJjProbes.delete(softKey);
+        }
+      };
+      void probePromise.then(clearInFlight, clearInFlight);
+    }
+  }
+
+  if (softTimeoutMs > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
+        timer.unref?.();
+      });
+      const outcome = await Promise.race([
+        probePromise.then((value) => ({ timedOut: false as const, value })),
+        timeoutOutcome,
+      ]);
+      if (!outcome.timedOut) {
+        return outcome.value;
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  return cacheTtlMs > 0 ? readStalePositiveJjCache(cacheKey, options) : null;
 }
 
 /**

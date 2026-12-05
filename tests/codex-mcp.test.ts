@@ -1333,4 +1333,351 @@ describe('createCodexWidthTracker & parsers', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('keeps Codex MCP polls under 700ms without starving follow-up polls when enrichReview (gh) or enrichJj (jj) is slow', async () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-review-jj-budget-'));
+    const prevPath = process.env.PATH;
+    const prevNoNet = process.env.XSTATUSLINE_NO_NETWORK;
+    try {
+      const binDir = path.join(tmpDir, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+
+      // 1. Slow `gh` (> 700ms) with pr-status + git-ci-status + session-clock + turn-count
+      const reviewRepoDir = path.join(tmpDir, 'review-repo');
+      const reviewCacheDir = path.join(tmpDir, 'review-cache');
+      const reviewCfgPath = path.join(tmpDir, 'review-settings.json');
+      const ghCountFile = path.join(tmpDir, 'gh-count.log');
+      fs.mkdirSync(reviewRepoDir, { recursive: true });
+      fs.mkdirSync(reviewCacheDir, { recursive: true });
+
+      execFileSync('git', ['init', '-b', 'main'], { cwd: reviewRepoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: reviewRepoDir });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: reviewRepoDir });
+      execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:dev/xstatusline.git'], {
+        cwd: reviewRepoDir,
+      });
+      fs.writeFileSync(path.join(reviewRepoDir, 'index.ts'), 'export const x = 1;\n', 'utf8');
+      execFileSync('git', ['add', 'index.ts'], { cwd: reviewRepoDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: reviewRepoDir, stdio: 'ignore' });
+
+      const prJson = JSON.stringify({
+        number: 77,
+        url: 'https://github.com/dev/xstatusline/pull/77',
+        state: 'OPEN',
+        reviewDecision: 'APPROVED',
+        isDraft: false,
+        statusCheckRollup: [
+          { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        ],
+      });
+      const fakeGhPath = path.join(binDir, 'gh');
+      fs.writeFileSync(
+        fakeGhPath,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "--version" ]; then',
+          '  printf "gh version 2.0.0\\n"',
+          '  exit 0',
+          'fi',
+          `printf '1\\n' >> "${ghCountFile}"`,
+          'sleep 0.85',
+          `printf '%s\\n' '${prJson}'`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      execFileSync(fakeGhPath, ['--version'], { stdio: 'ignore' });
+
+      const reviewCfg = createDefaultConfig();
+      reviewCfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'git-branch' },
+            { id: '3', type: 'pr-status' },
+            { id: '4', type: 'git-ci-status' },
+            { id: '5', type: 'session-clock' },
+            { id: '6', type: 'turn-count' },
+          ],
+        ],
+      };
+      fs.writeFileSync(reviewCfgPath, JSON.stringify(reviewCfg), 'utf8');
+
+      // 2. Slow `jj` (> 700ms) in a `.jj` repo with git-branch + vcs-revision + session-clock + turn-count
+      const jjRepoDir = path.join(tmpDir, 'jj-repo');
+      const jjCacheDir = path.join(tmpDir, 'jj-cache');
+      const jjCfgPath = path.join(tmpDir, 'jj-settings.json');
+      const jjCountFile = path.join(tmpDir, 'jj-count.log');
+      fs.mkdirSync(path.join(jjRepoDir, '.jj'), { recursive: true });
+      fs.mkdirSync(jjCacheDir, { recursive: true });
+
+      const fakeJjPath = path.join(binDir, 'jj');
+      fs.writeFileSync(
+        fakeJjPath,
+        [
+          '#!/bin/sh',
+          'for arg in "$@"; do',
+          '  if [ "$arg" = "--version" ]; then',
+          '    printf "jj 0.25.0\\n"',
+          '    exit 0',
+          '  fi',
+          '  if [ "$arg" = "log" ]; then',
+          `    printf '1\\n' >> "${jjCountFile}"`,
+          '    sleep 0.85',
+          '    printf "change_id:qpvuntsm\\nbookmarks:feat/jj-mcp\\nworkspaces:default\\nempty:false\\ndescription:jj work\\n"',
+          '    exit 0',
+          '  fi',
+          '  if [ "$arg" = "diff" ]; then',
+          '    sleep 0.85',
+          '    printf "1 file changed, 5 insertions(+), 1 deletion(-)\\n"',
+          '    exit 0',
+          '  fi',
+          'done',
+          'exit 0',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      execFileSync(fakeJjPath, ['--version'], { stdio: 'ignore' });
+
+      const jjCfg = createDefaultConfig();
+      jjCfg.cache = { gitTtlSeconds: 10 };
+      jjCfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'git-branch' },
+            { id: '3', type: 'vcs-revision' },
+            { id: '4', type: 'session-clock' },
+            { id: '5', type: 'turn-count' },
+          ],
+        ],
+      };
+      fs.writeFileSync(jjCfgPath, JSON.stringify(jjCfg), 'utf8');
+
+      process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+      delete process.env.XSTATUSLINE_NO_NETWORK;
+
+      // --- Part A: Slow enrichReview (gh) stays under 700ms, never starves Poll #2, warms cache ---
+      let reviewClock = 1_000_000;
+      const reviewRenderFn = createCodexMcpRenderFn({
+        configPath: reviewCfgPath,
+        cacheDir: reviewCacheDir,
+        skipWidthProbe: true,
+        now: () => reviewClock,
+      });
+      const reviewHandler = createCodexMcpHandler(reviewRenderFn, { renderTimeoutMs: 700 });
+      const makeReviewState = (state: string) => ({
+        app: { cli_version: '0.173.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_slow_review',
+          agent: { state },
+          model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+          workspace: { cwd: reviewRepoDir },
+        },
+      });
+
+      const reviewPoll1Start = performance.now();
+      const reviewRes1 = await reviewHandler({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: makeReviewState('thinking') },
+        },
+      });
+      const reviewPoll1Ms = performance.now() - reviewPoll1Start;
+      const reviewText1 = (reviewRes1?.result as { contents: Array<{ text: string }> }).contents[0]
+        .text;
+      expect(reviewText1).not.toBe('null');
+      expect(reviewText1).toContain('main');
+      expect(reviewText1).toContain('1 turn');
+      expect(reviewPoll1Ms).toBeLessThan(700);
+
+      // Poll #2 while gh is still sleeping must NOT be starved by inFlightRender and must record sessionTracker
+      reviewClock += 3_000;
+      const reviewPoll2Start = performance.now();
+      const reviewRes2 = await reviewHandler({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: makeReviewState('working') },
+        },
+      });
+      const reviewPoll2Ms = performance.now() - reviewPoll2Start;
+      const reviewText2 = (reviewRes2?.result as { contents: Array<{ text: string }> }).contents[0]
+        .text;
+      expect(reviewText2).not.toBe('null');
+      expect(reviewText2).toContain('3s');
+      expect(reviewPoll2Ms).toBeLessThan(700);
+
+      // Once background gh completes, follow-up poll serves PR #77 + CI checks from warm cache
+      let warmedReviewText = reviewText2;
+      let reviewId = 3;
+      const reviewDeadline = Date.now() + 3_000;
+      while (!warmedReviewText.includes('#77') && Date.now() < reviewDeadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        reviewClock += 1_000;
+        const nextRes = await reviewHandler({
+          jsonrpc: '2.0',
+          id: reviewId,
+          method: 'resources/read',
+          params: {
+            uri: CODEX_RESOURCE_URI,
+            _meta: { [CODEX_STATE_META_KEY]: makeReviewState('idle') },
+          },
+        });
+        warmedReviewText = (nextRes?.result as { contents: Array<{ text: string }> }).contents[0]
+          .text;
+        reviewId += 1;
+      }
+      expect(warmedReviewText).toContain('#77');
+      expect(warmedReviewText).toContain('✓2');
+
+      const ghRuns = fs.existsSync(ghCountFile)
+        ? fs.readFileSync(ghCountFile, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      expect(ghRuns).toBe(1);
+
+      // Combined slow widthTracker (450ms) + fast git + slow gh (0.85s) respects shared remaining budget (< 700ms)
+      const combinedReviewCacheDir = path.join(tmpDir, 'review-combined-cache');
+      fs.mkdirSync(combinedReviewCacheDir, { recursive: true });
+      const combinedReviewRenderFn = createCodexMcpRenderFn({
+        configPath: reviewCfgPath,
+        cacheDir: combinedReviewCacheDir,
+        widthTracker: {
+          resolveWidth: async () => {
+            await new Promise((r) => setTimeout(r, 450));
+            return 120;
+          },
+          clear: () => {},
+        },
+      });
+      const combinedReviewHandler = createCodexMcpHandler(combinedReviewRenderFn, {
+        renderTimeoutMs: 700,
+      });
+      const combinedReviewStart = performance.now();
+      const combinedReviewRes = await combinedReviewHandler({
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: makeReviewState('idle') },
+        },
+      });
+      const combinedReviewMs = performance.now() - combinedReviewStart;
+      const combinedReviewText = (
+        combinedReviewRes?.result as { contents: Array<{ text: string }> }
+      ).contents[0].text;
+      expect(combinedReviewText).not.toBe('null');
+      expect(combinedReviewText).toContain('main');
+      expect(combinedReviewMs).toBeLessThan(700);
+
+      // --- Part B: Slow enrichJj (jj) stays under 700ms, never starves Poll #2, warms cache ---
+      let jjClock = 2_000_000;
+      const jjRenderFn = createCodexMcpRenderFn({
+        configPath: jjCfgPath,
+        cacheDir: jjCacheDir,
+        skipWidthProbe: true,
+        now: () => jjClock,
+      });
+      const jjHandler = createCodexMcpHandler(jjRenderFn, { renderTimeoutMs: 700 });
+      const makeJjState = (state: string) => ({
+        app: { cli_version: '0.173.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_slow_jj',
+          agent: { state },
+          model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+          workspace: { cwd: jjRepoDir },
+        },
+      });
+
+      const jjPoll1Start = performance.now();
+      const jjRes1 = await jjHandler({
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: makeJjState('thinking') },
+        },
+      });
+      const jjPoll1Ms = performance.now() - jjPoll1Start;
+      const jjText1 = (jjRes1?.result as { contents: Array<{ text: string }> }).contents[0].text;
+      expect(jjText1).not.toBe('null');
+      expect(jjText1).toContain('GPT-6.2-Sol');
+      expect(jjText1).toContain('1 turn');
+      expect(jjPoll1Ms).toBeLessThan(700);
+
+      // Poll #2 while jj is still running stays under 700ms and advances sessionTracker (2s)
+      jjClock += 2_000;
+      const jjPoll2Start = performance.now();
+      const jjRes2 = await jjHandler({
+        jsonrpc: '2.0',
+        id: 31,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: makeJjState('working') },
+        },
+      });
+      const jjPoll2Ms = performance.now() - jjPoll2Start;
+      const jjText2 = (jjRes2?.result as { contents: Array<{ text: string }> }).contents[0].text;
+      expect(jjText2).not.toBe('null');
+      expect(jjText2).toContain('2s');
+      expect(jjPoll2Ms).toBeLessThan(700);
+
+      // Once background jj settles, follow-up poll serves bookmark & change_id from warm jj cache
+      let warmedJjText = jjText2;
+      let jjId = 32;
+      const jjDeadline = Date.now() + 3_000;
+      while (!warmedJjText.includes('qpvuntsm') && Date.now() < jjDeadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        jjClock += 1_000;
+        const nextRes = await jjHandler({
+          jsonrpc: '2.0',
+          id: jjId,
+          method: 'resources/read',
+          params: {
+            uri: CODEX_RESOURCE_URI,
+            _meta: { [CODEX_STATE_META_KEY]: makeJjState('idle') },
+          },
+        });
+        warmedJjText = (nextRes?.result as { contents: Array<{ text: string }> }).contents[0].text;
+        jjId += 1;
+      }
+      expect(warmedJjText).toContain('feat/jj-mcp');
+      expect(warmedJjText).toContain('qpvuntsm');
+
+      const jjRuns = fs.existsSync(jjCountFile)
+        ? fs.readFileSync(jjCountFile, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      expect(jjRuns).toBe(1);
+    } finally {
+      if (prevPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = prevPath;
+      }
+      if (prevNoNet === undefined) {
+        delete process.env.XSTATUSLINE_NO_NETWORK;
+      } else {
+        process.env.XSTATUSLINE_NO_NETWORK = prevNoNet;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

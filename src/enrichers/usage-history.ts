@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import type { QuotaBucket } from '../core/types.js';
-import { getDefaultCacheDir, isSecureCacheDir } from './cache.js';
+import { detectModelFamily } from '../adapters/shared.js';
+import { expandHome } from '../config/defaults.js';
+import type { HarnessId, NormalizedStatusContext, QuotaBucket } from '../core/types.js';
+import { getDefaultCacheDir, hashCacheKey, isSecureCacheDir } from './cache.js';
 import { getClaudeProfileHash } from './claude-settings.js';
 
 export const USAGE_HISTORY_SUBDIR = 'usage-history';
@@ -16,6 +19,7 @@ const RESET_JITTER_TOLERANCE_MS = 120_000;
 const MAX_FUTURE_SKEW_MS = 180_000;
 const MAX_SAMPLES = 120;
 const MAX_HISTORY_FILE_BYTES = 256 * 1024;
+const SAFE_PROFILE_HASH_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export interface UsageHistoryOptions {
   cacheDir?: string;
@@ -25,6 +29,14 @@ export interface UsageHistoryOptions {
   now?: number;
   /** Optional pre-computed profile hash override. */
   profileHash?: string;
+  /** Optional harness scope (e.g. `'claude'`, `'codex'`, `'agy'`, `'grok'`). */
+  harnessId?: HarnessId;
+  /** Optional harness profile name (e.g. Codex `config.profile`). */
+  profile?: string;
+  /** Optional account email (hashed via SHA-256; never written plaintext to filenames). */
+  accountEmail?: string;
+  /** Optional model-family or quota bucket scope (e.g. AGY `'gemini'` vs `'claude'`). */
+  bucketScope?: string;
 }
 
 export interface UsageHistorySample {
@@ -67,18 +79,139 @@ function resolveTimestampMs(value: number | string | undefined): number | undefi
   return undefined;
 }
 
+function resolveHomeDir(env?: NodeJS.ProcessEnv, homeDir?: string): string {
+  if (homeDir && homeDir.trim().length > 0) {
+    return path.resolve(homeDir.trim());
+  }
+  const effectiveEnv = env ?? process.env;
+  const envHome = effectiveEnv.HOME?.trim();
+  if (envHome) {
+    return path.resolve(envHome);
+  }
+  return path.resolve(os.homedir());
+}
+
+function resolveEnvScopedConfigDir(
+  envVarName: 'CODEX_HOME' | 'GROK_HOME',
+  defaultSubdir: string,
+  options?: Pick<UsageHistoryOptions, 'env' | 'homeDir'>,
+): string {
+  const effectiveEnv = options?.env ?? process.env;
+  const resolvedHome = resolveHomeDir(options?.env, options?.homeDir);
+  const rawOverride =
+    options?.env !== undefined || options?.homeDir === undefined
+      ? effectiveEnv[envVarName]?.trim()
+      : undefined;
+  if (rawOverride) {
+    return path.resolve(expandHome(rawOverride, resolvedHome));
+  }
+  return path.join(resolvedHome, defaultSubdir);
+}
+
+function resolveProfileHash(options?: UsageHistoryOptions): string {
+  const explicitHash = options?.profileHash?.trim();
+  if (explicitHash) {
+    return SAFE_PROFILE_HASH_RE.test(explicitHash) ? explicitHash : hashCacheKey(explicitHash);
+  }
+
+  const harnessId = options?.harnessId;
+  const profile = options?.profile?.trim().toLowerCase() || undefined;
+  const accountEmail = options?.accountEmail?.trim().toLowerCase() || undefined;
+  const bucketScope = options?.bucketScope?.trim().toLowerCase() || undefined;
+
+  // Preserve exact backward-compatible filename for direct unscoped calls and default Claude
+  // profiles without account/profile/bucket differentiation.
+  if (
+    (!harnessId || harnessId === 'claude') &&
+    profile === undefined &&
+    accountEmail === undefined &&
+    bucketScope === undefined
+  ) {
+    return getClaudeProfileHash({
+      env: options?.env,
+      homeDir: options?.homeDir,
+      claudeConfigDir: options?.claudeConfigDir,
+    });
+  }
+
+  const effectiveHarness = harnessId ?? 'claude';
+  const parts: string[] = [`harness:${effectiveHarness}`];
+
+  if (effectiveHarness === 'claude') {
+    parts.push(
+      `config:${getClaudeProfileHash({
+        env: options?.env,
+        homeDir: options?.homeDir,
+        claudeConfigDir: options?.claudeConfigDir,
+      })}`,
+    );
+  } else if (effectiveHarness === 'codex') {
+    parts.push(
+      `config:${hashCacheKey(resolveEnvScopedConfigDir('CODEX_HOME', '.codex', options))}`,
+    );
+  } else if (effectiveHarness === 'grok') {
+    parts.push(`config:${hashCacheKey(resolveEnvScopedConfigDir('GROK_HOME', '.grok', options))}`);
+  } else {
+    parts.push(`home:${hashCacheKey(resolveHomeDir(options?.env, options?.homeDir))}`);
+  }
+
+  if (profile) {
+    parts.push(`profile:${profile}`);
+  }
+  if (accountEmail) {
+    parts.push(`account:${hashCacheKey(accountEmail)}`);
+  }
+  if (bucketScope) {
+    parts.push(`bucket:${bucketScope}`);
+  }
+
+  return hashCacheKey(parts.join('|'));
+}
+
+function resolveStatusBucketScope(
+  status: Pick<NormalizedStatusContext, 'harness' | 'model' | 'quotas'>,
+): string | undefined {
+  if (status.harness.id === 'claude') {
+    return undefined;
+  }
+  const bucketLabel = status.quotas?.fiveHour?.label?.trim().toLowerCase();
+  const nonGenericLabel = bucketLabel && bucketLabel !== '5h' ? bucketLabel : undefined;
+
+  if (status.harness.id === 'agy') {
+    const modelText = [status.model?.id, status.model?.displayName].filter(Boolean).join(' ');
+    return (
+      detectModelFamily(modelText) ??
+      detectModelFamily(status.quotas?.fiveHour?.label) ??
+      nonGenericLabel
+    );
+  }
+
+  return nonGenericLabel;
+}
+
+/**
+ * Derive a deterministic, privacy-safe 24-hex-character history profile hash scoped by
+ * harness, profile/config directory, account email (hashed), and model family / quota bucket.
+ */
+export function getUsageHistoryProfileHash(
+  status: Pick<NormalizedStatusContext, 'harness' | 'model' | 'quotas'>,
+  options?: Pick<UsageHistoryOptions, 'claudeConfigDir' | 'env' | 'homeDir'>,
+): string {
+  return resolveProfileHash({
+    ...options,
+    harnessId: status.harness.id,
+    profile: status.harness.profile,
+    accountEmail: status.harness.accountEmail,
+    bucketScope: resolveStatusBucketScope(status),
+  });
+}
+
 function resolveHistoryFilePath(options?: UsageHistoryOptions): string {
   const baseDir =
     options?.cacheDir && options.cacheDir.trim().length > 0
       ? path.resolve(options.cacheDir.trim())
       : getDefaultCacheDir(options?.env ?? process.env);
-  const profileHash =
-    options?.profileHash?.trim() ||
-    getClaudeProfileHash({
-      env: options?.env,
-      homeDir: options?.homeDir,
-      claudeConfigDir: options?.claudeConfigDir,
-    });
+  const profileHash = resolveProfileHash(options);
   return path.join(baseDir, USAGE_HISTORY_SUBDIR, `session-usage-history-${profileHash}.json`);
 }
 

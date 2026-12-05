@@ -25,6 +25,7 @@ import {
   parseGitLabCiChecks,
   parseGitLabMrJson,
 } from '../src/enrichers/review.js';
+import { enrichJj, probeJjStatus } from '../src/enrichers/jj.js';
 
 const tempDirs: string[] = [];
 
@@ -1690,5 +1691,341 @@ describe('Review enricher: GitHub & GitLab CI check rollup parsing', () => {
     });
     expect(offlineCalls).toBe(0);
     expect(offlineRes.vcs?.pr).toBeUndefined();
+  });
+
+  it('bounds slow enrichReview and enrichJj with softTimeoutMs, deduplicates background cache warming, and serves stale cache', async () => {
+    const cacheDir = createTempDir('xsl-review-jj-soft-cache-');
+
+    // 1. enrichReview softTimeoutMs: cold slow lookup returns immediately, deduplicates concurrent calls,
+    //    and warms disk cache for follow-up calls
+    let releaseReview1!: () => void;
+    const reviewGate1 = new Promise<void>((resolve) => {
+      releaseReview1 = resolve;
+    });
+    let reviewExecCalls = 0;
+    const baseCtx = parsePayload({ thread: { workspace: { cwd: '/repo' } } }, { harness: 'codex' });
+    const ghCtx = {
+      ...baseCtx,
+      vcs: {
+        type: 'git' as const,
+        branch: 'feat/soft-review',
+        remoteHost: 'github.com',
+        remoteOwner: 'dev',
+        remoteRepo: 'xstatusline',
+      },
+    };
+    const slowReviewExec = async () => {
+      reviewExecCalls += 1;
+      await reviewGate1;
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          number: 412,
+          url: 'https://github.com/dev/xstatusline/pull/412',
+          state: 'OPEN',
+          reviewDecision: 'APPROVED',
+          statusCheckRollup: [
+            { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          ],
+        }),
+      };
+    };
+
+    const reviewStart1 = performance.now();
+    const coldReview1 = await enrichReview(ghCtx, {
+      cacheDir,
+      now: 100_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      softTimeoutMs: 25,
+      execCommand: slowReviewExec,
+    });
+    expect(performance.now() - reviewStart1).toBeLessThan(200);
+    expect(coldReview1.vcs?.pr).toBeUndefined();
+    expect(reviewExecCalls).toBe(1);
+
+    // Concurrent Poll #2 while Poll #1 lookup is still in flight deduplicates (no second gh call)
+    const coldReview2 = await enrichReview(ghCtx, {
+      cacheDir,
+      now: 100_500,
+      sshConfigContent: '',
+      allowNetwork: true,
+      softTimeoutMs: 25,
+      execCommand: slowReviewExec,
+    });
+    expect(coldReview2.vcs?.pr).toBeUndefined();
+    expect(reviewExecCalls).toBe(1);
+
+    // Once background lookup completes, Poll #3 hits warm disk cache with 0 extra executions
+    releaseReview1();
+    await new Promise((r) => setTimeout(r, 25));
+    const warmReview = await enrichReview(ghCtx, {
+      cacheDir,
+      now: 101_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      softTimeoutMs: 25,
+      execCommand: async () => {
+        throw new Error('expected warm review cache hit');
+      },
+    });
+    expect(warmReview.vcs?.pr?.number).toBe(412);
+    expect(warmReview.vcs?.pr?.ciChecks).toEqual({
+      state: 'passing',
+      failing: 0,
+      pending: 0,
+      success: 1,
+    });
+
+    // After TTL expires (now + 70s > 60s), softTimeoutMs=0 returns stale positive PR immediately
+    // while refreshing in background
+    let releaseReview2!: () => void;
+    const reviewGate2 = new Promise<void>((resolve) => {
+      releaseReview2 = resolve;
+    });
+    const staleReview = await enrichReview(ghCtx, {
+      cacheDir,
+      now: 170_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      softTimeoutMs: 0,
+      execCommand: async () => {
+        await reviewGate2;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 413,
+            url: 'https://github.com/dev/xstatusline/pull/413',
+            state: 'OPEN',
+          }),
+        };
+      },
+    });
+    expect(staleReview.vcs?.pr?.number).toBe(412);
+
+    releaseReview2();
+    await new Promise((r) => setTimeout(r, 25));
+    const refreshedReview = await enrichReview(ghCtx, {
+      cacheDir,
+      now: 171_000,
+      sshConfigContent: '',
+      allowNetwork: true,
+      softTimeoutMs: 25,
+      execCommand: async () => {
+        throw new Error('expected refreshed review cache hit');
+      },
+    });
+    expect(refreshedReview.vcs?.pr?.number).toBe(413);
+
+    // 2. probeJjStatus & enrichJj softTimeoutMs: cold timeout returns immediately, deduplicates,
+    //    warms disk cache, and serves stale positive jj cache when expired
+    const jjRepoDir = createTempDir('xsl-jj-soft-repo-');
+    fs.mkdirSync(path.join(jjRepoDir, '.jj'), { recursive: true });
+
+    let releaseJj1!: () => void;
+    const jjGate1 = new Promise<void>((resolve) => {
+      releaseJj1 = resolve;
+    });
+    let jjLogCalls = 0;
+    const slowJjExec = async (_cmd: string, args: string[]) => {
+      if (args.includes('log')) {
+        jjLogCalls += 1;
+        await jjGate1;
+        return {
+          ok: true,
+          stdout: [
+            'change_id:qpvuntsm',
+            'bookmarks:feat/jj-soft',
+            'workspaces:default',
+            'empty:false',
+            'description:soft jj test',
+          ].join('\n'),
+        };
+      }
+      await jjGate1;
+      return { ok: true, stdout: '1 file changed, 7 insertions(+), 2 deletions(-)\n' };
+    };
+
+    const jjStart1 = performance.now();
+    const coldJj1 = await probeJjStatus(jjRepoDir, {
+      cacheDir,
+      now: 200_000,
+      softTimeoutMs: 25,
+      execCommand: slowJjExec,
+    });
+    expect(performance.now() - jjStart1).toBeLessThan(200);
+    expect(coldJj1).toBeNull();
+    expect(jjLogCalls).toBe(1);
+
+    // Concurrent Poll #2 deduplicates onto Poll #1's in-flight jj probe
+    const coldJj2 = await probeJjStatus(jjRepoDir, {
+      cacheDir,
+      now: 200_200,
+      softTimeoutMs: 25,
+      execCommand: slowJjExec,
+    });
+    expect(coldJj2).toBeNull();
+    expect(jjLogCalls).toBe(1);
+
+    // Once background jj finishes, enrichJj hits warm disk cache immediately
+    releaseJj1();
+    await new Promise((r) => setTimeout(r, 25));
+    const jjBaseCtx = parsePayload(
+      { thread: { workspace: { cwd: jjRepoDir } } },
+      { harness: 'codex' },
+    );
+    const warmJj = await enrichJj(jjBaseCtx, {
+      cacheDir,
+      now: 200_500,
+      softTimeoutMs: 25,
+      execCommand: async () => {
+        throw new Error('expected warm jj cache hit');
+      },
+    });
+    expect(warmJj.vcs?.type).toBe('jj');
+    expect(warmJj.vcs?.jjChangeId).toBe('qpvuntsm');
+    expect(warmJj.vcs?.branch).toBe('feat/jj-soft');
+    expect(warmJj.vcs?.insertions).toBe(7);
+
+    // After TTL expires (205_000 > 202_000), softTimeoutMs=0 returns stale positive jj data immediately
+    // while refreshing in background
+    let releaseJj2!: () => void;
+    const jjGate2 = new Promise<void>((resolve) => {
+      releaseJj2 = resolve;
+    });
+    const staleJj = await enrichJj(jjBaseCtx, {
+      cacheDir,
+      now: 205_000,
+      softTimeoutMs: 0,
+      execCommand: async (_cmd, args) => {
+        await jjGate2;
+        if (args.includes('log')) {
+          return {
+            ok: true,
+            stdout: [
+              'change_id:zzzz9999',
+              'bookmarks:feat/jj-refreshed',
+              'workspaces:default',
+              'empty:true',
+              'description:refreshed',
+            ].join('\n'),
+          };
+        }
+        return { ok: true, stdout: '' };
+      },
+    });
+    expect(staleJj.vcs?.type).toBe('jj');
+    expect(staleJj.vcs?.jjChangeId).toBe('qpvuntsm');
+    expect(staleJj.vcs?.branch).toBe('feat/jj-soft');
+
+    releaseJj2();
+    await new Promise((r) => setTimeout(r, 25));
+    const refreshedJj = await enrichJj(jjBaseCtx, {
+      cacheDir,
+      now: 205_500,
+      softTimeoutMs: 25,
+      execCommand: async () => {
+        throw new Error('expected refreshed jj cache hit');
+      },
+    });
+    expect(refreshedJj.vcs?.jjChangeId).toBe('zzzz9999');
+    expect(refreshedJj.vcs?.branch).toBe('feat/jj-refreshed');
+
+    // 3. Rejecting execCommand under softTimeoutMs clears in-flight state without unhandled rejections
+    const unhandledReasons: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledReasons.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const rejectReviewCtx = {
+        ...ghCtx,
+        vcs: { ...ghCtx.vcs, branch: 'feat/soft-review-reject' },
+      };
+      let rejectReviewGate!: () => void;
+      const reviewRejectWait = new Promise<void>((resolve) => {
+        rejectReviewGate = resolve;
+      });
+      const rejectedReview = await enrichReview(rejectReviewCtx, {
+        cacheDir,
+        now: 300_000,
+        sshConfigContent: '',
+        allowNetwork: true,
+        softTimeoutMs: 15,
+        execCommand: async () => {
+          await reviewRejectWait;
+          throw new Error('simulated async gh failure');
+        },
+      });
+      expect(rejectedReview.vcs?.pr).toBeUndefined();
+
+      // Release rejection AFTER soft timeout has already returned, then verify a retry runs cleanly
+      rejectReviewGate();
+      await new Promise((r) => setTimeout(r, 25));
+
+      let retryReviewCalls = 0;
+      const recoveredReview = await enrichReview(rejectReviewCtx, {
+        cacheDir,
+        now: 301_000,
+        sshConfigContent: '',
+        allowNetwork: true,
+        softTimeoutMs: 200,
+        execCommand: async () => {
+          retryReviewCalls += 1;
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              number: 414,
+              url: 'https://github.com/dev/xstatusline/pull/414',
+              state: 'OPEN',
+            }),
+          };
+        },
+      });
+      expect(retryReviewCalls).toBe(1);
+      expect(recoveredReview.vcs?.pr?.number).toBe(414);
+
+      const rejectJjDir = createTempDir('xsl-jj-soft-reject-');
+      fs.mkdirSync(path.join(rejectJjDir, '.jj'), { recursive: true });
+      let rejectJjGate!: () => void;
+      const jjRejectWait = new Promise<void>((resolve) => {
+        rejectJjGate = resolve;
+      });
+      const rejectedJj = await probeJjStatus(rejectJjDir, {
+        cacheDir,
+        now: 300_000,
+        softTimeoutMs: 15,
+        execCommand: async () => {
+          await jjRejectWait;
+          throw new Error('simulated async jj failure');
+        },
+      });
+      expect(rejectedJj).toBeNull();
+      rejectJjGate();
+      await new Promise((r) => setTimeout(r, 25));
+
+      let retryJjCalls = 0;
+      const recoveredJj = await probeJjStatus(rejectJjDir, {
+        cacheDir,
+        now: 305_000,
+        softTimeoutMs: 200,
+        execCommand: async (_cmd, args) => {
+          if (args.includes('log')) {
+            retryJjCalls += 1;
+            return {
+              ok: true,
+              stdout:
+                'change_id:abcd1234\nbookmarks:feat/recovered\nworkspaces:default\nempty:true\n',
+            };
+          }
+          return { ok: true, stdout: '' };
+        },
+      });
+      expect(retryJjCalls).toBe(1);
+      expect(recoveredJj?.jjChangeId).toBe('abcd1234');
+      expect(unhandledReasons).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

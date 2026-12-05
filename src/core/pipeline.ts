@@ -18,7 +18,10 @@ import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
 import { enrichStartupCache } from '../enrichers/startup-cache.js';
 import { enrichTranscript } from '../enrichers/transcript.js';
-import { recordAndForecastFiveHourBlock } from '../enrichers/usage-history.js';
+import {
+  getUsageHistoryProfileHash,
+  recordAndForecastFiveHourBlock,
+} from '../enrichers/usage-history.js';
 import { prependConfigWarningSegment, renderAnsi } from '../render/ansi.js';
 import {
   renderCodexTreePreviewAnsi,
@@ -166,21 +169,49 @@ function needsFiveHourForecast(config: ResolvedStatuslineConfig): boolean {
 
 async function enrichVcs(
   status: NormalizedStatusContext,
-  options: { now?: number; cacheDir?: string; cacheTtlSeconds?: number; gitSoftTimeoutMs?: number },
+  options: {
+    now?: number;
+    cacheDir?: string;
+    cacheTtlSeconds?: number;
+    env?: NodeJS.ProcessEnv;
+    softDeadlineMs?: number;
+  },
 ): Promise<NormalizedStatusContext> {
   const cwd = resolveWorkspaceCwd(status.workspace);
   const isJjRepo = status.vcs?.type === 'jj' || Boolean(cwd && detectJjRoot(cwd));
   if (isJjRepo) {
-    const jjEnriched = await enrichJj(status, options);
+    const jjSoftTimeoutMs =
+      options.softDeadlineMs !== undefined
+        ? Math.max(0, Math.floor(options.softDeadlineMs - performance.now()))
+        : undefined;
+    const jjEnriched = await enrichJj(status, {
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      cacheDir: options.cacheDir,
+      cacheTtlSeconds: options.cacheTtlSeconds,
+      ...(options.env ? { env: options.env } : {}),
+      ...(jjSoftTimeoutMs !== undefined ? { softTimeoutMs: jjSoftTimeoutMs } : {}),
+    });
     if (jjEnriched.vcs?.type === 'jj') {
       return jjEnriched;
     }
+    // If `enrichJj` exhausted the shared soft budget (background `jj` probe still warming),
+    // avoid spawning redundant git subprocesses past the deadline.
+    if (
+      options.softDeadlineMs !== undefined &&
+      Math.floor(options.softDeadlineMs - performance.now()) <= 5
+    ) {
+      return jjEnriched;
+    }
   }
+  const gitSoftTimeoutMs =
+    options.softDeadlineMs !== undefined
+      ? Math.max(1, Math.floor(options.softDeadlineMs - performance.now()))
+      : undefined;
   return enrichGit(status, {
     ...(options.now !== undefined ? { now: options.now } : {}),
     cacheDir: options.cacheDir,
     cacheTtlSeconds: options.cacheTtlSeconds,
-    ...(options.gitSoftTimeoutMs !== undefined ? { softTimeoutMs: options.gitSoftTimeoutMs } : {}),
+    ...(gitSoftTimeoutMs !== undefined ? { softTimeoutMs: gitSoftTimeoutMs } : {}),
   });
 }
 
@@ -310,6 +341,13 @@ export async function runPipeline(
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
 
   if (!options?.skipEnrichers) {
+    const softBudgetMs =
+      typeof options?.gitSoftTimeoutMs === 'number' &&
+      Number.isFinite(options.gitSoftTimeoutMs) &&
+      options.gitSoftTimeoutMs > 0
+        ? Math.max(1, Math.floor(options.gitSoftTimeoutMs))
+        : undefined;
+    const softDeadlineMs = softBudgetMs !== undefined ? startMs + softBudgetMs : undefined;
     const explicitCacheDir = options?.cacheDir?.trim() || undefined;
     const effectiveCacheDir =
       explicitCacheDir ??
@@ -368,9 +406,8 @@ export async function runPipeline(
               ...(options?.now !== undefined ? { now: options.now } : {}),
               cacheDir: effectiveCacheDir,
               cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
-              ...(options?.gitSoftTimeoutMs !== undefined
-                ? { gitSoftTimeoutMs: options.gitSoftTimeoutMs }
-                : {}),
+              ...(options?.env ? { env: options.env } : {}),
+              ...(softDeadlineMs !== undefined ? { softDeadlineMs } : {}),
             })
           : Promise.resolve(status),
         enrichTranscript(status, {
@@ -469,9 +506,20 @@ export async function runPipeline(
     }
 
     if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {
+      const claudeFallbackEmail =
+        status.harness.id === 'claude' && !status.harness.accountEmail && !needClaudeSettings
+          ? readClaudeLocalGlobalConfig(claudeSettingsOpts).accountEmail
+          : undefined;
+      const profileHash = getUsageHistoryProfileHash(
+        claudeFallbackEmail
+          ? { ...status, harness: { ...status.harness, accountEmail: claudeFallbackEmail } }
+          : status,
+        options?.env ? { env: options.env } : undefined,
+      );
       const forecast = recordAndForecastFiveHourBlock(status.quotas.fiveHour, {
         now,
         cacheDir: effectiveCacheDir,
+        profileHash,
         ...(options?.env ? { env: options.env } : {}),
       });
       setFiveHourForecast(status.quotas.fiveHour, forecast);
@@ -484,10 +532,16 @@ export async function runPipeline(
       (needPrStatus || needCiChecks) &&
       (!status.vcs?.pr || (needCiChecks && !status.vcs.pr.ciChecks))
     ) {
+      const reviewSoftTimeoutMs =
+        softDeadlineMs !== undefined
+          ? Math.max(0, Math.floor(softDeadlineMs - performance.now()))
+          : undefined;
       status = await enrichReview(status, {
-        now,
+        ...(options?.now !== undefined ? { now: options.now } : {}),
         cacheDir: effectiveCacheDir,
         needCiChecks,
+        ...(options?.env ? { env: options.env } : {}),
+        ...(reviewSoftTimeoutMs !== undefined ? { softTimeoutMs: reviewSoftTimeoutMs } : {}),
       });
     }
   }

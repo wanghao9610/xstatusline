@@ -2283,4 +2283,281 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(claude1hRes.status.promptCache?.warm).toBe(true);
     expect(claude1hRes.plain).toContain('🔥 50m');
   });
+
+  it('isolates 5h rolling forecast history across Claude, Codex, AGY model families, and accounts sharing cacheDir', async () => {
+    const tmpRoot = createTempDir('xsl-pipe-usage-hist-iso-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const homeDir = path.join(tmpRoot, 'home');
+    const claudeConfigDir = path.join(homeDir, '.claude');
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
+
+    const blockStart = Date.UTC(2026, 11, 5, 10, 0, 0);
+    const fiveHourMs = 5 * 3_600_000;
+    const sharedResetsAtMs = blockStart + fiveHourMs;
+    const offsetResetsAtMs = blockStart + fiveHourMs + 2 * 3_600_000;
+
+    const forecastCfg = createDefaultConfig();
+    forecastCfg.lines = [
+      [
+        { id: '1', type: 'rate-limit-5h', showForecast: true, showLimitEta: true },
+        { id: '2', type: 'quota-timer', window: '5h', metric: 'forecast' },
+      ],
+    ];
+    forecastCfg.overrides.codex = {
+      powerline: { enabled: false },
+      maxLines: 1,
+      lines: [
+        [
+          { id: '1', type: 'rate-limit-5h', showForecast: true, showLimitEta: true },
+          { id: '2', type: 'quota-timer', window: '5h', metric: 'forecast' },
+        ],
+      ],
+    };
+
+    const env: NodeJS.ProcessEnv = {
+      HOME: homeDir,
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    const makeClaudePayload = (usedPercent: number, resetsAtMs: number) => ({
+      session_id: 'cc-hist-iso',
+      cwd: tmpRoot,
+      output_style: { name: 'default' },
+      model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+      rate_limits: {
+        five_hour: {
+          used_percentage: usedPercent,
+          resets_at: Math.floor(resetsAtMs / 1000),
+        },
+      },
+    });
+
+    const makeCodexPayload = (usedPercent: number, resetsAtMs: number, profile?: string) => ({
+      app: { cli_version: '0.173.0', display_mode: 'standard' },
+      ...(profile ? { config: { profile } } : {}),
+      account: {
+        rate_limits: [
+          {
+            limit_id: 'codex-default',
+            limit_name: 'Codex',
+            primary_limit: {
+              used_percent: usedPercent,
+              window_minutes: 300,
+              resets_at: Math.floor(resetsAtMs / 1000),
+            },
+          },
+        ],
+      },
+      thread: {
+        id: 'thr_hist_iso',
+        model: { id: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol' },
+        workspace: { cwd: tmpRoot },
+      },
+    });
+
+    const makeAgyPayload = (
+      email: string,
+      modelId: string,
+      modelName: string,
+      quotaKey: string,
+      usedPercent: number,
+      resetsAtMs: number,
+    ) => ({
+      product: 'antigravity-cli',
+      email,
+      cwd: tmpRoot,
+      model: { id: modelId, display_name: modelName },
+      quota: {
+        [quotaKey]: {
+          remaining_fraction: (100 - usedPercent) / 100,
+          reset_time: new Date(resetsAtMs).toISOString(),
+        },
+      },
+    });
+
+    // 1. Seed Claude at +30m (20%)
+    await runPipeline(makeClaudePayload(20, sharedResetsAtMs), {
+      harness: 'claude',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 30 * 60_000,
+    });
+
+    // 2. Interleave Codex with a DIFFERENT reset boundary (+2h) AND then the SAME reset boundary
+    //    (usedPercent=85%) — must neither wipe Claude's sample nor mix 85% into Claude's rolling rate!
+    await runPipeline(makeCodexPayload(50, offsetResetsAtMs), {
+      harness: 'codex',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 35 * 60_000,
+    });
+    await runPipeline(makeCodexPayload(85, sharedResetsAtMs), {
+      harness: 'codex',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 40 * 60_000,
+    });
+
+    // 3. Claude at +50m (40%): rolling 20m rate = (40-20)/20m = 1%/m; 250m remaining -> →290%, ETA 1h 00m
+    //    (if Codex had wiped Claude's history, block-average fallback would be 40/50m = 0.8%/m -> →240%!)
+    const claudeRes = await runPipeline(makeClaudePayload(40, sharedResetsAtMs), {
+      harness: 'claude',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 50 * 60_000,
+    });
+    expect(claudeRes.plain).toContain('→290%');
+
+    // 4. Codex at +60m (90% on same sharedResetsAtMs): rolling 20m rate from its own +40m (85%) sample
+    //    = 5%/20m = 0.25%/m; 240m remaining -> 90 + 60 = →150% (NOT polluted by Claude's 20%/40% samples!)
+    const codexRes = await runPipeline(makeCodexPayload(90, sharedResetsAtMs), {
+      harness: 'codex',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 60 * 60_000,
+    });
+    expect(codexRes.plain).toContain('→150%');
+
+    // 5. AGY model families (Gemini vs Claude) & accounts (Alice vs Bob) stay isolated under same cacheDir
+    await runPipeline(
+      makeAgyPayload(
+        'alice@example.com',
+        'gemini-4-neon',
+        'Gemini 4 Neon',
+        'gemini-5h',
+        20,
+        sharedResetsAtMs,
+      ),
+      {
+        harness: 'agy',
+        config: forecastCfg,
+        cacheDir,
+        env,
+        terminalWidth: 140,
+        now: blockStart + 30 * 60_000,
+      },
+    );
+    // Interleave AGY Claude model family (same account, different reset) AND AGY Bob (same model, same reset)
+    await runPipeline(
+      makeAgyPayload(
+        'alice@example.com',
+        'claude-opus-5-5',
+        'Claude Opus 5.5',
+        'claude-5h',
+        75,
+        offsetResetsAtMs,
+      ),
+      {
+        harness: 'agy',
+        config: forecastCfg,
+        cacheDir,
+        env,
+        terminalWidth: 140,
+        now: blockStart + 40 * 60_000,
+      },
+    );
+    await runPipeline(
+      makeAgyPayload(
+        'bob@example.com',
+        'gemini-4-neon',
+        'Gemini 4 Neon',
+        'gemini-5h',
+        80,
+        sharedResetsAtMs,
+      ),
+      {
+        harness: 'agy',
+        config: forecastCfg,
+        cacheDir,
+        env,
+        terminalWidth: 140,
+        now: blockStart + 40 * 60_000,
+      },
+    );
+    // Alice's AGY Gemini at +50m (40%): rolling rate = 1%/m -> →290% (untouched by Claude family or Bob!)
+    const agyAliceGeminiRes = await runPipeline(
+      makeAgyPayload(
+        'alice@example.com',
+        'gemini-4-neon',
+        'Gemini 4 Neon',
+        'gemini-5h',
+        40,
+        sharedResetsAtMs,
+      ),
+      {
+        harness: 'agy',
+        config: forecastCfg,
+        cacheDir,
+        env,
+        terminalWidth: 140,
+        now: blockStart + 50 * 60_000,
+      },
+    );
+    expect(agyAliceGeminiRes.plain).toContain('→290%');
+
+    // 6. Switching Claude account email in `.claude.json` under the same `CLAUDE_CONFIG_DIR` isolates history
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'alice@example.com' } }),
+      'utf8',
+    );
+    await runPipeline(makeClaudePayload(10, sharedResetsAtMs), {
+      harness: 'claude',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 30 * 60_000,
+    });
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'bob@example.com' } }),
+      'utf8',
+    );
+    await runPipeline(makeClaudePayload(80, offsetResetsAtMs), {
+      harness: 'claude',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 40 * 60_000,
+    });
+    fs.writeFileSync(
+      path.join(claudeConfigDir, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'alice@example.com' } }),
+      'utf8',
+    );
+    // Alice at +50m (30%): rolling 20m rate = (30-10)/20m = 1%/m; 250m remaining -> →280%
+    const claudeAliceRes = await runPipeline(makeClaudePayload(30, sharedResetsAtMs), {
+      harness: 'claude',
+      config: forecastCfg,
+      cacheDir,
+      env,
+      terminalWidth: 140,
+      now: blockStart + 50 * 60_000,
+    });
+    expect(claudeAliceRes.plain).toContain('→280%');
+
+    // Verify all history files are separate and contain no plaintext emails
+    const historyDir = path.join(cacheDir, 'usage-history');
+    const historyFiles = fs.readdirSync(historyDir).filter((f) => f.endsWith('.json'));
+    expect(historyFiles.length).toBeGreaterThanOrEqual(6);
+    for (const file of historyFiles) {
+      expect(file).toMatch(/^session-usage-history-[0-9a-f]{24}\.json$/);
+      expect(file.toLowerCase()).not.toContain('alice');
+      expect(file.toLowerCase()).not.toContain('bob');
+    }
+  });
 });

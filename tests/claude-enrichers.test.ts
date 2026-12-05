@@ -33,6 +33,7 @@ import {
   SEVEN_DAY_WINDOW_MS,
   computeWeeklyLimitEtaMs,
   getUsageHistoryFilePath,
+  getUsageHistoryProfileHash,
   recordAndForecastFiveHourBlock,
 } from '../src/enrichers/usage-history.js';
 
@@ -1157,5 +1158,121 @@ describe('usage-history rolling forecast & weekly ETA', () => {
         weekStart + 48 * hour,
       ),
     ).toBeUndefined();
+  });
+
+  it('isolates 5h history profile hashes across harnesses, accounts, profiles, and AGY model families without leaking PII', () => {
+    const cacheDir = createTempDir('xsl-history-scope-cache-');
+    const homeDir = createTempDir('xsl-history-scope-home-');
+    const claudeDir = path.join(homeDir, '.claude');
+    const env: NodeJS.ProcessEnv = { HOME: homeDir, CLAUDE_CONFIG_DIR: claudeDir };
+
+    // Backward-compatible default: unscoped direct call matches default Claude profile without accountEmail
+    const unscopedPath = getUsageHistoryFilePath({ cacheDir, env });
+    const claudeDefaultHash = getUsageHistoryProfileHash(
+      { harness: { id: 'claude', displayName: 'Claude Code' } },
+      { env },
+    );
+    expect(getUsageHistoryFilePath({ cacheDir, profileHash: claudeDefaultHash })).toBe(
+      unscopedPath,
+    );
+
+    // Cross-harness hashes never collide with Claude or each other
+    const codexDefaultHash = getUsageHistoryProfileHash(
+      {
+        harness: { id: 'codex', displayName: 'Codex CLI' },
+        quotas: { fiveHour: { label: 'Codex', usedPercent: 10 } },
+      },
+      { env },
+    );
+    const codexWorkHash = getUsageHistoryProfileHash(
+      {
+        harness: { id: 'codex', displayName: 'Codex CLI', profile: 'work' },
+        quotas: { fiveHour: { label: 'Codex', usedPercent: 10 } },
+      },
+      { env },
+    );
+    const codexSparkHash = getUsageHistoryProfileHash(
+      {
+        harness: { id: 'codex', displayName: 'Codex CLI' },
+        quotas: { fiveHour: { label: 'GPT-5.3-Codex-Spark', usedPercent: 10 } },
+      },
+      { env },
+    );
+    const claudeAliceHash = getUsageHistoryProfileHash(
+      {
+        harness: {
+          id: 'claude',
+          displayName: 'Claude Code',
+          accountEmail: 'Alice@Example.com',
+        },
+      },
+      { env },
+    );
+    const claudeBobHash = getUsageHistoryProfileHash(
+      {
+        harness: {
+          id: 'claude',
+          displayName: 'Claude Code',
+          accountEmail: 'bob@example.com',
+        },
+      },
+      { env },
+    );
+    const agyGeminiHash = getUsageHistoryProfileHash(
+      {
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+      },
+      { env },
+    );
+    const agyClaudeHash = getUsageHistoryProfileHash(
+      {
+        harness: { id: 'agy', displayName: 'AGY', accountEmail: 'alice@example.com' },
+        model: { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+      },
+      { env },
+    );
+    const grokHash = getUsageHistoryProfileHash(
+      { harness: { id: 'grok', displayName: 'Grok CLI' } },
+      { env },
+    );
+
+    const allHashes = [
+      claudeDefaultHash,
+      codexDefaultHash,
+      codexWorkHash,
+      codexSparkHash,
+      claudeAliceHash,
+      claudeBobHash,
+      agyGeminiHash,
+      agyClaudeHash,
+      grokHash,
+    ];
+    expect(new Set(allHashes).size).toBe(allHashes.length);
+
+    // Case-insensitive email normalization produces identical hash & never embeds plaintext email/profile
+    expect(
+      getUsageHistoryProfileHash(
+        {
+          harness: {
+            id: 'claude',
+            displayName: 'Claude Code',
+            accountEmail: 'alice@example.com',
+          },
+        },
+        { env },
+      ),
+    ).toBe(claudeAliceHash);
+
+    for (const h of allHashes) {
+      expect(h).toMatch(/^[0-9a-f]{24}$/);
+      expect(h.toLowerCase()).not.toContain('alice');
+      expect(h.toLowerCase()).not.toContain('work');
+    }
+
+    // Unsafe explicit profileHash cannot escape USAGE_HISTORY_SUBDIR
+    const safeEscaped = getUsageHistoryFilePath({ cacheDir, profileHash: '../../etc/passwd' });
+    expect(path.dirname(safeEscaped)).toBe(path.join(path.resolve(cacheDir), 'usage-history'));
+    expect(path.basename(safeEscaped)).toMatch(/^session-usage-history-[0-9a-f]{24}\.json$/);
   });
 });

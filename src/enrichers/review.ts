@@ -8,7 +8,7 @@ import type {
   PullRequestCiChecks,
   PullRequestInfo,
 } from '../core/types.js';
-import { readCache, writeCache } from './cache.js';
+import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +27,13 @@ export interface ReviewEnrichOptions {
   negativeTtlMs?: number;
   /** CLI timeout in ms (default: 1_500). */
   timeoutMs?: number;
+  /**
+   * Optional soft timeout in ms for long-lived daemons (e.g. Codex MCP).
+   * When a cold/expired `gh`/`glab` lookup exceeds this budget, returns stale cached PR
+   * info (or unchanged status if cold) immediately while the deduplicated lookup
+   * finishes in the background and populates the cache for subsequent polls.
+   */
+  softTimeoutMs?: number;
   cacheDir?: string;
   now?: number;
   sshConfigPath?: string;
@@ -57,9 +64,13 @@ interface CachedReviewLookup {
 const DEFAULT_POSITIVE_TTL_MS = 60_000;
 const DEFAULT_NEGATIVE_TTL_MS = 15_000;
 const DEFAULT_TIMEOUT_MS = 1_500;
+const STALE_REVIEW_FALLBACK_MAX_AGE_MS = 10 * 60_000;
+const MAX_IN_FLIGHT_REVIEW_PROBES = 64;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const SAFE_HOSTNAME_RE =
   /^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$/;
+
+const inFlightReviewProbes = new Map<string, Promise<PullRequestInfo | null>>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -540,10 +551,105 @@ function mergePrInfo(
   };
 }
 
+async function executeReviewLookup(params: {
+  provider: 'github' | 'gitlab';
+  canonicalHost: string;
+  cwd: string;
+  timeoutMs: number;
+  baseEnv: NodeJS.ProcessEnv;
+  exec: ReviewCommandExecutor;
+  cacheKey: string;
+  positiveTtlMs: number;
+  negativeTtlMs: number;
+  cacheDir?: string;
+  now?: number;
+}): Promise<PullRequestInfo | null> {
+  let pr: PullRequestInfo | null = null;
+
+  if (params.provider === 'github') {
+    const env =
+      params.canonicalHost.toLowerCase() !== 'github.com'
+        ? { ...params.baseEnv, GH_HOST: params.canonicalHost }
+        : params.baseEnv;
+    const res = await params.exec(
+      'gh',
+      ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup'],
+      { cwd: params.cwd, timeoutMs: params.timeoutMs, env },
+    );
+    if (res.ok && res.stdout) {
+      pr = parseGitHubPrJson(res.stdout);
+    }
+  } else {
+    const env =
+      params.canonicalHost.toLowerCase() !== 'gitlab.com'
+        ? { ...params.baseEnv, GITLAB_HOST: params.canonicalHost }
+        : params.baseEnv;
+    const res = await params.exec('glab', ['mr', 'view', '--output', 'json'], {
+      cwd: params.cwd,
+      timeoutMs: params.timeoutMs,
+      env,
+    });
+    if (res.ok && res.stdout) {
+      const parsedMr = parseGitLabMrJson(res.stdout);
+      pr = parsedMr ? { ...parsedMr, kind: parsedMr.kind ?? 'mr' } : null;
+    }
+  }
+
+  writeCache<CachedReviewLookup>(
+    'review',
+    params.cacheKey,
+    { pr },
+    pr ? params.positiveTtlMs : params.negativeTtlMs,
+    {
+      cacheDir: params.cacheDir,
+      now: params.now,
+    },
+  );
+
+  return pr;
+}
+
+function readStalePositiveReviewCache(
+  cacheKey: string,
+  options?: ReviewEnrichOptions,
+): PullRequestInfo | null {
+  const stale = readCacheEntry<CachedReviewLookup>(
+    'review',
+    cacheKey,
+    STALE_REVIEW_FALLBACK_MAX_AGE_MS,
+    {
+      cacheDir: options?.cacheDir,
+      now: options?.now,
+      allowExpired: true,
+    },
+  );
+  return stale?.value.pr ?? null;
+}
+
+function applyResolvedPr(
+  status: NormalizedStatusContext,
+  existingPr: PullRequestInfo | undefined,
+  pr: PullRequestInfo | null,
+): NormalizedStatusContext {
+  if (!pr) {
+    return status;
+  }
+  return {
+    ...status,
+    vcs: {
+      ...status.vcs,
+      type: status.vcs?.type ?? 'git',
+      pr: mergePrInfo(existingPr, pr),
+    },
+  };
+}
+
 /**
  * Lazily enrich `status.vcs.pr` (including CI check rollups) via cached `gh` / `glab` lookup
  * (60s pos / 15s neg TTL, 1.5s timeout, never throws). Pipeline invokes this ONLY when
  * `pr-status` or `git-ci-status` is active in the resolved config.
+ * When `softTimeoutMs` is set, returns stale cached PR info (or unchanged status if cold)
+ * once the soft budget elapses while the deduplicated lookup warms the cache in the background.
  */
 export async function enrichReview(
   status: NormalizedStatusContext,
@@ -595,17 +701,7 @@ export async function enrichReview(
       now: options?.now,
     });
     if (cached !== null) {
-      if (!cached.pr) {
-        return status;
-      }
-      return {
-        ...status,
-        vcs: {
-          ...status.vcs,
-          type: status.vcs?.type ?? 'git',
-          pr: mergePrInfo(existingPr, cached.pr),
-        },
-      };
+      return applyResolvedPr(status, existingPr, cached.pr);
     }
 
     if (!isReviewNetworkAllowed(effectiveEnv, options?.allowNetwork)) {
@@ -620,50 +716,86 @@ export async function enrichReview(
       GIT_TERMINAL_PROMPT: '0',
     };
 
-    let pr: PullRequestInfo | null = null;
-
-    if (provider === 'github') {
-      const env =
-        canonicalHost.toLowerCase() !== 'github.com'
-          ? { ...baseEnv, GH_HOST: canonicalHost }
-          : baseEnv;
-      const res = await exec(
-        'gh',
-        ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup'],
-        { cwd, timeoutMs, env },
-      );
-      if (res.ok && res.stdout) {
-        pr = parseGitHubPrJson(res.stdout);
-      }
-    } else if (provider === 'gitlab') {
-      const env =
-        canonicalHost.toLowerCase() !== 'gitlab.com'
-          ? { ...baseEnv, GITLAB_HOST: canonicalHost }
-          : baseEnv;
-      const res = await exec('glab', ['mr', 'view', '--output', 'json'], { cwd, timeoutMs, env });
-      if (res.ok && res.stdout) {
-        const parsedMr = parseGitLabMrJson(res.stdout);
-        pr = parsedMr ? { ...parsedMr, kind: parsedMr.kind ?? 'mr' } : null;
-      }
-    }
-
-    writeCache<CachedReviewLookup>('review', cacheKey, { pr }, pr ? positiveTtlMs : negativeTtlMs, {
+    const lookupParams = {
+      provider,
+      canonicalHost,
+      cwd,
+      timeoutMs,
+      baseEnv,
+      exec,
+      cacheKey,
+      positiveTtlMs,
+      negativeTtlMs,
       cacheDir: options?.cacheDir,
       now: options?.now,
-    });
+    };
 
-    if (!pr) {
-      return status;
+    const softTimeoutMs =
+      typeof options?.softTimeoutMs === 'number' &&
+      Number.isFinite(options.softTimeoutMs) &&
+      options.softTimeoutMs >= 0
+        ? Math.floor(options.softTimeoutMs)
+        : undefined;
+
+    if (softTimeoutMs === undefined) {
+      const pr = await executeReviewLookup(lookupParams);
+      return applyResolvedPr(status, existingPr, pr);
     }
 
-    return {
-      ...status,
-      vcs: {
-        ...status.vcs,
-        type: status.vcs?.type ?? 'git',
-        pr: mergePrInfo(existingPr, pr),
-      },
-    };
+    let lookupPromise: Promise<PullRequestInfo | null>;
+    if (positiveTtlMs <= 0) {
+      lookupPromise = executeReviewLookup(lookupParams);
+      lookupPromise.catch(() => {});
+    } else {
+      const effectiveCacheDir = options?.cacheDir
+        ? path.resolve(options.cacheDir)
+        : getDefaultCacheDir(effectiveEnv);
+      const softKey = `${effectiveCacheDir}::${cacheKey}`;
+      const existing = inFlightReviewProbes.get(softKey);
+      if (existing) {
+        lookupPromise = existing;
+      } else {
+        lookupPromise = executeReviewLookup(lookupParams);
+        lookupPromise.catch(() => {});
+        if (inFlightReviewProbes.size >= MAX_IN_FLIGHT_REVIEW_PROBES) {
+          const oldestKey = inFlightReviewProbes.keys().next().value;
+          if (oldestKey !== undefined) {
+            inFlightReviewProbes.delete(oldestKey);
+          }
+        }
+        inFlightReviewProbes.set(softKey, lookupPromise);
+        const clearInFlight = (): void => {
+          if (inFlightReviewProbes.get(softKey) === lookupPromise) {
+            inFlightReviewProbes.delete(softKey);
+          }
+        };
+        void lookupPromise.then(clearInFlight, clearInFlight);
+      }
+    }
+
+    if (softTimeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
+          timer.unref?.();
+        });
+        const outcome = await Promise.race([
+          lookupPromise.then((value) => ({ timedOut: false as const, value })),
+          timeoutOutcome,
+        ]);
+        if (!outcome.timedOut) {
+          return applyResolvedPr(status, existingPr, outcome.value);
+        }
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    }
+
+    const stalePr = positiveTtlMs > 0 ? readStalePositiveReviewCache(cacheKey, options) : null;
+    return applyResolvedPr(status, existingPr, stalePr);
   } catch {
     return status;
   }

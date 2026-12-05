@@ -149,8 +149,9 @@ export function createCodexMcpRenderFn(
       }
       const terminalWidth = rawWidth !== undefined ? applyCodexChromeMargin(rawWidth) : undefined;
       const widthElapsedMs = performance.now() - renderStartMs;
-      // Leave generous headroom under Codex MCP's 700ms render timeout guard while allowing
-      // slow cold git probes to finish in the background and populate the cache for poll #2.
+      // Shared soft-timeout budget across VCS (git/jj) and PR/CI review (gh/glab) probes inside
+      // `runPipeline`: leaves >=220ms headroom under Codex MCP's 700ms render timeout guard while
+      // allowing slow cold probes to warm their disk caches in the background for Poll #2+.
       // Keep the floor low (10ms) so slow cold TTY width discovery never pushes Poll #1 past 700ms.
       const gitSoftTimeoutMs = Math.max(10, Math.min(400, Math.floor(480 - widthElapsedMs)));
       const result = await runPipeline(rawState ?? {}, {
