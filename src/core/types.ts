@@ -150,18 +150,6 @@ export interface SkillsActivityInfo {
   recent: string[];
 }
 
-export interface ExtraUsageInfo {
-  enabled: boolean;
-  utilization?: number;
-  usedUsd?: number;
-  limitUsd?: number;
-  remainingUsd?: number;
-  todayUsd?: number;
-  dailyBudgetUsd?: number;
-  currency?: string;
-  resetsAt?: number;
-}
-
 export interface CodexSessionStateInfo {
   durationMs?: number;
   turnDurationMs?: number;
@@ -253,7 +241,6 @@ export interface NormalizedStatusContext {
     weekly?: QuotaBucket;
     /** Additional named buckets (e.g. `spend_limit`, `on-demand`, per-model limits; retained for JSON output & future widgets). */
     extra?: Record<string, QuotaBucket>;
-    extraUsage?: ExtraUsageInfo;
     modelQuotas?: Record<string, QuotaBucket>;
     bankedResets?: BankedResetsInfo;
     credits?: CreditsInfo;

@@ -5,7 +5,7 @@ import type { QuotaBucket } from '../core/types.js';
 import { getDefaultCacheDir, isSecureCacheDir } from './cache.js';
 import { getClaudeProfileHash } from './claude-settings.js';
 
-export const CLAUDE_USAGE_HISTORY_SUBDIR = 'claude-usage';
+export const USAGE_HISTORY_SUBDIR = 'usage-history';
 export const USAGE_HISTORY_WINDOW_MS = 30 * 60_000;
 export const FIVE_HOUR_WINDOW_MS = 5 * 3_600_000;
 export const FIVE_HOUR_MIN_ELAPSED_MS = 10 * 60_000;
@@ -79,11 +79,7 @@ function resolveHistoryFilePath(options?: UsageHistoryOptions): string {
       homeDir: options?.homeDir,
       claudeConfigDir: options?.claudeConfigDir,
     });
-  return path.join(
-    baseDir,
-    CLAUDE_USAGE_HISTORY_SUBDIR,
-    `session-usage-history-${profileHash}.json`,
-  );
+  return path.join(baseDir, USAGE_HISTORY_SUBDIR, `session-usage-history-${profileHash}.json`);
 }
 
 /**
@@ -184,7 +180,7 @@ function writeUsageHistorySamplesAtomic(filePath: string, samples: UsageHistoryS
 
 /**
  * Record the current 5-hour quota sample into the profile's 30-minute rolling history
- * (`<cacheDir>/claude-usage/session-usage-history-<hash>.json`) and compute end-of-block
+ * (`<cacheDir>/usage-history/session-usage-history-<hash>.json`) and compute end-of-block
  * projected utilization and time-to-limit ETA.
  *
  * Forecast rules:

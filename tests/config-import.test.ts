@@ -327,7 +327,7 @@ describe('importCcstatuslineObject', () => {
     expect(widgets[20]!.type).toBe('effort');
   });
 
-  it('maps ALL 103+ ccstatusline v1-v4 widget types with zero skipped widgets and valid Zod schema', () => {
+  it('maps all supported non-OAuth ccstatusline v1-v4 widget types with zero skipped widgets and valid Zod schema', () => {
     const expectedFoldedMappings: Array<[string, Record<string, unknown>]> = [
       // Direct native mappings
       ['model', { type: 'model' }],
@@ -422,26 +422,32 @@ describe('importCcstatuslineObject', () => {
       ['block-limit-timer', { type: 'quota-timer', window: '5h', metric: 'limit-eta' }],
       ['weekly-reset-timer', { type: 'quota-timer', window: 'weekly', metric: 'reset' }],
       ['weekly-limit-timer', { type: 'quota-timer', window: 'weekly', metric: 'limit-eta' }],
-      ['fable-weekly-limit-timer', { type: 'quota-timer', window: 'fable', metric: 'limit-eta' }],
       ['weekly-sonnet-usage', { type: 'model-quota', bucket: 'sonnet' }],
       ['weekly-opus-usage', { type: 'model-quota', bucket: 'opus' }],
-      ['fable-weekly-usage', { type: 'model-quota', bucket: 'fable' }],
       ['spend-limit-usage', { type: 'spend-limit', mode: 'usage' }],
       ['spend-limit-amount', { type: 'spend-limit', mode: 'amount' }],
-      ['extra-usage-utilization', { type: 'extra-usage', metric: 'utilization' }],
-      ['extra-usage-remaining', { type: 'extra-usage', metric: 'remaining' }],
-      ['extra-usage-used', { type: 'extra-usage', metric: 'used' }],
-      ['extra-usage-limit', { type: 'extra-usage', metric: 'limit' }],
-      ['extra-usage-today', { type: 'extra-usage', metric: 'today' }],
-      ['extra-usage-daily-budget', { type: 'extra-usage', metric: 'daily-budget' }],
       ['worktree-mode', { type: 'git-worktree', mode: 'mode' }],
       ['worktree-name', { type: 'git-worktree', mode: 'name' }],
       ['worktree-branch', { type: 'git-worktree', mode: 'branch' }],
       ['worktree-original-branch', { type: 'git-worktree', mode: 'original-branch' }],
     ];
 
-    expect(expectedFoldedMappings.length).toBeGreaterThanOrEqual(103);
-    expect(CCSTATUSLINE_WIDGET_TYPES.length).toBeGreaterThanOrEqual(103);
+    expect(expectedFoldedMappings.length).toBeGreaterThanOrEqual(95);
+    expect(CCSTATUSLINE_WIDGET_TYPES.length).toBeGreaterThanOrEqual(95);
+
+    // Removed OAuth-only ccstatusline widgets (`extra-usage-*`, `fable-weekly-*`) are cleanly skipped as unknown
+    const skippedOAuth = importCcstatuslineObject({
+      version: 4,
+      lines: [
+        [
+          { id: 'u1', type: 'extra-usage-today' },
+          { id: 'u2', type: 'fable-weekly-usage' },
+          { id: 'u3', type: 'fable-weekly-limit-timer' },
+        ],
+      ],
+    });
+    expect(skippedOAuth.mappedWidgets).toBe(0);
+    expect(skippedOAuth.skippedWidgets).toBe(3);
 
     const rawWidgets = expectedFoldedMappings.map(([type], idx) => ({
       id: `w-${idx + 1}`,

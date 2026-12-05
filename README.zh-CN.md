@@ -10,7 +10,7 @@
 
 <p>
   <strong>一套配置，统一所有终端 Coding Agent 的状态栏。</strong><br />
-  <em>原生适配 Claude Code、Antigravity (<code>agy</code>)、Grok 与 Codex · 76 个组件 · 11 套主题 · OKLab 渐变色 · <code>&lt;50ms</code> 极速渲染</em>
+  <em>原生适配 Claude Code、Antigravity (<code>agy</code>)、Grok 与 Codex · 75 个组件 · 11 套主题 · OKLab 渐变色 · <code>&lt;50ms</code> 极速渲染</em>
 </p>
 
 <p>
@@ -29,7 +29,7 @@
   <a href="#支持的宿主-cli">支持的宿主</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#交互式-tui">交互式配置界面</a> ·
-  <a href="#内置-widget">内置组件 (76)</a> ·
+  <a href="#内置-widget">内置组件 (75)</a> ·
   <a href="#cli-参考">CLI 参考</a> ·
   <a href="#配置与环境变量">配置</a> ·
   <a href="#排障与诊断">排障与诊断</a> ·
@@ -48,7 +48,7 @@
 
 ---
 
-`xstatusline`（短别名 `xsl`）是一款专为**主流终端 Coding Agent CLI** 打造的极速、跨 CLI（Cross-CLI）键盘驱动状态栏。只需维护一份配置文件，即可开箱即用地拥有 **76 个内置 Widget**、**11 套精选主题**、**OKLab 单组件与整行前景渐变色**、统一**数字格式化**、**Jujutsu (`jj`) 与 Mercurial (`hg`) 版本控制支持**、Powerline 胶囊样式、按宿主独立覆盖、支持四宿主实时同屏预览的交互式 Ink TUI，以及安全无损的自动安装器——同时保持 `< 50ms` 的非交互热路径渲染速度。
+`xstatusline`（短别名 `xsl`）是一款专为**主流终端 Coding Agent CLI** 打造的极速、跨 CLI（Cross-CLI）键盘驱动状态栏。只需维护一份配置文件，即可开箱即用地拥有 **75 个内置 Widget**、**11 套精选主题**、**OKLab 单组件与整行前景渐变色**、统一**数字格式化**、**Jujutsu (`jj`) 与 Mercurial (`hg`) 版本控制支持**、Powerline 胶囊样式、按宿主独立覆盖、支持四宿主实时同屏预览的交互式 Ink TUI，以及安全无损的自动安装器——同时保持 `< 50ms` 的非交互热路径渲染速度。
 
 ---
 
@@ -57,12 +57,12 @@
 
 - **一份配置，适配多宿主 CLI 与多 VCS**：在 `~/.config/xstatusline/settings.json` 一次配置，即可原生渲染 **Claude Code**（支持 `$CLAUDE_CONFIG_DIR`）、**Antigravity CLI (`agy`)**、**Grok CLI**、**Codex CLI** 以及面向自定义 JSON CLI 的 **`generic`** 通用适配器，并完整支持 **Git**、只读 **Jujutsu (`jj --ignore-working-copy`)** 与 **Mercurial (`hg`)**。
 - **原生 Codex CLI MCP 提供者与状态化计时**：内置零依赖 stdio JSON-RPC 2.0 MCP 服务（`xstatusline mcp --harness codex`），完整实现 `tools/list` 与 `resources/read` 并输出 Codex 结构化 UI Tree（严格遵守 `<= 256` 节点上限），支持 `settings.json` 实时热重载与按 Thread 状态化追踪，原生解锁 `session-clock`、`turn-timer`、`turn-count` 与 EMA `token-speed`；同时保留 `--codex-mode legacy`，自动将当前布局映射为 Codex 内置 `tui.status_line` 列表。
-- **`< 50ms` 极速热路径与全懒加载增强器**：严格分离冷热路径，非交互渲染入口零 `react` / `ink` 依赖。所有扩展增强器（Git mtime 缓存、JJ、Transcript 压缩/滚动速度/缓存锚点、Claude 分层配置、`--hook` 技能追踪、`status.claude.com`、Claude OAuth Usage API、Grok 额度、PR/MR + CI 状态）均**按需懒加载**——未配置对应组件时零 I/O、零子进程、零网络请求。
+- **`< 50ms` 极速热路径与全懒加载增强器**：严格分离冷热路径，非交互渲染入口零 `react` / `ink` 依赖。所有扩展增强器（Git mtime 缓存、JJ、Transcript 压缩/滚动速度/缓存锚点、Claude 分层配置、`--hook` 技能追踪、公开 `status.claude.com`、官方 `grok usage --json`、PR/MR + CI 状态）均**按需懒加载**——零 OAuth 凭证抓取，未配置对应组件时零 I/O、零子进程、零网络请求。
 - **OKLab 渐变色、数字格式化与精细排版控制**：支持单组件（`fg`）与整行连续列（`globalFg`）OKLab 感知均匀前景渐变（`gradient:<preset>` 15 套预设或自定义 Hex 色标）；支持全局按类型与单组件 `numberFormat`（`precise` / `compact` / `whole` + `decimals`）；提供 `minimalistMode`、`dim: "parens"`（仅淡化括号内容）、`defaultPaddingSide`（`both` / `left` / `right`）、`inheritSeparatorColors` 以及 Powerline `excludeFromAutoAlign`。
 - **优雅降级、首轮零抖动与损坏配置保护**：当前宿主不支持的 Widget 自动隐藏并折叠悬空分隔符与 Powerline 过渡箭头。宿主兼容的指标类 Widget 在首轮完成前显示暗色零基线（可设 `hideWhenZero: true` 隐藏），配合 15 分钟启动缓存立即回填最近限额与上下文上限；若 `settings.json` 损坏，**绝不自动覆写磁盘原文件**，而是在状态栏首部注入 `[! config error]` 告警并安全降级渲染。
-- **键盘驱动的交互式 TUI**：顶部粘性多宿主实时预览（`Tab` / `1–4` 切宿主、`v` 四宿主同屏对比、`w` 模拟窄屏宽度），支持 `↑/↓` + Vim `j/k` 导航、76 组件可搜索选择器、实时同步的选项弹窗、ANSI 256 / `#RRGGBB` / **OKLab 渐变选择器 (`g`)**、`dim` 轮换（`d`：`off → whole → parens`）、快速数字格式（`.`）与对齐豁免（`x`）切换、缓存 TTL 调节、宿主参数配置以及可复用的 **Harness Override 覆盖作用域**。
+- **键盘驱动的交互式 TUI**：顶部粘性多宿主实时预览（`Tab` / `1–4` 切宿主、`v` 四宿主同屏对比、`w` 模拟窄屏宽度），支持 `↑/↓` + Vim `j/k` 导航、75 组件可搜索选择器、实时同步的选项弹窗、ANSI 256 / `#RRGGBB` / **OKLab 渐变选择器 (`g`)**、`dim` 轮换（`d`：`off → whole → parens`）、快速数字格式（`.`）与对齐豁免（`x`）切换、缓存 TTL 调节、宿主参数配置以及可复用的 **Harness Override 覆盖作用域**。
 - **安全无损安装器与宿主参数管理**：`--dry-run` 预览完整 Unified Diff，写入前自动创建时间戳 `.bak` 备份；TOML 编辑器更新 `~/.grok/config.toml` 与 `~/.codex/config.toml` 时**完整保留原有注释、空行与无关配置节**并通过 `smol-toml` 落盘校验；支持直接管理宿主参数（`--refresh-interval`、`--hide-vim-indicator`、`--stack-with-default`、`--sync-hooks` 同步带 `_tag: "xstatusline-managed"` 标记的 Claude `skills` Hook），卸载时默认保护第三方 Hook 不被误删（除非显式传入 `--force`）。
-- **便携导出、分享码、合并导入与 `ccstatusline` v1–v4 全量迁移**：通过 CLI（`xsl export` / `xsl import --merge`）或 TUI（**Replace All** 与 **Merge** 模式）流转 `settings.json`、`xsl1:...` 分享码、stdin 管道或系统剪贴板；通过智能折叠映射 **100% 覆盖 `ccstatusline` v1–v4 全部 103 个组件**，并内置 `custom-command` 安全审查保护。
+- **便携导出、分享码、合并导入与 `ccstatusline` v1–v4 迁移**：通过 CLI（`xsl export` / `xsl import --merge`）或 TUI（**Replace All** 与 **Merge** 模式）流转 `settings.json`、`xsl1:...` 分享码、stdin 管道或系统剪贴板；通过智能折叠映射覆盖所有非 OAuth 类 `ccstatusline` v1–v4 组件，并内置 `custom-command` 安全审查保护。
 
 ---
 
@@ -71,9 +71,9 @@
 
 | 宿主 CLI | 宿主配置文件 | 写入键 / 节区 | 通信协议 | 特性与安全约束 |
 | :--- | :--- | :--- | :--- | :--- |
-| **✻ Claude Code** (`claude`) | `~/.claude/settings.json`（或 `$CLAUDE_CONFIG_DIR/settings.json`） | `statusLine: { type: "command", command, padding: 0, refreshInterval?, hideVimModeIndicator? }`<br>可选 `hooks`（`_tag: "xstatusline-managed"`） | `stdin` JSON → `stdout` ANSI（+ 静默 `--hook`） | 遵循 `$CLAUDE_CONFIG_DIR` 与 `$CLAUDE_SECURESTORAGE_CONFIG_DIR`；支持管理 `refreshInterval`（`1–60` 秒）、`hideVimModeIndicator` 及受控 `skills` Hook（`--sync-hooks`）；自动预留 5 列 Ink 底部边距与实时 TTY/`tmux` 宽度探测；原生支持 `rate_limits`（含 `spend_limit`、`seven_day_sonnet`/`opus`）、`prompt_cache`（字符串/数字 TTL 与 miss 原因）、`pr`（`pr`/`mr`）、`added_dirs`、`worktree.original_branch`、`active-agent`、`output_style`、`thinking`、`lines-changed`、`fast-mode`、`vim-mode`；按需支持本地分层 settings（`sandbox`、`voice-status`、`remote-control`、`account`、`context-usable`）、`claude-status` 与 OAuth Usage API（`extra-usage`、`model-quota`） |
+| **✻ Claude Code** (`claude`) | `~/.claude/settings.json`（或 `$CLAUDE_CONFIG_DIR/settings.json`） | `statusLine: { type: "command", command, padding: 0, refreshInterval?, hideVimModeIndicator? }`<br>可选 `hooks`（`_tag: "xstatusline-managed"`） | `stdin` JSON → `stdout` ANSI（+ 静默 `--hook`） | 遵循 `$CLAUDE_CONFIG_DIR`；支持管理 `refreshInterval`（`1–60` 秒）、`hideVimModeIndicator` 及受控 `skills` Hook（`--sync-hooks`）；自动预留 5 列 Ink 底部边距与实时 TTY/`tmux` 宽度探测；原生支持 `rate_limits`（含 `five_hour`、`seven_day`、`spend_limit`、`seven_day_sonnet`/`opus`）、`prompt_cache`（字符串/数字 TTL 与 miss 原因）、`pr`（`pr`/`mr`）、`added_dirs`、`worktree.original_branch`、`active-agent`、`output_style`、`thinking`、`lines-changed`、`fast-mode`、`vim-mode`；按需支持本地分层 settings（`sandbox`、`voice-status`、`remote-control`、`account`、`context-usable`）与公开无鉴权 `claude-status`（零 OAuth 凭证读取） |
 | **✦ Antigravity CLI** (`agy`) | `~/.gemini/antigravity-cli/settings.json` | `statusLine: { type: "command", command, padding: 0, enabled: true, stack_with_default? }` | `stdin` JSON → `stdout` ANSI | 强制写入对象结构（修复非法布尔值）；支持管理 `stack_with_default`（`--[no-]stack-with-default`）；对称 2 列水平边距与 `tmux` 窗格宽度校正；原生支持 `artifacts`、`background-tasks`、`pending-input`、`active-agent`、`exceeds-200k`、`hg` Mercurial VCS、多模型桶 `model-quota`、`banked_resets`、`ai_credits`、`subagents`、`sandbox`（`showNetwork`）、`cycle_mode`（`Auto`/`Plan`/`Accept Edits`）、`tool_confirmation_pending` 及 transcript 压缩/速率统计 |
-| **⊘ Grok CLI** (`grok`) | `~/.grok/config.toml`（或 `$GROK_HOME/config.toml`） | `[ui.status_line]`（`type = "command"`, `command`, `padding = 0`, `refresh_interval = 300`） | `stdin` JSON → `stdout` ANSI | 注释保留式 TOML 定点更新；支持管理 `refresh_interval`（`--refresh-interval <秒>`）；通过 `~/.grok/.usage-cache.json` / `grok usage --json` / 共享代理账单 API（可设 `XSTATUSLINE_NO_NETWORK=1` 禁用）本地增强 `rate-limit-weekly`、`spend-limit`（按需 USD）与 `account`（套餐层级）及会话增量速率估算；原生支持 `git-root-dir`、`turn-timer`、`token-speed`、`cache-rate`、`git-remote`、`session-name`；严格遵守 5 行及单行 1024 字符（含 ANSI）限制 |
+| **⊘ Grok CLI** (`grok`) | `~/.grok/config.toml`（或 `$GROK_HOME/config.toml`） | `[ui.status_line]`（`type = "command"`, `command`, `padding = 0`, `refresh_interval = 300`） | `stdin` JSON → `stdout` ANSI | 注释保留式 TOML 定点更新；支持管理 `refresh_interval`（`--refresh-interval <秒>`）；仅通过官方 `grok usage --json` 与 `~/.grok/.usage-cache.json` 增强 `rate-limit-weekly`、`spend-limit`（按需 USD）与 `account`（套餐层级）（可设 `XSTATUSLINE_NO_NETWORK=1` 禁用，绝不读取 `auth.json` 或直连内部账单 API）及会话增量速率估算；原生支持 `git-root-dir`、`turn-timer`、`token-speed`、`cache-rate`、`git-remote`、`session-name`；严格遵守 5 行及单行 1024 字符（含 ANSI）限制 |
 | **❖ Codex CLI** (`codex` `>=0.173.0`) | `~/.codex/config.toml` | `[features]` `tui_extensions_statusline = true`<br>`[mcp_servers.xstatusline]`<br>`[tui]` `status_line_provider = { server = "xstatusline", tool = "statusline" }` | Stdio MCP JSON-RPC 2.0 → 结构化 UI Tree | 注释保留式 TOML 更新；`settings.json` 修改实时热重载；内置按 Thread 状态化追踪器，解锁 `session-clock`、`turn-timer`、`turn-count` 与 EMA `token-speed`；原生支持 `profile`、`model-quota`（`rate_limits[]`）、`approval.reviewer`、`permissions.file_system`（`showFs`）、`permissions.network`（`showNetwork`）、`fast-mode`、`total_credits`；OKLab 渐变按胶囊采样单色 Hex 严守 256 节点上限；`--codex-mode legacy` 自动将当前布局映射为 Codex 内置 `tui.status_line` 列表 |
 | **▸ Generic CLI** (`generic`) | 手动管道 / 自定义 Hook | `xstatusline --harness generic` | `stdin` JSON → `stdout` ANSI | 面向自定义 JSON 输出 CLI 的通用兜底适配器（兼容 `harness_name`、`model`、`context_window`、`cost`、`workspace`、`vcs`/`git`、`effort`、`vim`、`session_name`、`agent_state`、`version`、`transcript_path`），可通过 `overrides.generic` 独立定制 |
 
@@ -162,7 +162,7 @@ xsl uninstall all
 - **顶部粘性多宿主实时预览**：按 `Tab` 或 `1`–`4` 在 **Claude Code / Antigravity (`agy`) / Grok / Codex** 之间实时切换预览；按 `v` 展开**四宿主同屏对比模式**；按 `w` 循环模拟终端宽度（`Auto → 120 → 80 → 60`）即时检验窄屏截断效果。
 - **按宿主覆盖作用域（Harness Override Scope）**：进入 `🔀 Harness Overrides` 选中任意宿主后，顶部切换为对应徽标的作用域标识（`[✻ Claude Override]`、`[✦ AGY Override]`、`[⊘ Grok Override]`、`[❖ Codex Override]`），随后直接复用同一套 **Edit Lines / Edit Colors / Powerline & Themes / Terminal Options / Scope Overrides** 编辑器，未设置的字段自动继承 Global 配置；按 `r` 可随时将单个字段重置回 Global 继承。
 - **OKLab 渐变色、括号淡化与数字格式化**：在 **Edit Colors** 中按 `g` 打开 **OKLab 渐变选择器**（15 套预设或自定义 Hex 色标），按 `d` 循环切换 `dim`（`off → whole → parens`）；在 **Global / Scope Overrides** 中切换 **Minimalist Mode**、**Padding Side**、**Inherit Separator Colors**、按类型编辑 **Number Formatting**，或在 **Override Foreground** 上按 `g` 设置整行连续渐变；在 **Edit Widgets** 中按 `.` 快速切换单组件数字格式，按 `x` 切换 `excludeFromAutoAlign`。
-- **实时同步的 76 组件选项与缓存 TTL**：在 `WidgetConfigModal` 中修改任意组件选项（含自定义 `glyph`、时区/本地化、`effort` 括号与分级着色、`cache-io`/`spend-limit`/`extra-usage`/`quota-timer`/`model-quota` 模式切换等）时顶部预览即时刷新，按 `Esc` 保留更改并关闭；在 **Terminal Options** 中可直接调整 `Git Cache TTL`、`Custom Cmd Cache TTL` 与 `Width Cache TTL`。
+- **实时同步的 75 组件选项与缓存 TTL**：在 `WidgetConfigModal` 中修改任意组件选项（含自定义 `glyph`、时区/本地化、`effort` 括号与分级着色、`cache-io`/`spend-limit`/`quota-timer`/`model-quota` 模式切换等）时顶部预览即时刷新，按 `Esc` 保留更改并关闭；在 **Terminal Options** 中可直接调整 `Git Cache TTL`、`Custom Cmd Cache TTL` 与 `Width Cache TTL`。
 - **安全安装中心与宿主参数管理**：进入 `🔌 Install & Manage Harnesses` 一览四大 CLI 的检测版本与 Hook 状态，编辑各宿主运行参数（Claude `refreshInterval` / `hideVimModeIndicator` / `skills` Hook 同步、AGY `stack_with_default`、Grok `refresh_interval`），切换调用方式（`global` / `npx` / `local`）、在落盘前弹窗核对完整 Diff、按 `A` 一键安装全部已检测到但尚未安装的宿主、运行 `🩺 Doctor` 诊断，或导入 `ccstatusline` 配置（`I`）。
 - **配置导出、分享码、合并导入与损坏恢复**：在主菜单进入 `📦 Export / Import Config`，可导出 JSON 或紧凑 `xsl1:...` 分享码（提供 `🔒 Strip Custom Commands` 一键脱敏）；支持从文件、剪贴板或粘贴内容导入（自动识别原生 JSON、`xsl1:...`、`ccstatusline` v1–v4），并可自由选择 **Replace All（全量替换）** 或 **Merge（合并导入）** 查看变更摘要，遇到 `custom-command` 自动弹出安全审查弹窗。若启动时检测到磁盘 `settings.json` 损坏，顶部将显示恢复横幅，并在 `Ctrl+S` 保存前弹出二次确认（同时生成 `.bak` 备份），杜绝误覆写。
 - **输入态防误触锁**：在搜索框、自定义文本、路径/粘贴输入弹窗或 `#RRGGBB` 十六进制输入框中输入文字时，单键导航热键（`j`/`k`/`Tab`/`v`/`w`/`1–4`）会自动暂停，避免打字误触发。
@@ -186,7 +186,7 @@ xsl uninstall all
 | **行内编辑器 (`ItemsEditor`)** | `a` / `c` / `d` | 打开可搜索 `WidgetPicker` 添加 Widget（空行按 `Enter` 亦可添加）/ 复制当前 Widget 到下方 / 删除当前 Widget |
 | **行内编辑器 (`ItemsEditor`)** | `m` / `r` / `e` | 切换合并模式（`off → merge → merge-no-pad`）/ 切换 `rawValue` / 打开实时同步的 `WidgetConfigModal` |
 | **行内编辑器 (`ItemsEditor`)** | `x` / `.` | 切换 `excludeFromAutoAlign`（开启 Powerline `autoAlign` 时生效）/ 轮换单组件 `numberFormat`（`precise → compact → whole`） |
-| **组件选择器 (`WidgetPicker`)** | 直接键入 / `Tab` / `Shift+Tab` | 实时搜索过滤全部 76 个组件 / 正向或反向切换分类标签 |
+| **组件选择器 (`WidgetPicker`)** | 直接键入 / `Tab` / `Shift+Tab` | 实时搜索过滤全部 75 个组件 / 正向或反向切换分类标签 |
 | **属性配置弹窗 (`WidgetConfigModal`)** | `↑`/`↓` · `←`/`→`/`Space`/`Enter` · `Esc` | 切换字段 · 开关布尔项 / 轮换枚举 / 插入快捷 Emoji · 保留更改并关闭 |
 | **配色编辑器 (`ColorMenu`)** | `←` / `→` · `f` / `b` / `d` | 切换预设色 · 切换前景/背景目标 / 切换粗体 / 轮换 `dim`（`off → whole → parens`） |
 | **配色编辑器 (`ColorMenu`)** | `a` / `h` / `g` | 打开 ANSI 256 色网格（`↑↓←→`/`hjkl` 移动，`Enter` 确认）/ 输入 `#RRGGBB` Hex / 打开 **OKLab 渐变选择器** |
@@ -203,7 +203,7 @@ xsl uninstall all
 ---
 
 <a id="内置-widget"></a>
-## ◈ 内置组件（76）
+## ◈ 内置组件（75）
 
 图例：**🟢 原生字段**（宿主 CLI 直接下发） · **🔵 按需增强**（通过带缓存的本地 Git/JJ / Transcript / Claude 分层配置 / `--hook` / PR+CI / 额度增强器或有状态 Codex MCP 追踪器补齐，未配置时 0ms / 0 I/O） · **⚫ 自动隐藏**（无数据时自动省略且不留残余分隔符）。
 
@@ -265,7 +265,7 @@ xsl uninstall all
 | `cache-misses` | Cache Misses | Prompt Cache 未命中比、重建 Token 开销或冷重建估算（Claude Code） | 🟢 | ⚫ | ⚫ | ⚫ | `mode`: `ratio` \| `tokens` \| `if-cold` \| `summary`, `hideWhenZero` (`false`), `showIcon` |
 | `last-cache-miss` | Last Cache Miss | 最近一次缓存失效的相对时间与原因（`3m ago, tools changed (+2)`） | 🟢 | ⚫ | ⚫ | ⚫ | `showIcon` (`false`), `rawValue` |
 
-### 费用与额度（11）
+### 费用与额度（10）
 
 | Widget 类型 | 名称 | 说明 | CC | AGY | GK | CDX | 主要配置项 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -275,9 +275,8 @@ xsl uninstall all
 | `rate-limit-5h` | Rate Limit (5h) | 5 小时滚动限额，支持节奏指示（`⇡`/`⇣`/`=`）、30 分钟滚动预测、触顶 ETA、时间游标（`▏`）与重置倒计时 | 🟢 | 🟢 | ⚫ | 🟢 | `mode`: `used` \| `remaining`, `showReset` (`true`), `showPace`, `showForecast`, `showLimitEta`, `showBar`, `style`（含 `line`）, `invertFill`, `showTimeCursor`, `warnAt` (`70`), `dangerAt` (`90`) |
 | `rate-limit-weekly` | Rate Limit (Weekly) | 7 天 / 每周 / Grok 套餐限额，支持节奏指示、预测、触顶 ETA、时间游标（`▏`）与重置倒计时 | 🟢 | 🟢 | 🔵 | 🟢 | `mode`: `used` \| `remaining`, `showReset` (`true`), `showPace`, `showForecast`, `showLimitEta`, `showBar`, `style`（含 `line`）, `invertFill`, `showTimeCursor`, `warnAt` (`70`), `dangerAt` (`90`) |
 | `spend-limit` | Spend Limit / Overage | 支出上限或按需超额使用率与美元金额（Claude `spend_limit` / Grok `on-demand`） | 🟢 | ⚫ | 🔵 | ⚫ | `mode`: `both` \| `usage` \| `amount`, `direction`: `used` \| `remaining`, `showBar`, `showReset`, `hideWhenZero`, `warnAt` (`70`), `dangerAt` (`90`) |
-| `extra-usage` | Extra Usage (OAuth) | Claude OAuth 额外用量利用率、已用/剩余/上限美元、UTC 今日支出与日均预算 | 🔵 | ⚫ | ⚫ | ⚫ | `metric`: `utilization` \| `used` \| `remaining` \| `limit` \| `today` \| `daily-budget` \| `summary`, `direction`: `used` \| `remaining`, `weekdaysOnly` (`false`), `showBar`, `showReset`, `warnAt` (`70`), `dangerAt` (`90`) |
-| `model-quota` | Model-Scoped Quota | 按模型或命名桶展示限额（Claude Sonnet/Opus/Fable、AGY 多模型桶、Codex `rate_limits[]`） | 🔵 | 🟢 | ⚫ | 🟢 | `bucket`: `auto` \| `sonnet` \| `opus` \| `fable` \| `<key>`, `direction`: `used` \| `remaining`, `showReset` (`true`), `showBar`, `warnAt` (`70`), `dangerAt` (`90`) |
-| `quota-timer` | Quota Timer & Forecast | 配额窗口倒计时、已用时长、本地化重置时刻/日期、触顶倒计时（`limit in 1h13m`）或窗口终值预测 | 🟢 | 🟢 | 🔵 | 🟢 | `window`: `5h` \| `weekly` \| `fable`, `metric`: `reset` \| `elapsed` \| `limit-eta` \| `forecast`, `showDate` (`false`), `timeFormat`: `24h` \| `12h`, `timezone`, `locale`, `hoursOnly` (`false`), `showBar`, `invertFill` |
+| `model-quota` | Model-Scoped Quota | 按模型或命名桶展示限额（Claude 原生 Sonnet/Opus、AGY 多模型桶、Codex `rate_limits[]`） | 🟢 | 🟢 | ⚫ | 🟢 | `bucket`: `auto` \| `sonnet` \| `opus` \| `<key>`, `direction`: `used` \| `remaining`, `showReset` (`true`), `showBar`, `warnAt` (`70`), `dangerAt` (`90`) |
+| `quota-timer` | Quota Timer & Forecast | 配额窗口倒计时、已用时长、本地化重置时刻/日期、触顶倒计时（`limit in 1h13m`）或窗口终值预测 | 🟢 | 🟢 | 🔵 | 🟢 | `window`: `5h` \| `weekly`, `metric`: `reset` \| `elapsed` \| `limit-eta` \| `forecast`, `showDate` (`false`), `timeFormat`: `24h` \| `12h`, `timezone`, `locale`, `hoursOnly` (`false`), `showBar`, `invertFill` |
 | `banked-resets` | Banked Resets | Antigravity 存储的额度重置次数与可领取数量（`↻ 3 (1 ready)`） | ⚫ | 🟢 | ⚫ | ⚫ | `hideWhenZero` (`true`), `showExpiry` (`false`) |
 | `ai-credits` | AI Credits | 剩余 AI 积分（AGY）或已消耗积分（Codex）（`480 cr`） | ⚫ | 🟢 | ⚫ | 🟢 | `lowThreshold` (`20`), `hideWhenZero` (`false`) |
 
@@ -389,7 +388,7 @@ xsl export --code --strip-commands --clipboard       # 分享前自动脱敏移�
 xsl import ./shared.json --strip-commands --force    # 导入时移除所有 custom-command
 xsl import ./shared.json --allow-commands --force    # 审查后显式信任并保留自定义命令
 
-# 6. 从 ccstatusline（v1–v4）全量迁移（覆盖全部 103 个组件与 v4 样式/缓存选项）
+# 6. 从 ccstatusline（v1–v4）迁移（支持全部非 OAuth 类组件与 v4 样式/缓存选项）
 xsl import --from ccstatusline --dry-run             # 默认读取 ~/.config/ccstatusline/settings.json
 xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 ```
@@ -493,20 +492,18 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 | `XSTATUSLINE_CONFIG` | 显式指定 `settings.json` 路径（最高优先级） |
 | `XDG_CONFIG_HOME` | 基础配置目录（`$XDG_CONFIG_HOME/xstatusline/settings.json`） |
 | `XDG_CACHE_HOME` | 私有缓存基础目录（`$XDG_CACHE_HOME/xstatusline`，默认 `~/.cache/xstatusline`，权限 `0o700`） |
-| `CLAUDE_CONFIG_DIR` | 自定义 Claude Code 配置目录（覆盖 `~/.claude`，作用于 `install`、`doctor`、分层配置读取与 OAuth 缓存隔离） |
-| `CLAUDE_SECURESTORAGE_CONFIG_DIR` | 优先于 `CLAUDE_CONFIG_DIR` 指定 macOS Keychain 中 Claude Code OAuth 凭据的配置目录哈希路径 |
+| `CLAUDE_CONFIG_DIR` | 自定义 Claude Code 配置目录（覆盖 `~/.claude`，作用于 `install`、`doctor`、分层配置读取与本地预测历史隔离） |
 | `XSTATUSLINE_CONTEXT_WINDOW_SIZE` | 硬性覆盖上下文窗口 Token 容量（支持 `200k`、`1M`、`1000000`；同时兼容 `CCSTATUSLINE_CONTEXT_WINDOW_SIZE`） |
 | `XSTATUSLINE_CONTEXT_SIZE_FALLBACK` | 当宿主未下发 `context_window_size` 时的兜底上下文大小（同时兼容 `CCSTATUSLINE_CONTEXT_SIZE_FALLBACK`） |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 覆盖 `context-usable` 计算所用的 Claude Code 自动压缩窗口（`100k`–`1M`） |
 | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | 下调 `context-usable` 使用的 Claude Code 自动压缩阈值百分比（`1`–`100`，上限 `80%`） |
 | `DISABLE_AUTO_COMPACT` | 设为 `1` / `true` / `yes` / `on` 时将 Claude 100% 上下文视为可用（同时兼容 `DISABLE_COMPACT`） |
-| `GROK_HOME` | 自定义 Grok CLI 数据目录（`$GROK_HOME/config.toml`、`auth.json` 与 `.usage-cache.json`） |
-| `XSTATUSLINE_NO_NETWORK` | 设为 `1` / `true` / `yes` 以完全禁用**全部**联网增强器与更新检查（Grok 额度、Claude OAuth Usage API、`claude-status`、`pr-status`/`git-ci-status` `gh`/`glab` 查询以及 `xsl update` 检查） |
+| `GROK_HOME` | 自定义 Grok CLI 数据目录（`$GROK_HOME/config.toml` 与 `.usage-cache.json`） |
+| `XSTATUSLINE_NO_NETWORK` | 设为 `1` / `true` / `yes` 以完全禁用**全部**联网增强器与更新检查（`grok usage --json`、`claude-status`、`pr-status`/`git-ci-status` `gh`/`glab` 查询以及 `xsl update` 检查） |
 | `XSTATUSLINE_NO_UPDATE_CHECK` | 设为 `1` / `true` / `yes` 以关闭自动后台更新检查（在 `CI=1` 环境下同样自动跳过） |
 | `XSTATUSLINE_UPDATE_REGISTRY` | 为 `xsl update` 指定自定义 npm Registry 地址（仅允许 `https://` 或本机回环 `http://`） |
-| `GROK_CLI_CHAT_PROXY_BASE_URL` | 覆盖 Grok 额度查询的账单代理基地址 |
 | `XSTATUSLINE_REVIEW_HOSTS` | 逗号分隔的 `pr-status` 与 `git-ci-status` 自托管/企业版 GitHub 或 GitLab 主机白名单（如 `gitlab.corp.example,github:git.internal`；默认仅精确匹配 `github.com` 与 `gitlab.com`） |
-| `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` | 共享 HTTP/HTTPS/SOCKS5 代理配置，统一服务于 Grok 额度、Claude OAuth 用量与 `claude-status` 请求（macOS 下自动读取 `scutil --proxy`） |
+| `HTTPS_PROXY`、`HTTP_PROXY`、`ALL_PROXY`、`NO_PROXY` | 共享 HTTP/HTTPS/SOCKS5 代理配置，统一服务于公开 `claude-status` 与 `xsl update` 请求（macOS 下自动读取 `scutil --proxy`） |
 | `NO_COLOR` / `FORCE_COLOR` | 关闭 ANSI 颜色输出（`NO_COLOR=1`）或强制色彩等级（`0`–`3`） |
 | `COLUMNS` | 显式覆盖终端列宽 |
 | `TMUX` / `TMUX_PANE` | 在管道非 TTY 环境下启用 `tmux` 当前窗格宽度实时探测 |
@@ -514,10 +511,10 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 ### 隐私、安全与外部命令
 
 - **`custom-command` 安全边界**：`custom-command` 仅从用户个人的全局配置文件（`~/.config/xstatusline/settings.json`）读取并执行，绝不加载代码仓库本地配置。TUI 实时预览、`xsl doctor` 以及未传 `--allow-custom-commands` 的 `xsl preview` 均默认禁止执行 `custom-command`。导入外部配置或分享码时全量扫描顶层 `lines` 与各宿主 `overrides`：CLI 默认拦截写盘（需显式 `--allow-commands` 或 `--strip-commands`），TUI 弹出安全审查弹窗。对外分享请使用 `--strip-commands`。
-- **按需 Claude OAuth Usage API（`extra-usage`、API 级 `model-quota`、空闲刷新）**：仅在 Claude Code 上显式配置了 `extra-usage`、`model-quota`、`quota-timer`（`fable`）或空闲超过 3 分钟需要刷新限额时触发。macOS 优先查 Keychain（`security find-generic-password`，5 秒超时，遵循 `CLAUDE_SECURESTORAGE_CONFIG_DIR` / `CLAUDE_CONFIG_DIR`）失败后回退 `<claudeConfigDir>/.credentials.json`（Linux/Windows 直接读 `.credentials.json`），通过共享代理层请求 `https://api.anthropic.com/api/oauth/usage`，并按配置目录哈希隔离缓存在 `$XDG_CACHE_HOME/xstatusline/claude-usage/`（目录 `0o700`、原子文件 `0o600`）。**缓存文件绝不写入任何明文 Token**（仅存截断后的 SHA-256 refresh-token 指纹）。严格受 `XSTATUSLINE_NO_NETWORK=1` 与 `--no-enrich` 门控。
+- **零 OAuth 凭证抓取承诺**：`xstatusline` **绝不**读取系统钥匙串、`~/.claude/.credentials.json` 或 `~/.grok/auth.json` 中的 OAuth Token，也**绝不**直连 AI 服务商私有配额/账单 HTTP 接口。Claude Code、Antigravity (`agy`) 与 Codex 的额度数据完全来自官方宿主推送的 `stdin` / MCP 数据及纯本地缓存（`$XDG_CACHE_HOME/xstatusline/startup/` 与 `$XDG_CACHE_HOME/xstatusline/usage-history/`，目录 `0o700`、原子文件 `0o600`）。
 - **按需公开 `claude-status`（`status.claude.com`）**：仅在 Claude Code 配置了 `claude-status` 组件时通过共享代理层拉取 `https://status.claude.com/api/v2/` 公开状态与故障 JSON（**不发送任何凭据**），5 分钟缓存（失败保留 1 小时内旧缓存），严格受 `XSTATUSLINE_NO_NETWORK=1` 与 `--no-enrich` 门控。
 - **受控 Claude `--hook`（`skills`）**：通过 `xsl install claude --sync-hooks`（或 TUI 安装中心）显式启用，仅当 Claude `statusLine` 由 `xstatusline`/`xsl` 管理时写入带 `_tag: "xstatusline-managed"` 标记的 `PreToolUse`（`Skill`）与 `UserPromptSubmit` 条目，安装/卸载绝不破坏第三方用户 Hook。`xsl --hook` / `xsl hook`（及管道静默分流）严格校验 `session_id` 防路径穿越（拒绝 `..`、`/`、`\` 与控制字符），原子写入 `0o600` 哈希缓存，零 stdout 输出并退出 `0`。
-- **Grok 额度增强**：在 Grok 下配置了额度/支出/账号组件（`rate-limit-5h`、`rate-limit-weekly`、`spend-limit`、`quota-timer`、`account`）时，优先调用 `grok usage --json`，回退读取 `~/.grok/auth.json`（或 `$GROK_HOME/auth.json`）经共享代理层查询 `https://cli-chat-proxy.grok.com/v1/billing?format=credits`（缓存于 `~/.grok/.usage-cache.json`，TTL 300 秒）。设 `XSTATUSLINE_NO_NETWORK=1`、传 `--no-enrich` 或移除相关组件即可完全关闭。
+- **Grok 额度增强**：在 Grok 下配置了额度/支出/账号组件（`rate-limit-5h`、`rate-limit-weekly`、`spend-limit`、`quota-timer`、`account`）时，仅调用官方 `grok usage --json` CLI 并将结果缓存在 `~/.grok/.usage-cache.json`（TTL 300 秒）；绝不读取 `~/.grok/auth.json` 或直连内部账单 HTTP 接口。设 `XSTATUSLINE_NO_NETWORK=1`、传 `--no-enrich` 或移除相关组件即可完全关闭。
 - **按需 `pr-status` 与 `git-ci-status` 查询**：默认布局未启用。手动添加后读取 `~/.ssh/config` 解析 SSH 别名，默认仅针对精确匹配的 `github.com` 与 `gitlab.com` 调用 `gh`（含 `statusCheckRollup`）/ `glab`（含 `head_pipeline`），`git-ci-status` 复用结果零额外子进程。自托管主机需经 `XSTATUSLINE_REVIEW_HOSTS` 显式放行，受 `XSTATUSLINE_NO_NETWORK=1` 与 `--no-enrich` 控制。
 - **只读本地增强器与损坏配置保护**：Git、Jujutsu（`jj --ignore-working-copy --no-pager --color never`）与 Transcript 增强器仅使用参数数组调用（`execFile`，无 Shell 拼接）且绝不修改工作区；Claude 分层配置读取严格本地有界（`<= 2 MiB`）；Codex MCP 服务可能调用本地 `ps`/`lsof`/`stty`/`tmux`（`--no-enrich` 可跳过全部增强与探测）。损坏的 `settings.json` 绝不会被自动覆写；运行时缓存采用 `0o700`/`0o600` 原子写入，宿主编辑自动创建时间戳 `.bak` 备份。完整安全说明请参阅 [`SECURITY.md`](./SECURITY.md)。
 
@@ -536,7 +533,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
   - 运行 `xsl doctor` 核对 `~/.codex/config.toml` 中的 `[features] tui_extensions_statusline = true`、`[mcp_servers.xstatusline]` 与 `[tui] status_line_provider`。
   - 修改并保存 `settings.json` 后会在下次 MCP 轮询自动生效，无需重启 Codex。
   - 旧版 Codex 可通过 `xsl install codex --codex-mode legacy` 降级使用自动映射的内置 `status_line`。
-- **离线或代理网络环境**：全部联网增强器（Grok 额度、Claude OAuth Usage API、`claude-status`、`gh`/`glab` PR/CI 查询）均严格遵循 `XSTATUSLINE_NO_NETWORK=1` 与 `--no-enrich`；HTTP 请求统一共享 `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及 macOS `scutil --proxy` 代理配置。
+- **离线或代理网络环境**：全部联网增强器（`grok usage --json`、公开 `claude-status`、`gh`/`glab` PR/CI 查询）均严格遵循 `XSTATUSLINE_NO_NETWORK=1` 与 `--no-enrich`；HTTP 请求统一共享 `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 及 macOS `scutil --proxy` 代理配置。
 - **新会话启动时显示暗色 `0`**：兼容的指标类 Widget 在首轮完成前显示暗色零基线以避免排版跳动；为对应 Widget 设置 `"hideWhenZero": true`（或在 `WidgetConfigModal` 开启 **Hide When Zero**）即可在产生数据前隐藏。
 - **`tmux` 或窄分屏下宽度不准**：默认按 `COLUMNS` → `tmux` 窗格宽度（`$TMUX` + `$TMUX_PANE`）→ 控制/父进程 TTY 顺序自动探测；可通过 `--width <列数>` 或 `COLUMNS` 手动测试或固定宽度。
 
@@ -552,9 +549,9 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
  │   └─ src/core/pipeline.ts
  │       ├─ src/adapters/    （claude、agy、grok、codex、generic 与自动探测）
  │       ├─ src/enrichers/   （按需懒加载：git mtime、jj、transcript、claude-settings、claude-hooks、
- │       │                    claude-status、claude-usage、usage-history、grok-usage、
+ │       │                    claude-status、usage-history、grok-usage、
  │       │                    共享 http-proxy、startup-cache、PR/MR + CI review）
- │       ├─ src/widgets/     （76 个 Widget + 统一 numberFormat -> 规范化 RenderedLine IR）
+ │       ├─ src/widgets/     （75 个 Widget + 统一 numberFormat -> 规范化 RenderedLine IR）
  │       └─ src/render/      （OKLab 渐变引擎、ansi Powerline/普通样式、plain/json、codex-ui 树）
  ├─ 宿主与配置管理：install / uninstall / doctor / export / import
  │   ├─ src/installers/      （原子 JSON 与注释保留式 TOML 编辑 + 宿主参数 + 受控 Hook + .bak 备份）
@@ -615,10 +612,14 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 
 ### Unreleased
 
-- **76 个内置组件（+29）与跨宿主能力解锁**：内置组件由 47 扩增至 76，覆盖全部 5 大分类——新增 `session-id`、`active-agent`、`artifacts`、`background-tasks`、`pending-input`、`profile`、`skills`、`voice-status`、`remote-control`、`claude-status`、`context-window`、`exceeds-200k`、`compaction-count`、`cache-io`、`cache-misses`、`last-cache-miss`、`spend-limit`、`extra-usage`、`model-quota`、`quota-timer`、`added-dirs`、`git-root-dir`、`git-sha`、`git-ci-status`、`git-fork`、`vcs-revision`、`free-memory`、`terminal-width` 与 `link`；解锁 Codex 有状态 MCP 计时（`session-clock`/`turn-timer`/`turn-count`）、Claude `sandbox`/`account`、Grok `account`/`spend-limit`、AGY `hg` 与 `Accept Edits` 以及 `line` 进度条与时间游标（`▏`）。
+- **账号安全加固（彻底移除 OAuth 凭证复用）**：完全移除 Claude OAuth Usage API 增强器（`claude-usage.ts`）、Grok 直读 `auth.json` / 账单 HTTP 回退路径、纯 OAuth 组件 `extra-usage`（`76 → 75` 个组件）及 `fable` 配额选项，杜绝第三方复用 OAuth Token 调用私有接口触发风控/封号的风险；额度数据全面回归官方宿主 `stdin`/MCP 下发、官方 `grok usage --json` 与纯本地缓存（`startup-cache`、`usage-history`）。
+
+### v0.2.0
+
+- **新增组件与跨宿主能力解锁**：扩增内置组件覆盖全部 5 大分类——新增 `session-id`、`active-agent`、`artifacts`、`background-tasks`、`pending-input`、`profile`、`skills`、`voice-status`、`remote-control`、`claude-status`、`context-window`、`exceeds-200k`、`compaction-count`、`cache-io`、`cache-misses`、`last-cache-miss`、`spend-limit`、`model-quota`、`quota-timer`、`added-dirs`、`git-root-dir`、`git-sha`、`git-ci-status`、`git-fork`、`vcs-revision`、`free-memory`、`terminal-width` 与 `link`；解锁 Codex 有状态 MCP 计时（`session-clock`/`turn-timer`/`turn-count`）、Claude `sandbox`/`account`、Grok `account`/`spend-limit`、AGY `hg` 与 `Accept Edits` 以及 `line` 进度条与时间游标（`▏`）。
 - **11 套精选主题与 OKLab 渐变渲染引擎**：新增 4 套 WCAG AA 主题（`monokai`、`solarized`、`one-dark`、`nord-aurora`）、共享零依赖 OKLab 渐变引擎（15 套预设或自定义 Hex 色标，支持单组件与整行前景连续渐变，Codex UI Tree 按胶囊采样严守 256 节点上限）、统一 `numberFormat`（`precise`/`compact`/`whole`）、`minimalistMode`、`dim: "parens"`、`defaultPaddingSide`、`inheritSeparatorColors`、`excludeFromAutoAlign` 及损坏配置保护（`[! config error]` 告警且不覆写磁盘）。
-- **按需懒加载增强器与 `--hook` 集成**：新增共享 HTTP/HTTPS/SOCKS5 代理层、只读 Jujutsu（`jj --ignore-working-copy`）、`.git` mtime 缓存与上游 Fork 探测、`gh`/`glab` CI 检查汇总、Claude 本地分层配置（`CLAUDE_CONFIG_DIR`）、静默 `xsl --hook`/`xsl hook` 技能追踪、`status.claude.com` 48h 健康色条及按需 Claude OAuth Usage API 与 30 分钟滚动配额预测。
-- **宿主参数安装器、TUI 升级与 `ccstatusline` v4 + 合并导入**：新增 `--refresh-interval`、`--[no-]hide-vim-indicator`、`--[no-]stack-with-default`、`--sync-hooks`、`CLAUDE_CONFIG_DIR` 支持、Codex legacy 自动映射、`ccstatusline` v1–v4 全量 103 组件迁移、`xsl import --merge` 以及 TUI 渐变选择器 / 宿主参数编辑 / 合并导入 / 损坏配置覆盖确认。
+- **按需懒加载增强器与 `--hook` 集成**：新增共享 HTTP/HTTPS/SOCKS5 代理层、只读 Jujutsu（`jj --ignore-working-copy`）、`.git` mtime 缓存与上游 Fork 探测、`gh`/`glab` CI 检查汇总、Claude 本地分层配置（`CLAUDE_CONFIG_DIR`）、静默 `xsl --hook`/`xsl hook` 技能追踪、`status.claude.com` 48h 健康色条及 30 分钟本地滚动配额预测。
+- **宿主参数安装器、TUI 升级与 `ccstatusline` v4 + 合并导入**：新增 `--refresh-interval`、`--[no-]hide-vim-indicator`、`--[no-]stack-with-default`、`--sync-hooks`、`CLAUDE_CONFIG_DIR` 支持、Codex legacy 自动映射、`ccstatusline` v1–v4 迁移、`xsl import --merge` 以及 TUI 渐变选择器 / 宿主参数编辑 / 合并导入 / 损坏配置覆盖确认。
 
 ### v0.1.0 — 首个发布版本
 

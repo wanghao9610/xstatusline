@@ -7,15 +7,9 @@ import { promisify } from 'node:util';
 import { expandHome } from '../config/defaults.js';
 import type { NormalizedStatusContext, QuotaBucket, TokenSpeedInfo } from '../core/types.js';
 import { readCache, writeCache } from './cache.js';
-import { fetchWithProxySupport, readBoundedJsonResponse } from './http-proxy.js';
-
-export { resolveProxyUrlForTarget } from './http-proxy.js';
 
 const execFileAsync = promisify(execFile);
 
-export const GROK_BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
-export const GROK_OIDC_SCOPE = 'https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828';
-export const GROK_LEGACY_SCOPE = 'https://accounts.x.ai/sign-in';
 export const GROK_USAGE_CACHE_TTL_S = 300;
 export const GROK_ERROR_RETRY_BACKOFF_S = 60;
 export const GROK_SHORT_CYCLE_THRESHOLD_MS = 6 * 3_600_000;
@@ -43,11 +37,9 @@ export interface GrokUsageCachePayload {
   plan?: string;
   od_used?: number;
   od_limit?: number;
-  source?: 'cli' | 'billing-api';
+  source?: 'cli';
   error?: string;
 }
-
-export type GrokFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type GrokCliRunner = (
   binaryPath: string,
@@ -64,12 +56,10 @@ export interface GrokUsageEnrichOptions {
   now?: number;
   /** Allow inline quota refresh when cache is missing, error-only (past backoff), or on `refresh_interval`. */
   allowNetwork?: boolean;
-  /** Allow invoking `grok usage --json` CLI when available (defaults to `true` unless `fetchImpl` is explicitly injected without `cliRunner`). */
+  /** Allow invoking the official `grok usage --json` CLI when available (defaults to `true`). */
   allowCli?: boolean;
-  /** Network/CLI fetch timeout budget in milliseconds (default 8500ms, safely under Grok CLI's 10s limit). */
+  /** CLI fetch timeout budget in milliseconds (default 8500ms, safely under Grok CLI's 10s limit). */
   timeoutMs?: number;
-  /** Injectable fetch implementation for deterministic unit testing. */
-  fetchImpl?: GrokFetchFn;
   /** Injectable CLI runner for deterministic unit testing of `grok usage --json`. */
   cliRunner?: GrokCliRunner;
 }
@@ -181,88 +171,6 @@ function extractGrokTrigger(rawPayload: unknown): 'state' | 'refresh_interval' {
     return 'refresh_interval';
   }
   return 'state';
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return clean === 'localhost' || clean === '127.0.0.1' || clean === '::1';
-}
-
-function resolveGrokBillingUrl(env: NodeJS.ProcessEnv): string {
-  const override = env.GROK_CLI_CHAT_PROXY_BASE_URL?.trim();
-  if (override) {
-    try {
-      const parsed = new URL(override);
-      if (
-        parsed.protocol === 'https:' ||
-        (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))
-      ) {
-        const base = override.replace(/\/+$/, '');
-        return `${base}/billing?format=credits`;
-      }
-    } catch {
-      // fall through to default endpoint
-    }
-  }
-  return GROK_BILLING_URL;
-}
-
-function loadGrokAuthToken(authPath: string): string | null {
-  try {
-    const raw = fs.readFileSync(authPath, 'utf8');
-    const data: unknown = JSON.parse(raw);
-    if (!isRecord(data)) {
-      return null;
-    }
-
-    for (const scope of [GROK_OIDC_SCOPE, GROK_LEGACY_SCOPE]) {
-      const entry = data[scope];
-      if (isRecord(entry)) {
-        const key = asString(entry.key);
-        if (key) {
-          return key;
-        }
-      }
-    }
-
-    for (const entry of Object.values(data)) {
-      if (isRecord(entry)) {
-        const key = asString(entry.key);
-        if (key) {
-          return key;
-        }
-      }
-    }
-
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Check JWT `exp` claim against `nowMs`. Opaque or claim-less tokens are treated as fresh
- * (mirroring Grok CLI token freshness checks).
- */
-export function isGrokTokenFresh(token: string, nowMs: number = Date.now()): boolean {
-  try {
-    const parts = token.split('.');
-    if (parts.length < 2 || !parts[1]) {
-      return true;
-    }
-    const decoded = Buffer.from(parts[1], 'base64url').toString('utf8');
-    const claims: unknown = JSON.parse(decoded);
-    if (!isRecord(claims)) {
-      return true;
-    }
-    const exp = asNumber(claims.exp);
-    if (exp === undefined) {
-      return true;
-    }
-    return exp > nowMs / 1_000;
-  } catch {
-    return true;
-  }
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -469,8 +377,7 @@ function readGrokUsageCache(cachePath: string, nowMs: number): ReadUsageCacheRes
     }
 
     const sourceRaw = asString(parsed.source);
-    const source: 'cli' | 'billing-api' | undefined =
-      sourceRaw === 'cli' || sourceRaw === 'billing-api' ? sourceRaw : undefined;
+    const source: 'cli' | undefined = sourceRaw === 'cli' ? 'cli' : undefined;
 
     const cache: GrokUsageCachePayload = {
       ...(asNumber(parsed.fetched_at) !== undefined
@@ -536,32 +443,6 @@ function writeGrokUsageCacheAtomic(cachePath: string, payload: GrokUsageCachePay
   }
 }
 
-function parseGrokBillingResponse(billing: unknown, nowMs: number): GrokUsageCachePayload {
-  const root = isRecord(billing) ? billing : {};
-  const cfg = isRecord(root.config) ? root.config : root;
-  const period = isRecord(cfg.currentPeriod) ? cfg.currentPeriod : undefined;
-  const odUsedObj = isRecord(cfg.onDemandUsed) ? cfg.onDemandUsed : undefined;
-  const odCapObj = isRecord(cfg.onDemandCap) ? cfg.onDemandCap : undefined;
-
-  const nowSec = nowMs / 1_000;
-  const usedPct = asNumber(cfg.creditUsagePercent);
-  const cycleEnd = asString(period?.end) ?? asString(cfg.billingPeriodEnd);
-  const plan = asString(cfg.plan) ?? asString(cfg.planName) ?? asString(root.plan);
-  const odUsed = asNumber(odUsedObj?.val) ?? asNumber(cfg.onDemandUsed);
-  const odLimit = asNumber(odCapObj?.val) ?? asNumber(cfg.onDemandCap);
-
-  return {
-    fetched_at: nowSec,
-    attempted_at: nowSec,
-    ...(usedPct !== undefined ? { used_pct: usedPct } : {}),
-    ...(cycleEnd !== undefined ? { cycle_end: cycleEnd } : {}),
-    ...(plan !== undefined ? { plan } : {}),
-    ...(odUsed !== undefined ? { od_used: odUsed } : {}),
-    ...(odLimit !== undefined ? { od_limit: odLimit } : {}),
-    source: 'billing-api',
-  };
-}
-
 function sanitizeErrorCode(error: unknown): string {
   const rawName =
     error instanceof Error
@@ -601,20 +482,11 @@ async function fetchAndUpdateGrokUsageCache(
 ): Promise<GrokUsageCachePayload | null> {
   const env = options?.env ?? process.env;
   const totalTimeoutMs = Math.max(100, options?.timeoutMs ?? GROK_DEFAULT_FETCH_TIMEOUT_MS);
-  const startMs = performance.now();
-  const remainingMs = (): number =>
-    Math.max(0, Math.floor(totalTimeoutMs - (performance.now() - startMs)));
-
-  const authPath = path.join(grokHomeDir, 'auth.json');
-  const token = loadGrokAuthToken(authPath);
-  const hasFreshToken = Boolean(token && isGrokTokenFresh(token, nowMs));
 
   const shouldTryCli =
     options?.cliRunner !== undefined
       ? options?.allowCli !== false
-      : options?.allowCli !== false &&
-        options?.fetchImpl === undefined &&
-        env[GROK_CLI_SUBPROCESS_GUARD_ENV] !== '1';
+      : options?.allowCli !== false && env[GROK_CLI_SUBPROCESS_GUARD_ENV] !== '1';
 
   let cliAttempted = false;
   let cliErrorCode: string | undefined;
@@ -624,10 +496,6 @@ async function fetchAndUpdateGrokUsageCache(
     if (grokBin) {
       cliAttempted = true;
       const runner = options?.cliRunner ?? defaultGrokCliRunner;
-      // Reserve 1.2s for HTTP billing fallback if a fresh auth token exists; otherwise grant full budget.
-      const cliBudgetMs = hasFreshToken
-        ? Math.max(100, Math.min(remainingMs(), Math.max(500, totalTimeoutMs - 1_200)))
-        : Math.max(100, remainingMs());
 
       try {
         const childEnv: NodeJS.ProcessEnv = {
@@ -635,7 +503,7 @@ async function fetchAndUpdateGrokUsageCache(
           [GROK_CLI_SUBPROCESS_GUARD_ENV]: '1',
         };
         const res = await runner(grokBin, ['usage', '--json'], {
-          timeoutMs: cliBudgetMs,
+          timeoutMs: totalTimeoutMs,
           env: childEnv,
         });
         if (res.exitCode === 0) {
@@ -651,41 +519,6 @@ async function fetchAndUpdateGrokUsageCache(
       } catch (error) {
         cliErrorCode = sanitizeErrorCode(error);
       }
-    }
-  }
-
-  // Fallback (or direct path when `fetchImpl` is injected): billing HTTP API with proxy support.
-  const httpBudgetMs = remainingMs();
-  if (hasFreshToken && token && httpBudgetMs >= 100) {
-    const billingUrl = resolveGrokBillingUrl(env);
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-      'User-Agent': 'grok-cli-statusline',
-    };
-
-    try {
-      const response = options?.fetchImpl
-        ? await options.fetchImpl(billingUrl, {
-            headers,
-            signal: AbortSignal.timeout(httpBudgetMs),
-          })
-        : await fetchWithProxySupport(billingUrl, headers, httpBudgetMs, env);
-
-      if (!response.ok) {
-        const errorPayload = buildErrorCachePayload(prevCache, nowMs, `HTTP_${response.status}`);
-        writeGrokUsageCacheAtomic(cachePath, errorPayload);
-        return errorPayload;
-      }
-
-      const billing: unknown = await readBoundedJsonResponse(response);
-      const nextPayload = parseGrokBillingResponse(billing, nowMs);
-      writeGrokUsageCacheAtomic(cachePath, nextPayload);
-      return nextPayload;
-    } catch (error) {
-      const errorPayload = buildErrorCachePayload(prevCache, nowMs, sanitizeErrorCode(error));
-      writeGrokUsageCacheAtomic(cachePath, errorPayload);
-      return errorPayload;
     }
   }
 
@@ -830,9 +663,8 @@ function buildGrokQuotasFromCache(
  *     usable data was fetched within `GROK_USAGE_CACHE_TTL_S - 5` seconds),
  *   - the cache file is missing, or
  *   - the cache file only contains an error (no `used_pct`) older than 60s.
- * - Prefers official `grok usage --json` (handles Grok 2.x daemon/OAuth auth & proxy),
- *   falling back to proxy-aware direct billing HTTP fetch (`HTTPS_PROXY`/`HTTP_PROXY`/
- *   `ALL_PROXY`/macOS `scutil --proxy`).
+ * - Exclusively invokes the official `grok usage --json` CLI (never reads `~/.grok/auth.json`
+ *   or calls internal billing endpoints directly).
  */
 export async function enrichGrokUsage(
   status: NormalizedStatusContext,

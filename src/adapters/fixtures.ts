@@ -560,45 +560,30 @@ export function getMockStatusContext(
           }
         : parsed.harness;
   const mockQuotas =
-    harnessId === 'claude'
+    parsed.quotas ??
+    (harnessId === 'grok'
       ? {
-          ...parsed.quotas,
-          extraUsage: parsed.quotas?.extraUsage ?? {
-            enabled: true,
-            utilization: 34.5,
-            usedUsd: 17.25,
-            limitUsd: 50,
-            remainingUsd: 32.75,
-            todayUsd: 4.5,
-            dailyBudgetUsd: 3.64,
-            currency: 'USD',
-            resetsAt: now + 9 * 86_400_000,
+          weekly: {
+            label: 'plan',
+            usedPercent: 28,
+            remainingPercent: 72,
+            resetsAt: now + (7 * 24 + 22) * 3_600_000,
+          },
+          extra: {
+            'on-demand': {
+              label: 'on-demand',
+              usedPercent: 24.8,
+              remainingPercent: 75.2,
+              remainingAmount: 37.6,
+              usedUsd: 12.4,
+              limitUsd: 50,
+              currency: 'USD',
+              period: 'on-demand',
+              resetsAt: now + (7 * 24 + 22) * 3_600_000,
+            },
           },
         }
-      : (parsed.quotas ??
-        (harnessId === 'grok'
-          ? {
-              weekly: {
-                label: 'plan',
-                usedPercent: 28,
-                remainingPercent: 72,
-                resetsAt: now + (7 * 24 + 22) * 3_600_000,
-              },
-              extra: {
-                'on-demand': {
-                  label: 'on-demand',
-                  usedPercent: 24.8,
-                  remainingPercent: 75.2,
-                  remainingAmount: 37.6,
-                  usedUsd: 12.4,
-                  limitUsd: 50,
-                  currency: 'USD',
-                  period: 'on-demand',
-                  resetsAt: now + (7 * 24 + 22) * 3_600_000,
-                },
-              },
-            }
-          : undefined));
+      : undefined);
 
   const mergedPr = parsed.vcs?.pr
     ? {

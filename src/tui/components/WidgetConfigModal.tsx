@@ -79,7 +79,6 @@ type BooleanWidgetKey =
   | 'showClean'
   | 'fishStyle'
   | 'invertFill'
-  | 'weekdaysOnly'
   | 'hoursOnly'
   | 'ownerOnlyIfFork'
   | 'hideWhenZero'
@@ -138,7 +137,6 @@ const ICON_BEARING_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
   'session-cost',
   'lines-changed',
   'spend-limit',
-  'extra-usage',
   'quota-timer',
   'banked-resets',
   'ai-credits',
@@ -649,47 +647,6 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
-  } else if (widget.type === 'extra-usage') {
-    fields.push({
-      kind: 'cycle',
-      key: 'metric',
-      label: 'Metric',
-      options: [
-        { value: 'utilization', display: 'utilization (%)' },
-        { value: 'used', display: 'used ($)' },
-        { value: 'remaining', display: 'remaining ($)' },
-        { value: 'limit', display: 'limit ($)' },
-        { value: 'today', display: 'today ($)' },
-        { value: 'daily-budget', display: 'daily-budget' },
-        { value: 'summary', display: 'summary' },
-      ],
-      getValue: (w) => w.metric ?? 'utilization',
-      setValue: (w, val) => ({ ...w, metric: val as string }),
-    });
-    fields.push({
-      kind: 'cycle',
-      key: 'direction',
-      label: 'Direction',
-      options: [
-        { value: 'used', display: 'used' },
-        { value: 'remaining', display: 'remaining' },
-      ],
-      getValue: (w) => w.direction ?? 'used',
-      setValue: (w, val) => ({ ...w, direction: val as string }),
-    });
-    fields.push({
-      kind: 'boolean',
-      key: 'weekdaysOnly',
-      label: 'Weekdays Only',
-      defaultValue: false,
-    });
-    fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
-    fields.push({
-      kind: 'boolean',
-      key: 'showReset',
-      label: 'Show Reset Timer',
-      defaultValue: false,
-    });
   } else if (widget.type === 'model-quota') {
     fields.push({
       kind: 'cycle',
@@ -699,7 +656,6 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
         { value: 'auto', display: 'auto' },
         { value: 'sonnet', display: 'sonnet' },
         { value: 'opus', display: 'opus' },
-        { value: 'fable', display: 'fable' },
       ],
       getValue: (w) => w.bucket ?? 'auto',
       setValue: (w, val) => ({ ...w, bucket: val as string }),
@@ -730,7 +686,6 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       options: [
         { value: '5h', display: '5h' },
         { value: 'weekly', display: 'weekly' },
-        { value: 'fable', display: 'fable' },
       ],
       getValue: (w) => w.window ?? '5h',
       setValue: (w, val) => ({ ...w, window: val as string }),

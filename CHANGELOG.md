@@ -4,6 +4,20 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **Claude OAuth Usage API & Grok Direct Billing HTTP Fallback (Account-Safety Hardening)**:
+  - Removed `src/enrichers/claude-usage.ts` completely: `xstatusline` no longer reads OAuth credentials from macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json`, no longer calls `https://api.anthropic.com/api/oauth/usage`, and no longer uses `CLAUDE_SECURESTORAGE_CONFIG_DIR`.
+  - Removed Grok CLI's direct `~/.grok/auth.json` token lookup and `https://cli-chat-proxy.grok.com/v1/billing?format=credits` HTTP fallback (and `GROK_CLI_CHAT_PROXY_BASE_URL`). Grok quota enrichment now exclusively invokes the official `grok usage --json` CLI binary and reads `~/.grok/.usage-cache.json`.
+  - Hard-removed the OAuth-only `extra-usage` widget (`76 → 75` built-in widgets), `ExtraUsageInfo`, `weekdaysOnly`, and OAuth-only `fable` quota bucket/window options along with their `ccstatusline` importer mappings (`extra-usage-*`, `fable-weekly-*`).
+
+### Changed
+
+- `model-quota` on Claude Code is now strictly native (`compat.claude = "native"`), consuming `rate_limits.seven_day_sonnet` and `rate_limits.seven_day_opus` directly from official Claude Code `stdin` payloads.
+- Purely local 30-minute rolling 5h forecast samples (`src/enrichers/usage-history.ts`) now store cache files under `$XDG_CACHE_HOME/xstatusline/usage-history/`.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

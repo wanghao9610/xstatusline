@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import {
   colorLevelToNumber,
   type ColorLevel,
@@ -12,12 +11,11 @@ import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
 import { enrichClaudeSettings, readClaudeLocalAccountEmail } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
-import { CLAUDE_USAGE_IDLE_REFRESH_MS, enrichClaudeUsage } from '../enrichers/claude-usage.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
-import { enrichStartupCache, peekStartupCacheQuotas } from '../enrichers/startup-cache.js';
+import { enrichStartupCache } from '../enrichers/startup-cache.js';
 import { enrichTranscript } from '../enrichers/transcript.js';
 import { recordAndForecastFiveHourBlock } from '../enrichers/usage-history.js';
 import { prependConfigWarningSegment, renderAnsi } from '../render/ansi.js';
@@ -165,90 +163,6 @@ function needsFiveHourForecast(config: ResolvedStatuslineConfig): boolean {
   return false;
 }
 
-function isClaudeTranscriptIdle(transcriptPath: string | undefined, now: number): boolean {
-  if (!transcriptPath || transcriptPath.trim().length === 0) {
-    return false;
-  }
-  try {
-    const stat = fs.statSync(transcriptPath);
-    if (!stat.isFile()) {
-      return false;
-    }
-    return now - stat.mtimeMs > CLAUDE_USAGE_IDLE_REFRESH_MS;
-  } catch {
-    return false;
-  }
-}
-
-function isMissingNeededClaudeRateLimit(
-  status: NormalizedStatusContext,
-  config: ResolvedStatuslineConfig,
-  activeWidgets: Set<WidgetType>,
-  startupCachedQuotas?: { hasFiveHour: boolean; hasWeekly: boolean },
-): boolean {
-  const hasFiveHour = Boolean(status.quotas?.fiveHour || startupCachedQuotas?.hasFiveHour);
-  const hasWeekly = Boolean(status.quotas?.weekly || startupCachedQuotas?.hasWeekly);
-
-  if (activeWidgets.has('rate-limit-5h') && !hasFiveHour) {
-    return true;
-  }
-  if (activeWidgets.has('rate-limit-weekly') && !hasWeekly) {
-    return true;
-  }
-  for (const line of config.lines) {
-    for (const widget of line) {
-      if (widget.type !== 'quota-timer') {
-        continue;
-      }
-      const win = widget.window ?? '5h';
-      if (win === '5h' && !hasFiveHour) {
-        return true;
-      }
-      if (win === 'weekly' && !hasWeekly) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function shouldEnrichClaudeUsage(
-  status: NormalizedStatusContext,
-  config: ResolvedStatuslineConfig,
-  activeWidgets: Set<WidgetType>,
-  now: number,
-  cacheDir?: string,
-): boolean {
-  if (status.harness.id !== 'claude') {
-    return false;
-  }
-  if (activeWidgets.has('extra-usage') || activeWidgets.has('model-quota')) {
-    return true;
-  }
-  for (const line of config.lines) {
-    for (const widget of line) {
-      if (widget.type === 'quota-timer' && widget.window === 'fable') {
-        return true;
-      }
-    }
-  }
-  const hasRateLimitWidget =
-    activeWidgets.has('rate-limit-5h') ||
-    activeWidgets.has('rate-limit-weekly') ||
-    activeWidgets.has('quota-timer');
-  if (!hasRateLimitWidget) {
-    return false;
-  }
-  if (isClaudeTranscriptIdle(status.session.transcriptPath, now)) {
-    return true;
-  }
-  if (isMissingNeededClaudeRateLimit(status, config, activeWidgets)) {
-    const startupCached = peekStartupCacheQuotas(status, { now, cacheDir });
-    return isMissingNeededClaudeRateLimit(status, config, activeWidgets, startupCached);
-  }
-  return false;
-}
-
 async function enrichVcs(
   status: NormalizedStatusContext,
   options: { now?: number; cacheDir?: string; cacheTtlSeconds?: number; gitSoftTimeoutMs?: number },
@@ -319,7 +233,7 @@ async function renderFromContext(
  * Full statusline rendering pipeline:
  * Load config -> Parse payload -> Resolve per-harness overrides ->
  * Lazily enrich ONLY active widget dependencies (JJ/Git, Transcript, Grok usage/speed,
- * Claude settings/status/skills/OAuth usage, Startup telemetry cache, 5h forecast history,
+ * Claude settings/status/skills, Startup telemetry cache, 5h forecast history,
  * and PR/MR + CI review) -> Evaluate widgets -> Render ANSI / Plain / Codex UI Tree.
  */
 export async function runPipeline(
@@ -430,10 +344,10 @@ export async function runPipeline(
     const needClaudeSettings =
       status.harness.id === 'claude' && hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES);
     const claudeSettingsOpts = options?.env ? { env: options.env } : undefined;
-    // Resolve local Claude account email before peeking the startup cache so
-    // `peekStartupCacheQuotas` queries the same email-scoped key that `enrichStartupCache`
-    // writes/hydrates (`enrichClaudeSettings` still runs after `enrichTranscript` and
-    // `enrichStartupCache` so `contextWindow.usablePercent` uses hydrated totals/maxTokens).
+    // Resolve local Claude account email before `enrichStartupCache` so startup-cache
+    // lookups and writes use the email-scoped key (`enrichClaudeSettings` still runs after
+    // `enrichTranscript` and `enrichStartupCache` so `contextWindow.usablePercent` uses
+    // hydrated totals/maxTokens).
     if (needClaudeSettings && !status.harness.accountEmail) {
       const localEmail = readClaudeLocalAccountEmail(claudeSettingsOpts);
       if (localEmail) {
@@ -443,15 +357,8 @@ export async function runPipeline(
         };
       }
     }
-    const needClaudeUsage = shouldEnrichClaudeUsage(
-      status,
-      resolvedConfig,
-      activeWidgets,
-      now,
-      effectiveCacheDir,
-    );
 
-    const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome, claudeUsageOutcome] =
+    const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
       await Promise.allSettled([
         needVcs
           ? enrichVcs(status, {
@@ -478,13 +385,6 @@ export async function runPipeline(
         needGrokUsage ? enrichGrokUsage(status, { now }) : Promise.resolve(status),
         needClaudeStatus
           ? enrichClaudeStatus(status, { now, cacheDir: effectiveCacheDir })
-          : Promise.resolve(status),
-        needClaudeUsage
-          ? enrichClaudeUsage(status, {
-              now,
-              cacheDir: effectiveCacheDir,
-              ...(options?.env ? { env: options.env } : {}),
-            })
           : Promise.resolve(status),
       ]);
 
@@ -536,13 +436,6 @@ export async function runPipeline(
           ...status.harness,
           serviceStatus: claudeStatusOutcome.value.harness.serviceStatus,
         },
-      };
-    }
-
-    if (claudeUsageOutcome.status === 'fulfilled' && claudeUsageOutcome.value.quotas) {
-      status = {
-        ...status,
-        quotas: claudeUsageOutcome.value.quotas,
       };
     }
 

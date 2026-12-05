@@ -914,7 +914,7 @@ describe('ccstatusline v4 detection, mergeImportedConfig, extractCustomCommands 
           { type: 'model', color: 'gradient:aurora', dim: 'parens' },
           { type: 'git-insertions' },
           { type: 'jj-revision' },
-          { type: 'extra-usage-today' },
+          { type: 'spend-limit-amount' },
         ],
       ],
     };

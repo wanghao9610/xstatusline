@@ -18,8 +18,6 @@ import { renderPreviewForHarness, runPipeline } from '../src/core/pipeline.js';
 import { PRIMARY_HARNESS_IDS } from '../src/core/types.js';
 import { writeCache } from '../src/enrichers/cache.js';
 import { getClaudeSkillsFilePath } from '../src/enrichers/claude-hooks.js';
-import { getClaudeProfileHash } from '../src/enrichers/claude-settings.js';
-import { computeLoginFingerprint } from '../src/enrichers/claude-usage.js';
 import { getUsageHistoryFilePath } from '../src/enrichers/usage-history.js';
 import {
   CODEX_RESOURCE_URI,
@@ -767,7 +765,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     const cacheDir = path.join(tmpRoot, 'cache');
     const claudeConfigDir = path.join(tmpRoot, 'claude-cfg');
     const projectDir = path.join(tmpRoot, 'project');
-    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true, mode: 0o700 });
 
@@ -829,38 +827,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       'utf8',
     );
 
-    // 5. Seed fresh claude-usage credentials & cache for isolated CLAUDE_CONFIG_DIR
-    const creds = {
-      accessToken: 'test-access-token-lazy',
-      refreshToken: 'test-refresh-token-lazy',
-    };
-    fs.writeFileSync(
-      path.join(claudeConfigDir, '.credentials.json'),
-      JSON.stringify({ claudeAiOauth: creds }),
-      'utf8',
-    );
-    const profileHash = getClaudeProfileHash({ claudeConfigDir });
-    const loginFingerprint = computeLoginFingerprint(creds);
-    fs.writeFileSync(
-      path.join(cacheDir, 'claude-usage', `usage-${profileHash}.json`),
-      JSON.stringify({
-        fetchedAt: now - 10_000,
-        loginFingerprint,
-        data: {
-          extraUsage: {
-            enabled: true,
-            utilization: 35,
-            usedUsd: 17.5,
-            limitUsd: 50,
-            remainingUsd: 32.5,
-            currency: 'USD',
-          },
-        },
-      }),
-      'utf8',
-    );
-
-    // 6. Seed fresh review + CI cache for github.com:dev/xstatusline:feat/lazy
+    // 5. Seed fresh review + CI cache for github.com:dev/xstatusline:feat/lazy
     writeCache(
       'review',
       'github:github.com:dev/xstatusline:feat/lazy',
@@ -914,6 +881,10 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
           used_percentage: 60,
           resets_at: Math.floor((now + 2 * 3_600_000) / 1000),
         },
+        seven_day_sonnet: {
+          used_percentage: 35,
+          resets_at: Math.floor((now + 4 * 86_400_000) / 1000),
+        },
       },
     };
 
@@ -940,7 +911,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         now,
       });
       expect(gatedRes.status.harness.serviceStatus).toBeUndefined();
-      expect(gatedRes.status.quotas?.extraUsage).toBeUndefined();
       expect(gatedRes.status.vcs?.pr).toBeUndefined();
       expect(gatedRes.status.session.skills).toBeUndefined();
       expect(gatedRes.status.session.voiceEnabled).toBeUndefined();
@@ -954,7 +924,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       fullConfig.lines = [
         [
           { id: '1', type: 'claude-status' },
-          { id: '2', type: 'extra-usage', metric: 'used' },
+          { id: '2', type: 'model-quota', bucket: 'sonnet' },
           { id: '3', type: 'skills' },
           { id: '4', type: 'voice-status' },
           { id: '5', type: 'remote-control' },
@@ -972,7 +942,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         now,
       });
       expect(activeRes.status.harness.serviceStatus?.indicator).toBe('minor');
-      expect(activeRes.status.quotas?.extraUsage?.enabled).toBe(true);
+      expect(activeRes.status.quotas?.modelQuotas?.sonnet?.usedPercent).toBe(35);
       expect(activeRes.status.session.skills?.current).toBe('review-pr');
       expect(activeRes.status.session.voiceEnabled).toBe(true);
       expect(activeRes.status.session.remoteControlEnabled).toBe(true);
@@ -988,7 +958,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         success: 4,
       });
       expect(activeRes.plain).toContain('minor');
-      expect(activeRes.plain).toContain('extra $17.50');
+      expect(activeRes.plain).toContain('sonnet 35%');
       expect(activeRes.plain).toContain('review-pr');
       expect(activeRes.plain).toContain('Voice: on');
       expect(activeRes.plain).toContain('Remote: on');
@@ -1010,7 +980,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         now,
       });
       expect(skippedRes.status.harness.serviceStatus).toBeUndefined();
-      expect(skippedRes.status.quotas?.extraUsage).toBeUndefined();
       expect(skippedRes.status.session.skills).toBeUndefined();
       expect(skippedRes.status.session.voiceEnabled).toBeUndefined();
       expect(skippedRes.status.vcs?.pr).toBeUndefined();
@@ -1047,8 +1016,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         [
           { id: '1', type: 'model' },
           { id: '2', type: 'claude-status' },
-          { id: '3', type: 'extra-usage' },
-          { id: '4', type: 'git-ci-status' },
+          { id: '3', type: 'git-ci-status' },
         ],
       ];
 
@@ -1070,7 +1038,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(res.status.harness.serviceStatus).toEqual({ indicator: '?' });
       expect(res.plain).toContain('?');
-      expect(res.status.quotas?.extraUsage).toBeUndefined();
       expect(res.status.vcs?.pr).toBeUndefined();
     } finally {
       fetchSpy.mockRestore();
@@ -1202,49 +1169,30 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     }
   });
 
-  it('hydrates missing Turn-0 Claude rate-limit-5h/weekly from claude-usage when startup cache is cold and persists to startup cache', async () => {
-    const tmpRoot = createTempDir('xsl-turn0-claude-usage-');
+  it('hydrates Turn-0 Claude rate-limit-5h/weekly strictly from native startup cache and never reads OAuth credentials or fetches /api/oauth/usage', async () => {
+    const tmpRoot = createTempDir('xsl-turn0-claude-startup-');
     const cacheDir = path.join(tmpRoot, 'cache');
     const claudeConfigDir = path.join(tmpRoot, 'claude-cfg');
-    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(claudeConfigDir, { recursive: true, mode: 0o700 });
 
     const now = 1_796_391_200_000;
-    const creds = {
-      accessToken: 'turn0-access-token',
-      refreshToken: 'turn0-refresh-token',
-    };
+    const credPath = path.join(claudeConfigDir, '.credentials.json');
     fs.writeFileSync(
-      path.join(claudeConfigDir, '.credentials.json'),
-      JSON.stringify({ claudeAiOauth: creds }),
-      'utf8',
-    );
-    const profileHash = getClaudeProfileHash({ claudeConfigDir });
-    const loginFingerprint = computeLoginFingerprint(creds);
-    fs.writeFileSync(
-      path.join(cacheDir, 'claude-usage', `usage-${profileHash}.json`),
+      credPath,
       JSON.stringify({
-        fetchedAt: now - 15_000,
-        loginFingerprint,
-        data: {
-          fiveHour: {
-            label: '5h',
-            usedPercent: 14,
-            remainingPercent: 86,
-            resetsAt: now + 3 * 3_600_000,
-            windowSeconds: 18_000,
-          },
-          weekly: {
-            label: '7d',
-            usedPercent: 27,
-            remainingPercent: 73,
-            resetsAt: now + 5 * 86_400_000,
-            windowSeconds: 604_800,
-          },
+        claudeAiOauth: {
+          accessToken: 'turn0-access-token-must-never-be-read',
+          refreshToken: 'turn0-refresh-token-must-never-be-read',
         },
       }),
       'utf8',
     );
+    // Idle transcript (> 10 min old) to verify idle sessions also NEVER trigger OAuth polling
+    const idleTranscriptPath = path.join(tmpRoot, 'idle-transcript.jsonl');
+    fs.writeFileSync(idleTranscriptPath, '', 'utf8');
+    const staleMtime = new Date(now - 10 * 60_000);
+    fs.utimesSync(idleTranscriptPath, staleMtime, staleMtime);
 
     const cfg = createDefaultConfig();
     cfg.lines = [
@@ -1255,13 +1203,13 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
         { id: '4', type: 'flex-separator' },
         { id: '5', type: 'rate-limit-5h', showReset: true },
         { id: '6', type: 'rate-limit-weekly', showReset: true },
+        { id: '7', type: 'model-quota', bucket: 'sonnet' },
       ],
     ];
 
-    // Turn-0 Claude payload: no `rate_limits` and no existing `transcript_path`
     const turn0Payload = {
       session_id: 'sess-turn0-claude',
-      transcript_path: path.join(tmpRoot, 'nonexistent-transcript.jsonl'),
+      transcript_path: idleTranscriptPath,
       cwd: path.join(tmpRoot, 'STAR'),
       output_style: { name: 'concise' },
       model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
@@ -1274,109 +1222,130 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       },
     };
 
-    const isolatedEnv: NodeJS.ProcessEnv = {
-      CLAUDE_CONFIG_DIR: claudeConfigDir,
-      XSTATUSLINE_NO_NETWORK: '1',
+    const livePayload = {
+      ...turn0Payload,
+      rate_limits: {
+        five_hour: {
+          used_percentage: 14,
+          resets_at: Math.floor((now + 3 * 3_600_000) / 1000),
+        },
+        seven_day: {
+          used_percentage: 27,
+          resets_at: Math.floor((now + 5 * 86_400_000) / 1000),
+        },
+      },
     };
 
-    // 1. Cold startup cache -> pipeline triggers claude-usage enricher and hydrates both 5h & 7d on frame 1!
-    const first = await runPipeline(turn0Payload, {
-      harness: 'claude',
-      config: cfg,
-      cacheDir,
-      env: isolatedEnv,
-      terminalWidth: 123,
-      now,
-    });
-    expect(first.status.quotas?.fiveHour?.usedPercent).toBe(14);
-    expect(first.status.quotas?.weekly?.usedPercent).toBe(27);
-    expect(first.plain).toContain('5h 14%');
-    expect(first.plain).toContain('7d 27%');
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+    };
 
-    // 2. Startup cache was persisted; removing claude-usage cache still hydrates Turn-0 from startup cache!
-    fs.rmSync(path.join(cacheDir, 'claude-usage'), { recursive: true, force: true });
-    const second = await runPipeline(turn0Payload, {
-      harness: 'claude',
-      config: cfg,
-      cacheDir,
-      env: isolatedEnv,
-      terminalWidth: 123,
-      now: now + 30_000,
-    });
-    expect(second.status.quotas?.fiveHour?.usedPercent).toBe(14);
-    expect(second.status.quotas?.weekly?.usedPercent).toBe(27);
-    expect(second.plain).toContain('5h 14%');
-    expect(second.plain).toContain('7d 27%');
-
-    // 3. When rate-limit widgets are absent, claude-usage is strictly gated off even on Turn-0
-    const noQuotaCfg = createDefaultConfig();
-    noQuotaCfg.lines = [[{ id: '1', type: 'model' }]];
-    const third = await runPipeline(turn0Payload, {
-      harness: 'claude',
-      config: noQuotaCfg,
-      cacheDir: createTempDir('xsl-turn0-empty-cache-'),
-      env: isolatedEnv,
-      terminalWidth: 123,
-      now,
-    });
-    expect(third.status.quotas).toBeUndefined();
-
-    // 4. Programmatic options.env.XDG_CACHE_HOME (without explicit cacheDir) isolates BOTH
-    //    claude-usage and startup-cache into options.env.XDG_CACHE_HOME with zero host cache leak
-    const hostXdg = createTempDir('xsl-host-xdg-');
-    const optXdg = createTempDir('xsl-opt-xdg-');
-    const optUsageDir = path.join(optXdg, 'xstatusline', 'claude-usage');
-    fs.mkdirSync(optUsageDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      path.join(optUsageDir, `usage-${profileHash}.json`),
-      JSON.stringify({
-        fetchedAt: now - 10_000,
-        loginFingerprint,
-        data: {
-          fiveHour: {
-            label: '5h',
-            usedPercent: 19,
-            remainingPercent: 81,
-            resetsAt: now + 3 * 3_600_000,
-            windowSeconds: 18_000,
-          },
-          weekly: {
-            label: '7d',
-            usedPercent: 31,
-            remainingPercent: 69,
-            resetsAt: now + 5 * 86_400_000,
-            windowSeconds: 604_800,
-          },
-        },
-      }),
-      'utf8',
-    );
-    const prevHostXdg = process.env.XDG_CACHE_HOME;
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected network fetch on Claude rate-limit render'));
+    const readSpy = vi.spyOn(fs, 'readFileSync');
     try {
-      process.env.XDG_CACHE_HOME = hostXdg;
-      const envScoped = await runPipeline(turn0Payload, {
+      // 1. Cold Turn-0 with idle transcript & network allowed -> zero fetch, zero .credentials.json read!
+      const cold = await runPipeline(turn0Payload, {
         harness: 'claude',
         config: cfg,
-        env: {
-          ...isolatedEnv,
-          XDG_CACHE_HOME: optXdg,
-        },
+        cacheDir,
+        env: isolatedEnv,
         terminalWidth: 123,
         now,
       });
-      expect(envScoped.status.quotas?.fiveHour?.usedPercent).toBe(19);
-      expect(envScoped.status.quotas?.weekly?.usedPercent).toBe(31);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(readSpy.mock.calls.some(([p]) => String(p) === credPath)).toBe(false);
+      expect(fs.existsSync(path.join(cacheDir, 'claude-usage'))).toBe(false);
+      expect(cold.status.quotas).toBeUndefined();
 
-      // Startup cache was written under optXdg/xstatusline and NEVER leaked to hostXdg
-      const optFiles = fs.readdirSync(path.join(optXdg, 'xstatusline'));
-      expect(optFiles.some((f) => f.startsWith('startup-') && f.endsWith('.json'))).toBe(true);
-      expect(fs.existsSync(path.join(hostXdg, 'xstatusline'))).toBe(false);
-    } finally {
-      if (prevHostXdg === undefined) {
-        delete process.env.XDG_CACHE_HOME;
-      } else {
-        process.env.XDG_CACHE_HOME = prevHostXdg;
+      // 2. Native live stdin payload persists to startup cache, and subsequent Turn-0 hydrates from it
+      const live = await runPipeline(livePayload, {
+        harness: 'claude',
+        config: cfg,
+        cacheDir,
+        env: isolatedEnv,
+        terminalWidth: 123,
+        now,
+      });
+      expect(live.status.quotas?.fiveHour?.usedPercent).toBe(14);
+      expect(live.status.quotas?.weekly?.usedPercent).toBe(27);
+
+      const second = await runPipeline(turn0Payload, {
+        harness: 'claude',
+        config: cfg,
+        cacheDir,
+        env: isolatedEnv,
+        terminalWidth: 123,
+        now: now + 30_000,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(second.status.quotas?.fiveHour?.usedPercent).toBe(14);
+      expect(second.status.quotas?.weekly?.usedPercent).toBe(27);
+      expect(second.plain).toContain('5h 14%');
+      expect(second.plain).toContain('7d 27%');
+
+      // 3. Programmatic options.env.XDG_CACHE_HOME (without explicit cacheDir) isolates
+      //    startup-cache into options.env.XDG_CACHE_HOME with zero host cache leak
+      const hostXdg = createTempDir('xsl-host-xdg-');
+      const optXdg = createTempDir('xsl-opt-xdg-');
+      const prevHostXdg = process.env.XDG_CACHE_HOME;
+      try {
+        process.env.XDG_CACHE_HOME = hostXdg;
+        const envSeed = await runPipeline(
+          {
+            ...turn0Payload,
+            rate_limits: {
+              five_hour: {
+                used_percentage: 19,
+                resets_at: Math.floor((now + 3 * 3_600_000) / 1000),
+              },
+              seven_day: {
+                used_percentage: 31,
+                resets_at: Math.floor((now + 5 * 86_400_000) / 1000),
+              },
+            },
+          },
+          {
+            harness: 'claude',
+            config: cfg,
+            env: {
+              ...isolatedEnv,
+              XDG_CACHE_HOME: optXdg,
+            },
+            terminalWidth: 123,
+            now,
+          },
+        );
+        expect(envSeed.status.quotas?.fiveHour?.usedPercent).toBe(19);
+
+        const envHydrated = await runPipeline(turn0Payload, {
+          harness: 'claude',
+          config: cfg,
+          env: {
+            ...isolatedEnv,
+            XDG_CACHE_HOME: optXdg,
+          },
+          terminalWidth: 123,
+          now: now + 10_000,
+        });
+        expect(envHydrated.status.quotas?.fiveHour?.usedPercent).toBe(19);
+        expect(envHydrated.status.quotas?.weekly?.usedPercent).toBe(31);
+
+        // Startup cache was written under optXdg/xstatusline and NEVER leaked to hostXdg
+        const optFiles = fs.readdirSync(path.join(optXdg, 'xstatusline'));
+        expect(optFiles.some((f) => f.startsWith('startup-') && f.endsWith('.json'))).toBe(true);
+        expect(fs.existsSync(path.join(hostXdg, 'xstatusline'))).toBe(false);
+      } finally {
+        if (prevHostXdg === undefined) {
+          delete process.env.XDG_CACHE_HOME;
+        } else {
+          process.env.XDG_CACHE_HOME = prevHostXdg;
+        }
       }
+    } finally {
+      fetchSpy.mockRestore();
+      readSpy.mockRestore();
     }
   });
 
@@ -1386,60 +1355,19 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     const aliceConfigDir = path.join(tmpRoot, 'claude-alice');
     const bobConfigDir = path.join(tmpRoot, 'claude-bob');
     const projectDir = path.join(tmpRoot, 'project');
-    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(aliceConfigDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(bobConfigDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true, mode: 0o700 });
 
     const now = 1_796_400_000_000;
 
-    // Seed Alice's local .claude.json email, credentials, and claude-usage cache
+    // Seed Alice's local .claude.json email
     fs.writeFileSync(
       path.join(aliceConfigDir, '.claude.json'),
       JSON.stringify({ oauthAccount: { emailAddress: 'alice@example.com' } }),
       'utf8',
     );
-    const aliceCreds = { accessToken: 'alice-access', refreshToken: 'alice-refresh' };
-    fs.writeFileSync(
-      path.join(aliceConfigDir, '.credentials.json'),
-      JSON.stringify({ claudeAiOauth: aliceCreds }),
-      'utf8',
-    );
-    const aliceProfileHash = getClaudeProfileHash({ claudeConfigDir: aliceConfigDir });
-    const aliceFingerprint = computeLoginFingerprint(aliceCreds);
-    const aliceUsagePath = path.join(cacheDir, 'claude-usage', `usage-${aliceProfileHash}.json`);
-    const writeUsageFile = (
-      filePath: string,
-      loginFingerprint: string,
-      fiveHourPct: number,
-      weeklyPct: number,
-    ): void => {
-      fs.writeFileSync(
-        filePath,
-        JSON.stringify({
-          fetchedAt: now - 10_000,
-          loginFingerprint,
-          data: {
-            fiveHour: {
-              label: '5h',
-              usedPercent: fiveHourPct,
-              remainingPercent: 100 - fiveHourPct,
-              resetsAt: now + 3 * 3_600_000,
-              windowSeconds: 18_000,
-            },
-            weekly: {
-              label: '7d',
-              usedPercent: weeklyPct,
-              remainingPercent: 100 - weeklyPct,
-              resetsAt: now + 5 * 86_400_000,
-              windowSeconds: 604_800,
-            },
-          },
-        }),
-        'utf8',
-      );
-    };
-    writeUsageFile(aliceUsagePath, aliceFingerprint, 14, 27);
 
     const accountQuotaCfg = createDefaultConfig();
     accountQuotaCfg.lines = [
@@ -1470,16 +1398,25 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       XSTATUSLINE_NO_NETWORK: '1',
     };
 
-    // 1. Cold startup cache with `account` + `rate-limit-5h`/`weekly` triggers claude-usage
-    //    and persists quotas ONLY under Alice's email-scoped key (not unscoped `quotas`).
-    const first = await runPipeline(turn0Payload, {
-      harness: 'claude',
-      config: accountQuotaCfg,
-      cacheDir,
-      env: aliceEnv,
-      terminalWidth: 140,
-      now,
-    });
+    // 1. Live native stdin payload with `account` + `rate-limit-5h`/`weekly` persists quotas
+    //    ONLY under Alice's email-scoped key (not unscoped `quotas`).
+    const first = await runPipeline(
+      {
+        ...turn0Payload,
+        rate_limits: {
+          five_hour: { used_percentage: 14, resets_at: Math.floor((now + 3 * 3_600_000) / 1000) },
+          seven_day: { used_percentage: 27, resets_at: Math.floor((now + 5 * 86_400_000) / 1000) },
+        },
+      },
+      {
+        harness: 'claude',
+        config: accountQuotaCfg,
+        cacheDir,
+        env: aliceEnv,
+        terminalWidth: 140,
+        now,
+      },
+    );
     expect(first.status.harness.accountEmail).toBe('alice@example.com');
     expect(first.status.quotas?.fiveHour?.usedPercent).toBe(14);
     expect(first.status.quotas?.weekly?.usedPercent).toBe(27);
@@ -1504,10 +1441,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(scopedKeys).toHaveLength(1);
     expect(scopedKeys[0]).toMatch(/^default:[0-9a-f]{8}$/);
 
-    // 2. Overwrite claude-usage cache with sentinel values (88%/99%).
-    //    On Turn-0 frame 2, `peekStartupCacheQuotas` MUST resolve Alice's email-scoped key,
-    //    hit the warm startup cache, and SKIP `enrichClaudeUsage` (preserving 14%/27%, NOT 88%/99%!).
-    writeUsageFile(aliceUsagePath, aliceFingerprint, 88, 99);
+    // 2. On Turn-0 frame 2, Alice hits her warm email-scoped startup cache (14%/27%).
     const second = await runPipeline(turn0Payload, {
       harness: 'claude',
       config: accountQuotaCfg,
@@ -1524,28 +1458,13 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(second.plain).toContain('7d 27%');
 
     // 3. Different account (Bob via separate CLAUDE_CONFIG_DIR) sharing the same cacheDir
-    //    MUST NOT falsely hit Alice's warm startup cache; it triggers enrichClaudeUsage for Bob.
+    //    MUST NOT falsely hit Alice's warm startup cache.
     fs.writeFileSync(
       path.join(bobConfigDir, '.claude.json'),
       JSON.stringify({ oauthAccount: { emailAddress: 'bob@example.com' } }),
       'utf8',
     );
-    const bobCreds = { accessToken: 'bob-access', refreshToken: 'bob-refresh' };
-    fs.writeFileSync(
-      path.join(bobConfigDir, '.credentials.json'),
-      JSON.stringify({ claudeAiOauth: bobCreds }),
-      'utf8',
-    );
-    const bobProfileHash = getClaudeProfileHash({ claudeConfigDir: bobConfigDir });
-    const bobFingerprint = computeLoginFingerprint(bobCreds);
-    writeUsageFile(
-      path.join(cacheDir, 'claude-usage', `usage-${bobProfileHash}.json`),
-      bobFingerprint,
-      41,
-      52,
-    );
-
-    const bobRes = await runPipeline(turn0Payload, {
+    const bobCold = await runPipeline(turn0Payload, {
       harness: 'claude',
       config: accountQuotaCfg,
       cacheDir,
@@ -1553,12 +1472,10 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       terminalWidth: 140,
       now: now + 35_000,
     });
-    expect(bobRes.status.harness.accountEmail).toBe('bob@example.com');
-    expect(bobRes.status.quotas?.fiveHour?.usedPercent).toBe(41);
-    expect(bobRes.status.quotas?.weekly?.usedPercent).toBe(52);
+    expect(bobCold.status.harness.accountEmail).toBe('bob@example.com');
+    expect(bobCold.status.quotas).toBeUndefined();
 
-    // 4. Respects `options.env.HOME` (without CLAUDE_CONFIG_DIR or explicit cacheDir) and skips
-    //    enrichClaudeUsage completely on warm Turn-0 (zero fetch calls, no claude-usage dir created).
+    // 4. Respects `options.env.HOME` (without CLAUDE_CONFIG_DIR or explicit cacheDir) with zero fetch calls.
     const fakeHome = path.join(tmpRoot, 'fake-home');
     fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true, mode: 0o700 });
     fs.writeFileSync(
@@ -1605,9 +1522,8 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     }
 
     // 5. Non-`account` Claude settings widget (`context-usable`) + `rate-limit-5h`/`weekly`:
-    //    hits Alice's warm email-scoped startup cache (skips sentinel 88%/99% claude-usage) AND
-    //    still computes `contextWindow.usablePercent` AFTER `enrichTranscript` (100% usable ratio
-    //    when `autoCompactEnabled: false` -> 40%, not default 80% threshold -> 50%).
+    //    hits Alice's warm email-scoped startup cache AND still computes `contextWindow.usablePercent`
+    //    AFTER `enrichTranscript` (100% usable ratio when `autoCompactEnabled: false` -> 40%, not 50%).
     fs.writeFileSync(
       path.join(projectDir, '.claude', 'settings.json'),
       JSON.stringify({ autoCompactEnabled: false }),
@@ -1631,9 +1547,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       })}\n`,
       'utf8',
     );
-    // Keep transcript mtime recent relative to `now + 40_000` so `isClaudeTranscriptIdle` is false
-    const recentMtime = new Date(now + 35_000);
-    fs.utimesSync(activeTranscriptPath, recentMtime, recentMtime);
 
     const usableQuotaCfg = createDefaultConfig();
     usableQuotaCfg.lines = [
@@ -1695,7 +1608,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     const cacheDir = path.join(tmpRoot, 'cache');
     const tildeHome = path.join(tmpRoot, 'tilde-home');
     const tildeClaudeDir = path.join(tildeHome, 'profiles', 'alice');
-    fs.mkdirSync(path.join(cacheDir, 'claude-usage'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(tildeClaudeDir, { recursive: true, mode: 0o700 });
 
     const now = 1_796_450_000_000;
@@ -1704,15 +1617,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       JSON.stringify({ oauthAccount: { emailAddress: 'tilde-alice@example.com' } }),
       'utf8',
     );
-    const tildeCreds = { accessToken: 'tilde-access', refreshToken: 'tilde-refresh' };
-    fs.writeFileSync(
-      path.join(tildeClaudeDir, '.credentials.json'),
-      JSON.stringify({ claudeAiOauth: tildeCreds }),
-      'utf8',
-    );
-    const tildeProfileHash = getClaudeProfileHash({ claudeConfigDir: tildeClaudeDir });
-    const tildeFingerprint = computeLoginFingerprint(tildeCreds);
-    const tildeUsagePath = path.join(cacheDir, 'claude-usage', `usage-${tildeProfileHash}.json`);
 
     const baseTurn0 = {
       session_id: 'sess-edge-turn0',
@@ -1762,31 +1666,6 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       },
     );
 
-    // Write sentinel values to claude-usage; warm Turn-0 within 30s hits tilde-resolved email scope and skips claude-usage
-    fs.writeFileSync(
-      tildeUsagePath,
-      JSON.stringify({
-        fetchedAt: now,
-        loginFingerprint: tildeFingerprint,
-        data: {
-          fiveHour: {
-            label: '5h',
-            usedPercent: 77,
-            remainingPercent: 23,
-            resetsAt: now + 4 * 3_600_000,
-            windowSeconds: 18_000,
-          },
-          weekly: {
-            label: '7d',
-            usedPercent: 88,
-            remainingPercent: 12,
-            resetsAt: now + 5 * 86_400_000,
-            windowSeconds: 604_800,
-          },
-        },
-      }),
-      'utf8',
-    );
     const warmTildeRes = await runPipeline(baseTurn0, {
       harness: 'claude',
       config: timerAccountCfg,
@@ -1800,8 +1679,8 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(warmTildeRes.status.quotas?.weekly?.usedPercent).toBe(28);
 
     // 2. Partial email-scoped expiry (at now + 60s, 5h expired while weekly is still valid):
-    //    `peekStartupCacheQuotas` returns { hasFiveHour: false, hasWeekly: true }, triggering `enrichClaudeUsage`!
-    const refreshedPartialRes = await runPipeline(baseTurn0, {
+    //    hydrates ONLY unexpired weekly, NOT expired 5h, with zero OAuth fallback.
+    const partialRes = await runPipeline(baseTurn0, {
       harness: 'claude',
       config: timerAccountCfg,
       cacheDir,
@@ -1809,39 +1688,8 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
       terminalWidth: 140,
       now: now + 60_000,
     });
-    expect(refreshedPartialRes.status.quotas?.fiveHour?.usedPercent).toBe(77);
-    expect(refreshedPartialRes.status.quotas?.weekly?.usedPercent).toBe(88);
-
-    // 2b. Partial expiry when claude-usage is unavailable: hydrates ONLY unexpired weekly, NOT expired 5h
-    const offlineCacheDir = path.join(tmpRoot, 'cache-offline');
-    fs.mkdirSync(offlineCacheDir, { recursive: true, mode: 0o700 });
-    await runPipeline(
-      {
-        ...baseTurn0,
-        rate_limits: {
-          five_hour: { used_percentage: 16, resets_at: Math.floor((now + 20_000) / 1000) },
-          seven_day: { used_percentage: 29, resets_at: Math.floor((now + 5 * 86_400_000) / 1000) },
-        },
-      },
-      {
-        harness: 'claude',
-        config: timerAccountCfg,
-        cacheDir: offlineCacheDir,
-        env: tildeEnv,
-        terminalWidth: 140,
-        now,
-      },
-    );
-    const partialOfflineRes = await runPipeline(baseTurn0, {
-      harness: 'claude',
-      config: timerAccountCfg,
-      cacheDir: offlineCacheDir,
-      env: tildeEnv,
-      terminalWidth: 140,
-      now: now + 40_000,
-    });
-    expect(partialOfflineRes.status.quotas?.fiveHour).toBeUndefined();
-    expect(partialOfflineRes.status.quotas?.weekly?.usedPercent).toBe(29);
+    expect(partialRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(partialRes.status.quotas?.weekly?.usedPercent).toBe(28);
 
     // 3. Malformed `.claude.json` never throws, falls back to unscoped `'default'`, and is NOT read twice
     const malformedDir = path.join(tmpRoot, 'malformed-claude');

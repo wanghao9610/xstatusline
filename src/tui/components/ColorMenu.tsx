@@ -161,7 +161,6 @@ export function resolveDefaultWidgetThemeColor(
     case 'rate-limit-5h':
     case 'rate-limit-weekly':
     case 'spend-limit':
-    case 'extra-usage':
     case 'model-quota':
     case 'quota-timer':
     case 'banked-resets':

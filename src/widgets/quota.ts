@@ -1,6 +1,5 @@
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { QuotaBucket, WidgetContext, WidgetDefinition } from '../core/types.js';
-import { computeExtraUsageDailyBudget } from '../enrichers/claude-usage.js';
 import {
   FIVE_HOUR_MIN_ELAPSED_MS,
   WEEKLY_MIN_ELAPSED_MS,
@@ -313,8 +312,8 @@ function selectModelQuotaBucket(
     }
   }
 
-  // 2. Prefer well-known model-scoped buckets (sonnet, opus, fable)
-  for (const preferred of ['sonnet', 'opus', 'fable']) {
+  // 2. Prefer well-known model-scoped buckets (sonnet, opus)
+  for (const preferred of ['sonnet', 'opus']) {
     const match = pool.find(
       ([k, b]) =>
         k.toLowerCase().includes(preferred) || Boolean(b.label?.toLowerCase().includes(preferred)),
@@ -657,229 +656,6 @@ export const spendLimitWidget: WidgetDefinition = {
   },
 };
 
-export const extraUsageWidget: WidgetDefinition = {
-  type: 'extra-usage',
-  name: 'Extra Usage (OAuth)',
-  description: 'Claude OAuth extra-usage spend, cap, daily spend, and daily budget',
-  category: 'cost-quota',
-  icon: '💳',
-  defaultPriority: 56,
-  compat: { claude: 'enriched', agy: 'hidden', grok: 'hidden', codex: 'hidden' },
-  supportsRawValue: true,
-  supportsCustomLabel: true,
-  defaultOptions: {
-    metric: 'utilization',
-    direction: 'used',
-    weekdaysOnly: false,
-    showBar: false,
-    showReset: false,
-    warnAt: 70,
-    dangerAt: 90,
-  },
-  render(widgetConfig, ctx) {
-    const eu = ctx.status.quotas?.extraUsage;
-    if (!eu || eu.enabled !== true) {
-      return null;
-    }
-
-    const currencySymbol = currencyToSymbol(eu.currency);
-    const usedUsd =
-      typeof eu.usedUsd === 'number' && Number.isFinite(eu.usedUsd)
-        ? Math.max(0, eu.usedUsd)
-        : undefined;
-    const limitUsd =
-      typeof eu.limitUsd === 'number' && Number.isFinite(eu.limitUsd) && eu.limitUsd > 0
-        ? eu.limitUsd
-        : undefined;
-    const remainingUsd =
-      typeof eu.remainingUsd === 'number' && Number.isFinite(eu.remainingUsd)
-        ? Math.max(0, eu.remainingUsd)
-        : usedUsd !== undefined && limitUsd !== undefined
-          ? Math.max(0, limitUsd - usedUsd)
-          : undefined;
-    const usedPct =
-      typeof eu.utilization === 'number' && Number.isFinite(eu.utilization)
-        ? Math.max(0, eu.utilization)
-        : usedUsd !== undefined && limitUsd !== undefined
-          ? Math.max(0, (usedUsd / limitUsd) * 100)
-          : undefined;
-    const remainingPct = usedPct !== undefined ? Math.max(0, 100 - usedPct) : undefined;
-    const todayUsd =
-      typeof eu.todayUsd === 'number' && Number.isFinite(eu.todayUsd)
-        ? Math.max(0, eu.todayUsd)
-        : undefined;
-
-    const weekdaysOnly = widgetConfig.weekdaysOnly === true;
-    const dailyBudgetUsd = weekdaysOnly
-      ? remainingUsd !== undefined
-        ? computeExtraUsageDailyBudget(remainingUsd, ctx.now, { weekdaysOnly: true })
-        : typeof eu.dailyBudgetUsd === 'number' && Number.isFinite(eu.dailyBudgetUsd)
-          ? Math.max(0, eu.dailyBudgetUsd)
-          : undefined
-      : typeof eu.dailyBudgetUsd === 'number' && Number.isFinite(eu.dailyBudgetUsd)
-        ? Math.max(0, eu.dailyBudgetUsd)
-        : remainingUsd !== undefined
-          ? computeExtraUsageDailyBudget(remainingUsd, ctx.now, { weekdaysOnly: false })
-          : undefined;
-
-    const metric =
-      widgetConfig.metric === 'used' ||
-      widgetConfig.metric === 'remaining' ||
-      widgetConfig.metric === 'limit' ||
-      widgetConfig.metric === 'today' ||
-      widgetConfig.metric === 'daily-budget' ||
-      widgetConfig.metric === 'summary'
-        ? widgetConfig.metric
-        : 'utilization';
-    const direction = widgetConfig.direction === 'remaining' ? 'remaining' : 'used';
-
-    if (widgetConfig.hideWhenZero === true) {
-      if (metric === 'today' && (todayUsd ?? 0) <= 0) {
-        return null;
-      }
-      if (metric === 'daily-budget' && (dailyBudgetUsd ?? 0) <= 0) {
-        return null;
-      }
-      if (
-        metric !== 'today' &&
-        metric !== 'daily-budget' &&
-        (usedPct ?? 0) <= 0 &&
-        (usedUsd ?? 0) <= 0
-      ) {
-        return null;
-      }
-    }
-
-    const fmtCost = (value: number): string =>
-      formatMetricNumber(value, 'cost', widgetConfig, ctx.config, { currencySymbol });
-
-    let rawCore: string;
-    let displayCore: string;
-
-    if (metric === 'used') {
-      if (usedUsd === undefined) {
-        return null;
-      }
-      const fmt = fmtCost(usedUsd);
-      rawCore = fmt;
-      displayCore = `extra ${fmt}`;
-    } else if (metric === 'remaining') {
-      if (remainingUsd === undefined) {
-        return null;
-      }
-      const fmt = fmtCost(remainingUsd);
-      rawCore = fmt;
-      displayCore = `extra ${fmt} left`;
-    } else if (metric === 'limit') {
-      if (limitUsd === undefined) {
-        return null;
-      }
-      const fmt = fmtCost(limitUsd);
-      rawCore = fmt;
-      displayCore = `cap ${fmt}`;
-    } else if (metric === 'today') {
-      if (todayUsd === undefined) {
-        return null;
-      }
-      const fmt = fmtCost(todayUsd);
-      rawCore = fmt;
-      displayCore = `today ${fmt}`;
-    } else if (metric === 'daily-budget') {
-      if (dailyBudgetUsd === undefined) {
-        return null;
-      }
-      const fmt = fmtCost(dailyBudgetUsd);
-      rawCore = fmt;
-      displayCore = weekdaysOnly ? `${fmt}/wd` : `${fmt}/day`;
-    } else if (metric === 'summary') {
-      if (usedUsd !== undefined && limitUsd !== undefined) {
-        if (direction === 'remaining') {
-          const remVal = remainingUsd ?? Math.max(0, limitUsd - usedUsd);
-          const pctPart =
-            remainingPct !== undefined
-              ? ` (${formatPercent(remainingPct, widgetConfig, ctx)})`
-              : '';
-          rawCore = `${fmtCost(remVal)} left${pctPart}`;
-        } else {
-          const pctPart =
-            usedPct !== undefined ? ` (${formatPercent(usedPct, widgetConfig, ctx)})` : '';
-          rawCore = `${fmtCost(usedUsd)}/${fmtCost(limitUsd)}${pctPart}`;
-        }
-        displayCore =
-          todayUsd !== undefined && todayUsd > 0
-            ? `${rawCore} · ${fmtCost(todayUsd)} today`
-            : rawCore;
-      } else if (usedPct !== undefined) {
-        const pctStr = formatPercent(
-          direction === 'remaining' ? remainingPct! : usedPct,
-          widgetConfig,
-          ctx,
-        );
-        rawCore = pctStr;
-        displayCore = direction === 'remaining' ? `extra ${pctStr} left` : `extra ${pctStr}`;
-      } else {
-        return null;
-      }
-    } else {
-      // 'utilization'
-      if (usedPct === undefined) {
-        return null;
-      }
-      const displayPct = direction === 'remaining' ? remainingPct! : usedPct;
-      const pctStr = formatPercent(displayPct, widgetConfig, ctx);
-      rawCore = pctStr;
-      displayCore = direction === 'remaining' ? `extra ${pctStr} left` : `extra ${pctStr}`;
-    }
-
-    const raw = isEffectiveRawValue(widgetConfig, ctx);
-    let text: string;
-    if (raw) {
-      text = rawCore;
-    } else {
-      const parts: string[] = [];
-      if (widgetConfig.showBar === true && usedPct !== undefined) {
-        parts.push(renderQuotaBar(usedPct, widgetConfig, null));
-      }
-      parts.push(displayCore);
-      if (widgetConfig.showReset === true && eu.resetsAt !== undefined) {
-        const countdown = formatResetCountdown(eu.resetsAt, ctx.now);
-        if (countdown) {
-          parts.push(`(${countdown})`);
-        }
-      }
-      const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.spendLimit);
-      text = withIcon(glyph, parts.join(' '));
-    }
-
-    const color =
-      usedPct !== undefined
-        ? pickThresholdColor(
-            usedPct,
-            widgetConfig.warnAt ?? 70,
-            widgetConfig.dangerAt ?? 90,
-            'widgets.quota',
-          )
-        : 'widgets.quota';
-
-    return buildWidgetSegment(widgetConfig, ctx, {
-      text,
-      defaultPriority: this.defaultPriority,
-      defaultFg: color,
-      meta: {
-        codexColor: 'status-limit',
-        metric,
-        utilization: usedPct,
-        usedUsd,
-        limitUsd,
-        remainingUsd,
-        todayUsd,
-        dailyBudgetUsd,
-        weekdaysOnly,
-      },
-    });
-  },
-};
-
 export const modelQuotaWidget: WidgetDefinition = {
   type: 'model-quota',
   name: 'Model-Scoped Quota',
@@ -887,7 +663,7 @@ export const modelQuotaWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '🎯',
   defaultPriority: 56,
-  compat: { claude: 'enriched', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -989,10 +765,7 @@ export const quotaTimerWidget: WidgetDefinition = {
     invertFill: false,
   },
   render(widgetConfig, ctx) {
-    const windowKey =
-      widgetConfig.window === 'weekly' || widgetConfig.window === 'fable'
-        ? widgetConfig.window
-        : '5h';
+    const windowKey = widgetConfig.window === 'weekly' ? 'weekly' : '5h';
     const metric =
       widgetConfig.metric === 'elapsed' ||
       widgetConfig.metric === 'limit-eta' ||
@@ -1008,10 +781,6 @@ export const quotaTimerWidget: WidgetDefinition = {
       bucket = ctx.status.quotas?.weekly;
       defaultWindowSeconds = SEVEN_DAYS_SECONDS;
       defaultTag = '7d';
-    } else if (windowKey === 'fable') {
-      bucket = ctx.status.quotas?.modelQuotas?.fable ?? ctx.status.quotas?.extra?.fable;
-      defaultWindowSeconds = SEVEN_DAYS_SECONDS;
-      defaultTag = 'fable';
     } else {
       bucket = ctx.status.quotas?.fiveHour;
       defaultWindowSeconds = FIVE_HOURS_SECONDS;
@@ -1298,7 +1067,6 @@ export const QUOTA_WIDGETS: WidgetDefinition[] = [
   rateLimit5hWidget,
   rateLimitWeeklyWidget,
   spendLimitWidget,
-  extraUsageWidget,
   modelQuotaWidget,
   quotaTimerWidget,
   bankedResetsWidget,

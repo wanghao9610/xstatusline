@@ -51,19 +51,16 @@ We will acknowledge receipt and work with you on a fix and coordinated disclosur
 
 All extended network enrichers are **lazy-loaded** (zero network requests and zero credential reads when their widgets are not configured) and are strictly gated by `XSTATUSLINE_NO_NETWORK=1` (also `true`/`yes`) and `--no-enrich`. All HTTP fetches share `src/enrichers/http-proxy.ts`, enforcing strict timeouts, a 1 MiB response-body cap, redirect blocking, and standard proxy resolution (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, SOCKS5/SOCKS5H, plus macOS `scutil --proxy`).
 
-- **Claude OAuth Usage API (`extra-usage`, API-level `model-quota`, idle refresh)**:
-  - Activated on Claude Code **only** when `extra-usage`, `model-quota`, `quota-timer` (`window: "fable"`), or an idle (`> 3 min` transcript inactivity) refresh of `rate-limit-5h`/`rate-limit-weekly` is active.
-  - Credential lookup: on macOS, queries Keychain (`security find-generic-password`, 5s timeout, honoring `CLAUDE_SECURESTORAGE_CONFIG_DIR` ahead of `CLAUDE_CONFIG_DIR`) and falls back to `<claudeConfigDir>/.credentials.json`; on Linux/Windows, reads `<claudeConfigDir>/.credentials.json` directly (refusing symlinks and oversized files).
-  - Queries `https://api.anthropic.com/api/oauth/usage` (5s timeout) via the shared proxy transport and honors HTTP `Retry-After` headers and error backoff locks.
-  - Persists telemetry in per-profile hashed files under `$XDG_CACHE_HOME/xstatusline/claude-usage/` (`usage-<profileHash>.json`, `backoff-<profileHash>.json`, `daily.json`, `session-usage-history-<profileHash>.json`) with `0o700` directories, `0o600` atomic writes, and symlink rejection.
-  - **Zero raw OAuth tokens are ever written to cache**: only a truncated SHA-256 fingerprint of the refresh token (falling back to access token) is stored so access-token rotations reuse the cache while account switches invalidate it immediately.
+- **Zero AI Provider OAuth Token Harvesting**:
+  - `xstatusline` **never** reads OAuth access/refresh tokens from OS keychains (such as macOS Keychain `Claude Code-credentials`), `~/.claude/.credentials.json`, `~/.grok/auth.json`, or Google/OpenAI credential stores, and **never** calls private provider quota or billing HTTP endpoints directly.
+  - Quota telemetry for **Claude Code**, **Antigravity CLI (`agy`)**, and **Codex CLI** comes exclusively from official host-pushed `stdin` / MCP payloads, paired with purely local caches (`$XDG_CACHE_HOME/xstatusline/startup/` and `$XDG_CACHE_HOME/xstatusline/usage-history/` with `0o700` dirs / `0o600` atomic writes).
 - **Public Claude Service Status (`claude-status`)**:
   - Activated **only** when the `claude-status` widget is active on Claude Code.
   - Fetches public JSON from `https://status.claude.com/api/v2/summary.json` and `https://status.claude.com/api/v2/incidents.json` via the shared proxy transport with **no credentials or user identifiers**.
   - Cached for 5 minutes in `$XDG_CACHE_HOME/xstatusline/claude-status.json` (`0o600` atomic write) with 1-hour stale fallback; gracefully degrades to `?` offline or under `XSTATUSLINE_NO_NETWORK=1`.
 - **Grok CLI Quota Enrichment**:
   - Activated on Grok CLI when quota/spend/account widgets (`rate-limit-5h`, `rate-limit-weekly`, `spend-limit`, `quota-timer`, `account`) are active.
-  - Runs `grok usage --json` first and falls back to reading `~/.grok/auth.json` (or `$GROK_HOME/auth.json`) to query `https://cli-chat-proxy.grok.com/v1/billing?format=credits` via the shared proxy transport (cached in `~/.grok/.usage-cache.json`, 300s TTL). Set `XSTATUSLINE_NO_NETWORK=1` or pass `--no-enrich` to disable completely.
+  - Exclusively invokes the official `grok usage --json` CLI binary and caches the result locally in `~/.grok/.usage-cache.json` (300s TTL); never reads `~/.grok/auth.json` or queries internal billing HTTP endpoints directly. Set `XSTATUSLINE_NO_NETWORK=1` or pass `--no-enrich` to disable completely.
 - **Opt-In `pr-status` & `git-ci-status` Review Lookups**:
   - Neither widget is in the default layout. When configured, `xstatusline` reads `~/.ssh/config` to canonicalize SSH host aliases and invokes `gh` (fetching `statusCheckRollup` in the same call) or `glab` (`head_pipeline` / `detailed_merge_status`) via `execFile` argument arrays — `git-ci-status` piggybacks on the cached review lookup with **zero extra subprocesses**.
   - Restricted strictly to exact `github.com` and `gitlab.com` remotes by default; enterprise/self-hosted hostnames require explicit allowlisting via `XSTATUSLINE_REVIEW_HOSTS`. Respects `XSTATUSLINE_NO_NETWORK=1` and `--no-enrich`.

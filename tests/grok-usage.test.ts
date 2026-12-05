@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,17 +10,11 @@ import { resolveConfigForHarness } from '../src/config/store.js';
 import { renderPreviewForHarness, runPipeline } from '../src/core/pipeline.js';
 import type { WidgetContext } from '../src/core/types.js';
 import {
-  GROK_BILLING_URL,
   GROK_ERROR_RETRY_BACKOFF_S,
-  GROK_LEGACY_SCOPE,
-  GROK_OIDC_SCOPE,
   enrichGrokSpeed,
   enrichGrokUsage,
-  isGrokTokenFresh,
   parseGrokCliUsageResponse,
-  resolveProxyUrlForTarget,
   type GrokCliRunner,
-  type GrokFetchFn,
   type GrokUsageCachePayload,
 } from '../src/enrichers/grok-usage.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
@@ -35,14 +27,6 @@ function createTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
-}
-
-function makeFakeJwt(expSec: number): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const payload = Buffer.from(JSON.stringify({ sub: 'test-user', exp: expSec })).toString(
-    'base64url',
-  );
-  return `${header}.${payload}.fake-signature`;
 }
 
 function makeGrokStatus(payloadOverrides: Record<string, unknown> = {}, now: number = NOW) {
@@ -193,44 +177,31 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     expect(resEmpty.quotas).toBeUndefined();
   });
 
-  it('refreshes inline via mocked fetch on trigger === refresh_interval, writes atomic cache, and never blocks stale state renders', async () => {
-    const grokHomeDir = createTempDir('xsl-grok-fetch-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({
-        [GROK_OIDC_SCOPE]: { key: freshToken },
-      }),
-      'utf8',
-    );
-
+  it('refreshes inline via `grok usage --json` on trigger === refresh_interval, writes atomic cache, and never blocks stale state renders', async () => {
+    const grokHomeDir = createTempDir('xsl-grok-cli-refresh-');
     const cycleEndIso = new Date(NOW + (7 * 24 + 22) * 3_600_000).toISOString();
-    const fetchMock = vi.fn<GrokFetchFn>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          config: {
-            creditUsagePercent: 28,
-            currentPeriod: { end: cycleEndIso },
-            onDemandUsed: { val: 0 },
-            onDemandCap: { val: 100 },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+    const cliRunner = vi.fn<GrokCliRunner>().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ok',
+        plan: 'Premium',
+        period: 'weekly',
+        usedPercent: 28,
+        resetsAt: cycleEndIso,
+        payAsYouGo: { usedCents: 0, capCents: 10000 },
+      }),
+    });
 
     const status = makeGrokStatus({ trigger: 'refresh_interval' });
     const enriched = await enrichGrokUsage(status, {
       grokHomeDir,
       now: NOW,
       allowNetwork: true,
-      fetchImpl: fetchMock,
+      cliRunner,
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]?.[0]).toBe(GROK_BILLING_URL);
-    const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>;
-    expect(headers.Authorization).toBe(`Bearer ${freshToken}`);
+    expect(cliRunner).toHaveBeenCalledTimes(1);
+    expect(cliRunner.mock.calls[0]?.[1]).toEqual(['usage', '--json']);
 
     expect(enriched.quotas?.weekly).toEqual({
       label: 'plan',
@@ -257,58 +228,41 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     expect(persisted.used_pct).toBe(28);
     expect(persisted.cycle_end).toBe(cycleEndIso);
     expect(persisted.fetched_at).toBeCloseTo(NOW / 1000, 3);
+    expect(persisted.source).toBe('cli');
 
-    // Subsequent trigger === 'state' with stale cache (> 300s) MUST NOT block or call fetch
-    fetchMock.mockClear();
+    // Subsequent trigger === 'state' with stale cache (> 300s) MUST NOT block or invoke CLI
+    cliRunner.mockClear();
     const staleNow = NOW + 600_000; // +10 min
     const staleState = await enrichGrokUsage(makeGrokStatus({ trigger: 'state' }, staleNow), {
       grokHomeDir,
       now: staleNow,
       allowNetwork: true,
-      fetchImpl: fetchMock,
+      cliRunner,
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cliRunner).not.toHaveBeenCalled();
     expect(staleState.quotas?.weekly?.usedPercent).toBe(28);
 
-    // XSTATUSLINE_NO_NETWORK=1 disables network even on refresh_interval
+    // XSTATUSLINE_NO_NETWORK=1 disables CLI refresh even on refresh_interval
     const noNetRes = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
       grokHomeDir,
       now: staleNow,
       env: { XSTATUSLINE_NO_NETWORK: '1' },
-      fetchImpl: fetchMock,
+      cliRunner,
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cliRunner).not.toHaveBeenCalled();
     expect(noNetRes.quotas?.weekly?.usedPercent).toBe(28);
   });
 
-  it('skips expired JWT tokens and preserves last good cache without leaking bearer token on fetch error', async () => {
-    const grokHomeDir = createTempDir('xsl-grok-err-');
-    const expiredToken = makeFakeJwt(Math.floor((NOW - 60_000) / 1000));
-    expect(isGrokTokenFresh(expiredToken, NOW)).toBe(false);
-
+  it('preserves last good cache on CLI error without reading auth.json or falling back to direct HTTP billing API', async () => {
+    const grokHomeDir = createTempDir('xsl-grok-no-http-fallback-');
+    const authPath = path.join(grokHomeDir, 'auth.json');
+    const fakeSecret = 'secret-grok-oauth-token-must-never-be-read';
     fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_LEGACY_SCOPE]: { key: expiredToken } }),
+      authPath,
+      JSON.stringify({ 'https://auth.x.ai::client': { key: fakeSecret } }),
       'utf8',
     );
-    const fetchMock = vi.fn<GrokFetchFn>();
-
-    await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW,
-      allowNetwork: true,
-      fetchImpl: fetchMock,
-    });
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    // Seed existing good cache + fresh token, then fail fetch with secret-bearing error message
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
     const cycleEndIso = new Date(NOW + 5 * 86_400_000).toISOString();
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ custom_scope: { key: freshToken } }),
-      'utf8',
-    );
     fs.writeFileSync(
       path.join(grokHomeDir, '.usage-cache.json'),
       JSON.stringify({
@@ -320,82 +274,89 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       'utf8',
     );
 
-    const failingFetch = vi
-      .fn<GrokFetchFn>()
-      .mockRejectedValue(new TypeError(`network failed with ${freshToken}`));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      // 1. CLI throws error -> preserves cached 41%, records sanitized error name, never touches auth.json or fetch
+      const throwingCli = vi
+        .fn<GrokCliRunner>()
+        .mockRejectedValue(new TypeError(`cli failed with ${fakeSecret}`));
+      const resErr = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+        grokHomeDir,
+        now: NOW,
+        allowNetwork: true,
+        cliRunner: throwingCli,
+        env: { GROK_CLI_CHAT_PROXY_BASE_URL: 'http://127.0.0.1:18080/v1' },
+      });
+      expect(throwingCli).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(readSpy.mock.calls.some(([p]) => String(p) === authPath)).toBe(false);
+      expect(resErr.quotas?.weekly?.usedPercent).toBe(41);
 
-    const res = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW,
-      allowNetwork: true,
-      fetchImpl: failingFetch,
-    });
+      const rawCacheText = fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8');
+      expect(rawCacheText).not.toContain(fakeSecret);
+      const saved = JSON.parse(rawCacheText) as GrokUsageCachePayload;
+      expect(saved.used_pct).toBe(41);
+      expect(saved.error).toBe('TypeError');
+      expect(saved.attempted_at).toBeCloseTo(NOW / 1000, 3);
 
-    expect(failingFetch).toHaveBeenCalledTimes(1);
-    // Preserves last good quota numbers
-    expect(res.quotas?.weekly?.usedPercent).toBe(41);
-
-    const rawCacheText = fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8');
-    expect(rawCacheText).not.toContain(freshToken);
-    const saved = JSON.parse(rawCacheText) as GrokUsageCachePayload;
-    expect(saved.used_pct).toBe(41);
-    expect(saved.error).toBe('TypeError');
-    expect(saved.attempted_at).toBeCloseTo(NOW / 1000, 3);
-
-    // HTTP 500 error also preserves last good numbers and records safe status code
-    const http500Fetch = vi
-      .fn<GrokFetchFn>()
-      .mockResolvedValue(new Response(`upstream error ${freshToken}`, { status: 500 }));
-    const res500 = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW + 1_000,
-      allowNetwork: true,
-      fetchImpl: http500Fetch,
-    });
-    expect(res500.quotas?.weekly?.usedPercent).toBe(41);
-    const saved500Text = fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8');
-    expect(saved500Text).not.toContain(freshToken);
-    expect((JSON.parse(saved500Text) as GrokUsageCachePayload).error).toBe('HTTP_500');
+      // 2. CLI exits non-zero -> preserves cached 41%, records CLI_EXIT_1, never falls back to HTTP
+      const nonZeroCli = vi.fn<GrokCliRunner>().mockResolvedValue({
+        exitCode: 1,
+        stdout: '',
+        stderr: "Error: `grok usage` can't show your plan's usage here yet.",
+      });
+      const resExit = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+        grokHomeDir,
+        now: NOW + 1_000,
+        allowNetwork: true,
+        cliRunner: nonZeroCli,
+      });
+      expect(nonZeroCli).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(readSpy.mock.calls.some(([p]) => String(p) === authPath)).toBe(false);
+      expect(resExit.quotas?.weekly?.usedPercent).toBe(41);
+      const savedExit = JSON.parse(
+        fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8'),
+      ) as GrokUsageCachePayload;
+      expect(savedExit.error).toBe('CLI_EXIT_1');
+    } finally {
+      fetchSpy.mockRestore();
+      readSpy.mockRestore();
+    }
   });
 
-  it('fetches inline once when cache is completely missing on trigger === state', async () => {
+  it('fetches inline once via CLI when cache is completely missing on trigger === state', async () => {
     const grokHomeDir = createTempDir('xsl-grok-first-paint-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_OIDC_SCOPE]: { key: freshToken } }),
-      'utf8',
-    );
-
     const cycleEndIso = new Date(NOW + 10 * 86_400_000).toISOString();
-    const fetchMock = vi.fn<GrokFetchFn>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          creditUsagePercent: 19,
-          billingPeriodEnd: cycleEndIso,
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+    const cliRunner = vi.fn<GrokCliRunner>().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ok',
+        period: 'weekly',
+        usedPercent: 19,
+        resetsAt: cycleEndIso,
+      }),
+    });
 
     const first = await enrichGrokUsage(makeGrokStatus({ trigger: 'state' }), {
       grokHomeDir,
       now: NOW,
       allowNetwork: true,
-      fetchImpl: fetchMock,
+      cliRunner,
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cliRunner).toHaveBeenCalledTimes(1);
     expect(first.quotas?.weekly?.usedPercent).toBe(19);
 
-    // Second state render immediately hits local cache without another fetch
-    fetchMock.mockClear();
+    // Second state render immediately hits local cache without another CLI call
+    cliRunner.mockClear();
     const second = await enrichGrokUsage(makeGrokStatus({ trigger: 'state' }, NOW + 5_000), {
       grokHomeDir,
       now: NOW + 5_000,
       allowNetwork: true,
-      fetchImpl: fetchMock,
+      cliRunner,
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cliRunner).not.toHaveBeenCalled();
     expect(second.quotas?.weekly?.usedPercent).toBe(19);
   });
 
@@ -463,43 +424,6 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     expect(noisy?.period).toBe('5h');
   });
 
-  it('falls back to HTTP billing API when `grok usage --json` exits non-zero (shell route)', async () => {
-    const grokHomeDir = createTempDir('xsl-grok-fallback-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_OIDC_SCOPE]: { key: freshToken } }),
-      'utf8',
-    );
-
-    const cliRunner = vi.fn<GrokCliRunner>().mockResolvedValue({
-      exitCode: 1,
-      stdout: '',
-      stderr: "Error: `grok usage` can't show your plan's usage here yet.",
-    });
-    const cycleEndIso = new Date(NOW + 4 * 86_400_000).toISOString();
-    const fetchMock = vi.fn<GrokFetchFn>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          config: { creditUsagePercent: 33, currentPeriod: { end: cycleEndIso } },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-
-    const enriched = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW,
-      allowNetwork: true,
-      cliRunner,
-      fetchImpl: fetchMock,
-    });
-
-    expect(cliRunner).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(enriched.quotas?.weekly?.usedPercent).toBe(33);
-  });
-
   it('retries error-only cache on trigger === state only after backoff expires and always on refresh_interval', async () => {
     const grokHomeDir = createTempDir('xsl-grok-retry-');
     fs.writeFileSync(
@@ -543,82 +467,6 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     });
     expect(cliRunner).toHaveBeenCalledTimes(1);
     expect(healed.quotas?.weekly?.usedPercent).toBe(21);
-  });
-
-  it('resolves env proxies, NO_PROXY exclusions, macOS scutil --proxy, and fetches via HTTP proxy', async () => {
-    expect(
-      resolveProxyUrlForTarget(GROK_BILLING_URL, {
-        HTTPS_PROXY: 'http://127.0.0.1:7890',
-        NO_PROXY: 'localhost,127.0.0.1',
-      }),
-    ).toBe('http://127.0.0.1:7890/');
-
-    expect(
-      resolveProxyUrlForTarget(GROK_BILLING_URL, {
-        HTTPS_PROXY: 'http://127.0.0.1:7890',
-        NO_PROXY: '.grok.com',
-      }),
-    ).toBeNull();
-
-    const scutilSample = `
-<dictionary> {
-  ExceptionsList : <array> {
-    0 : localhost
-    1 : *.local
-  }
-  HTTPSEnable : 1
-  HTTPSPort : 7890
-  HTTPSProxy : 127.0.0.1
-}
-`;
-    expect(resolveProxyUrlForTarget(GROK_BILLING_URL, {}, scutilSample)).toBe(
-      'http://127.0.0.1:7890/',
-    );
-    expect(resolveProxyUrlForTarget('https://dev.local/api', {}, scutilSample)).toBeNull();
-
-    // Live loopback HTTP proxy test (zero external network access)
-    const grokHomeDir = createTempDir('xsl-grok-proxy-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_OIDC_SCOPE]: { key: freshToken } }),
-      'utf8',
-    );
-
-    const cycleEndIso = new Date(NOW + 3 * 86_400_000).toISOString();
-    let seenUrl = '';
-    let seenAuth = '';
-    const proxyServer = http.createServer((req, res) => {
-      seenUrl = req.url ?? '';
-      seenAuth = String(req.headers.authorization ?? '');
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          config: { creditUsagePercent: 47, currentPeriod: { end: cycleEndIso } },
-        }),
-      );
-    });
-
-    await new Promise<void>((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
-    try {
-      const addr = proxyServer.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      const enriched = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-        grokHomeDir,
-        now: NOW,
-        allowNetwork: true,
-        allowCli: false,
-        env: {
-          HTTP_PROXY: `http://127.0.0.1:${port}`,
-          GROK_CLI_CHAT_PROXY_BASE_URL: 'http://127.0.0.1:18080/v1',
-        },
-      });
-      expect(seenUrl).toBe('http://127.0.0.1:18080/v1/billing?format=credits');
-      expect(seenAuth).toBe(`Bearer ${freshToken}`);
-      expect(enriched.quotas?.weekly?.usedPercent).toBe(47);
-    } finally {
-      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
-    }
   });
 });
 
@@ -1242,14 +1090,8 @@ describe('Grok quota widget, preview fixture, and pipeline integration', () => {
     }
   });
 
-  it('deduplicates fresh refresh_interval fetches, honors subprocess guard, resets speed on clock skew/counter reset, and tunnels via SOCKS5 & 204 safely', async () => {
+  it('deduplicates fresh refresh_interval CLI fetches, honors subprocess guard, and resets speed on clock skew/counter reset', async () => {
     const grokHomeDir = createTempDir('xsl-grok-edge-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_OIDC_SCOPE]: { key: freshToken } }),
-      'utf8',
-    );
     // Fresh cache fetched 20s ago -> refresh_interval skips redundant multi-window refresh
     fs.writeFileSync(
       path.join(grokHomeDir, '.usage-cache.json'),
@@ -1260,14 +1102,14 @@ describe('Grok quota widget, preview fixture, and pipeline integration', () => {
       }),
       'utf8',
     );
-    const fetchMock = vi.fn<GrokFetchFn>();
+    const cliRunner = vi.fn<GrokCliRunner>();
     const dedupRes = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
       grokHomeDir,
       now: NOW,
       allowNetwork: true,
-      fetchImpl: fetchMock,
+      cliRunner,
     });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cliRunner).not.toHaveBeenCalled();
     expect(dedupRes.quotas?.weekly?.usedPercent).toBe(55);
 
     // enrichGrokSpeed resets cleanly on negative dt (clock skew) and counter drop
@@ -1306,134 +1148,6 @@ describe('Grok quota widget, preview fixture, and pipeline integration', () => {
       { cacheDir: speedCacheDir, now: NOW - 5_000 },
     );
     expect(afterBackwardsClock.speed).toBeUndefined();
-
-    // Live loopback SOCKS5 proxy (with user/pass auth) forwarding plain HTTP target
-    const cycleEndIso = new Date(NOW + 2 * 86_400_000).toISOString();
-    const targetServer = http.createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          config: { creditUsagePercent: 64, currentPeriod: { end: cycleEndIso } },
-        }),
-      );
-    });
-    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
-    const targetPort = (targetServer.address() as net.AddressInfo).port;
-
-    let sawSocksAuth = false;
-    const socksServer = net.createServer((client) => {
-      let step = 0;
-      let buf = Buffer.alloc(0);
-      client.on('data', (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        if (step === 0 && buf.length >= 4) {
-          // Require username/password auth (method 0x02)
-          buf = buf.subarray(4);
-          step = 1;
-          client.write(Buffer.from([0x05, 0x02]));
-        }
-        if (step === 1 && buf.length >= 2) {
-          const ulen = buf[1]!;
-          if (buf.length >= 3 + ulen) {
-            const plen = buf[2 + ulen]!;
-            if (buf.length >= 3 + ulen + plen) {
-              const user = buf.subarray(2, 2 + ulen).toString('utf8');
-              const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8');
-              sawSocksAuth = user === 'alice' && pass === 'secret';
-              buf = buf.subarray(3 + ulen + plen);
-              step = 2;
-              client.write(Buffer.from([0x01, sawSocksAuth ? 0x00 : 0x01]));
-            }
-          }
-        }
-        if (step === 2 && buf.length >= 7) {
-          const hostLen = buf[4]!;
-          if (buf.length >= 7 + hostLen) {
-            const destPort = buf.readUInt16BE(5 + hostLen);
-            const upstream = net.connect({ host: '127.0.0.1', port: destPort }, () => {
-              // Reply success with IPv4 127.0.0.1:0
-              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
-              const leftover = buf.subarray(7 + hostLen);
-              if (leftover.length > 0) upstream.write(leftover);
-              client.pipe(upstream);
-              upstream.pipe(client);
-            });
-            step = 3;
-          }
-        }
-      });
-    });
-    await new Promise<void>((resolve) => socksServer.listen(0, '127.0.0.1', resolve));
-    const socksPort = (socksServer.address() as net.AddressInfo).port;
-
-    // Remove cache so inline fetch runs via SOCKS5
-    fs.unlinkSync(path.join(grokHomeDir, '.usage-cache.json'));
-    try {
-      const socksRes = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-        grokHomeDir,
-        now: NOW,
-        allowNetwork: true,
-        allowCli: false,
-        env: {
-          ALL_PROXY: `socks5h://alice:secret@127.0.0.1:${socksPort}`,
-          GROK_CLI_CHAT_PROXY_BASE_URL: `http://127.0.0.1:${targetPort}/v1`,
-        },
-      });
-      expect(sawSocksAuth).toBe(true);
-      expect(socksRes.quotas?.weekly?.usedPercent).toBe(64);
-    } finally {
-      await new Promise<void>((resolve) => socksServer.close(() => resolve()));
-      await new Promise<void>((resolve) => targetServer.close(() => resolve()));
-    }
-  });
-
-  it('rejects non-loopback http:// billing override and oversized >1 MiB fetch responses', async () => {
-    const grokHomeDir = createTempDir('xsl-grok-sec-');
-    const freshToken = makeFakeJwt(Math.floor((NOW + 3600_000) / 1000));
-    fs.writeFileSync(
-      path.join(grokHomeDir, 'auth.json'),
-      JSON.stringify({ [GROK_OIDC_SCOPE]: { key: freshToken } }),
-      'utf8',
-    );
-
-    // 1. Non-loopback plain http:// override is ignored (falls back to GROK_BILLING_URL)
-    const seenUrls: string[] = [];
-    const okFetch = vi.fn<GrokFetchFn>().mockImplementation(async (input) => {
-      seenUrls.push(input);
-      return new Response(JSON.stringify({ creditUsagePercent: 12 }), { status: 200 });
-    });
-
-    await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW,
-      allowNetwork: true,
-      allowCli: false,
-      env: { GROK_CLI_CHAT_PROXY_BASE_URL: 'http://evil.example.com/v1' },
-      fetchImpl: okFetch,
-    });
-    expect(seenUrls).toEqual([GROK_BILLING_URL]);
-
-    // 2. Oversized >1 MiB JSON response is rejected safely while preserving last-good cache
-    const hugeBody = `{"pad":"${'x'.repeat(1_100_000)}"}`;
-    const hugeFetch = vi.fn<GrokFetchFn>().mockResolvedValue(
-      new Response(hugeBody, {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    const afterHuge = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
-      grokHomeDir,
-      now: NOW + 400_000,
-      allowNetwork: true,
-      allowCli: false,
-      fetchImpl: hugeFetch,
-    });
-    // Preserves previously cached 12% instead of crashing or consuming unbounded JSON
-    expect(afterHuge.quotas?.weekly?.usedPercent).toBe(12);
-    const saved = JSON.parse(
-      fs.readFileSync(path.join(grokHomeDir, '.usage-cache.json'), 'utf8'),
-    ) as GrokUsageCachePayload;
-    expect(saved.error).toBe('Error');
   });
 
   it('wires cache.plan into harness.planTier without overwriting existing planTier and handles $0/cap & uncapped on-demand', async () => {

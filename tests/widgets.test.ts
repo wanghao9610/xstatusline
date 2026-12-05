@@ -124,9 +124,9 @@ async function evalOne(widget: WidgetConfig, ctx: WidgetContext) {
 }
 
 describe('Widget Registry Completeness', () => {
-  it('registers all 76 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
+  it('registers all 75 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
     const listed = listWidgetDefinitions();
-    expect(WIDGET_TYPES.length).toBe(76);
+    expect(WIDGET_TYPES.length).toBe(75);
     expect(listed.length).toBe(WIDGET_TYPES.length);
 
     for (const type of WIDGET_TYPES) {
@@ -2008,12 +2008,6 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
           default: { label: 'Default', usedPercent: 10 },
           sonnet: { label: 'Sonnet', usedPercent: 42, resetsAt: NOW + 3 * 3_600_000 },
           opus: { label: 'Opus', usedPercent: 88, resetsAt: NOW + 2 * 86_400_000 },
-          fable: {
-            label: 'Fable',
-            usedPercent: 30,
-            windowSeconds: 604_800,
-            resetsAt: NOW + 48 * 3_600_000,
-          },
         },
       },
     });
@@ -2077,7 +2071,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       await evalOne({ id: 'mq4', type: 'model-quota', bucket: 'missing' }, quotaCtx),
     ).toBeNull();
 
-    // quota-timer: reset, elapsed, limit-eta, forecast, weekly + hoursOnly, fable, showDate, showBar + invertFill
+    // quota-timer: reset, elapsed, limit-eta, forecast, weekly + hoursOnly, showDate, showBar + invertFill
     expect((await evalOne({ id: 'qt1', type: 'quota-timer' }, quotaCtx))?.text).toBe('⏳ 5h 2h');
     expect(
       (await evalOne({ id: 'qt2', type: 'quota-timer', metric: 'elapsed' }, quotaCtx))?.text,
@@ -2093,9 +2087,6 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
         )
       )?.text,
     ).toBe('⏳ 7d 76h');
-    expect(
-      (await evalOne({ id: 'qt5', type: 'quota-timer', window: 'fable' }, quotaCtx))?.text,
-    ).toBe('⏳ Fable 2d');
 
     // quota-timer forecast & limit-eta (fast burn: 80% used in 2h out of 5h -> limit in 30m, forecast 200%)
     const fastBurnCtx = makeCtx({
@@ -2731,7 +2722,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
   });
 });
 
-describe('Phase 2b: Final 9 Widgets (76 total) & quota-timer forecast/ETA', () => {
+describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => {
   it('renders skills widget across current, count, list modes, hideWhenEmpty, rawValue, and compat', async () => {
     const activeCtx = makeCtx({
       session: {
@@ -3016,102 +3007,6 @@ describe('Phase 2b: Final 9 Widgets (76 total) & quota-timer forecast/ETA', () =
     expect(zeroShown?.text).toBe('🔁 0 compacts');
     expect(zeroShown?.fg).toBe('muted');
     expect(zeroShown?.dim).toBe(true);
-  });
-
-  it('renders extra-usage across all 7 metrics, direction, weekdaysOnly budget, showBar, and currency formatting', async () => {
-    // Deterministic UTC date: 2026-06-26 (Friday): 5 calendar days left (26..30), 3 weekdays left (Fri 26, Mon 29, Tue 30)
-    const fridayUtcMs = Date.UTC(2026, 5, 26, 12, 0, 0);
-    const euCtx: WidgetContext = {
-      ...makeCtx({
-        quotas: {
-          extraUsage: {
-            enabled: true,
-            utilization: 40,
-            usedUsd: 20,
-            limitUsd: 50,
-            remainingUsd: 30,
-            todayUsd: 4.5,
-            dailyBudgetUsd: 6,
-            currency: 'USD',
-            resetsAt: Date.UTC(2026, 6, 1, 0, 0, 0),
-          },
-        },
-      }),
-      now: fridayUtcMs,
-    };
-
-    expect((await evalOne({ id: 'eu1', type: 'extra-usage' }, euCtx))?.text).toBe('💳 extra 40%');
-    expect(
-      (await evalOne({ id: 'eu2', type: 'extra-usage', direction: 'remaining' }, euCtx))?.text,
-    ).toBe('💳 extra 60% left');
-    expect((await evalOne({ id: 'eu3', type: 'extra-usage', metric: 'used' }, euCtx))?.text).toBe(
-      '💳 extra $20.00',
-    );
-    expect(
-      (await evalOne({ id: 'eu4', type: 'extra-usage', metric: 'remaining' }, euCtx))?.text,
-    ).toBe('💳 extra $30.00 left');
-    expect((await evalOne({ id: 'eu5', type: 'extra-usage', metric: 'limit' }, euCtx))?.text).toBe(
-      '💳 cap $50.00',
-    );
-    expect((await evalOne({ id: 'eu6', type: 'extra-usage', metric: 'today' }, euCtx))?.text).toBe(
-      '💳 today $4.50',
-    );
-    // Calendar daily budget ($30 / 5 = $6.00/day) vs weekdaysOnly ($30 / 3 = $10.00/wd)
-    expect(
-      (await evalOne({ id: 'eu7', type: 'extra-usage', metric: 'daily-budget' }, euCtx))?.text,
-    ).toBe('💳 $6.00/day');
-    expect(
-      (
-        await evalOne(
-          { id: 'eu8', type: 'extra-usage', metric: 'daily-budget', weekdaysOnly: true },
-          euCtx,
-        )
-      )?.text,
-    ).toBe('💳 $10.00/wd');
-    expect(
-      (await evalOne({ id: 'eu9', type: 'extra-usage', metric: 'summary' }, euCtx))?.text,
-    ).toBe('💳 $20.00/$50.00 (40%) · $4.50 today');
-    expect(
-      (
-        await evalOne(
-          {
-            id: 'eu10',
-            type: 'extra-usage',
-            metric: 'summary',
-            direction: 'remaining',
-            showBar: true,
-          },
-          euCtx,
-        )
-      )?.text,
-    ).toBe('💳 ██░░░ $30.00 left (60%) · $4.50 today');
-
-    // Currency symbol + numberFormat + danger threshold
-    const eurHighCtx = makeCtx({
-      quotas: {
-        extraUsage: {
-          enabled: true,
-          utilization: 94,
-          usedUsd: 47,
-          limitUsd: 50,
-          currency: 'EUR',
-        },
-      },
-    });
-    const eurSeg = await evalOne(
-      { id: 'eu11', type: 'extra-usage', metric: 'used', numberFormat: { style: 'whole' } },
-      eurHighCtx,
-    );
-    expect(eurSeg?.text).toBe('💳 extra €47');
-    expect(eurSeg?.fg).toBe('danger');
-
-    // Disabled extraUsage returns null
-    expect(
-      await evalOne(
-        { id: 'eu12', type: 'extra-usage' },
-        makeCtx({ quotas: { extraUsage: { enabled: false } } }),
-      ),
-    ).toBeNull();
   });
 
   it('upgrades quota-timer to consume rolling fiveHourForecast and computeWeeklyLimitEtaMs', async () => {

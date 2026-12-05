@@ -55,7 +55,7 @@ interface CcWidgetMapping {
 }
 
 /**
- * Full ccstatusline v1-v4 widget mapping table covering all 103+ ccstatusline
+ * Full ccstatusline v1-v4 widget mapping table covering supported non-OAuth ccstatusline
  * widgets (direct native mappings + smart option-folded mappings) plus ecosystem aliases.
  */
 const CC_WIDGET_MAPPINGS: Record<string, CcWidgetMapping> = {
@@ -164,27 +164,12 @@ const CC_WIDGET_MAPPINGS: Record<string, CcWidgetMapping> = {
     type: 'quota-timer',
     defaults: { window: 'weekly', metric: 'limit-eta' },
   },
-  'fable-weekly-limit-timer': {
-    type: 'quota-timer',
-    defaults: { window: 'fable', metric: 'limit-eta' },
-  },
-  'fable-weekly-reset-timer': {
-    type: 'quota-timer',
-    defaults: { window: 'fable', metric: 'reset' },
-  },
   'weekly-sonnet-usage': { type: 'model-quota', defaults: { bucket: 'sonnet' } },
   'weekly-opus-usage': { type: 'model-quota', defaults: { bucket: 'opus' } },
-  'fable-weekly-usage': { type: 'model-quota', defaults: { bucket: 'fable' } },
 
-  // Spend limit & OAuth extra usage split widgets
+  // Spend limit split widgets
   'spend-limit-usage': { type: 'spend-limit', defaults: { mode: 'usage' } },
   'spend-limit-amount': { type: 'spend-limit', defaults: { mode: 'amount' } },
-  'extra-usage-utilization': { type: 'extra-usage', defaults: { metric: 'utilization' } },
-  'extra-usage-remaining': { type: 'extra-usage', defaults: { metric: 'remaining' } },
-  'extra-usage-used': { type: 'extra-usage', defaults: { metric: 'used' } },
-  'extra-usage-limit': { type: 'extra-usage', defaults: { metric: 'limit' } },
-  'extra-usage-today': { type: 'extra-usage', defaults: { metric: 'today' } },
-  'extra-usage-daily-budget': { type: 'extra-usage', defaults: { metric: 'daily-budget' } },
 
   // Worktree split widgets
   'worktree-mode': { type: 'git-worktree', defaults: { mode: 'mode' } },
@@ -212,8 +197,8 @@ export const CCSTATUSLINE_EXCLUSIVE_WIDGET_TYPES: ReadonlySet<string> = new Set<
 );
 
 /**
- * Canonical list of all 103+ ccstatusline v1-v4 widget type identifiers supported
- * by the importer without skipping.
+ * Canonical list of supported non-OAuth ccstatusline v1-v4 widget type identifiers
+ * mapped by the importer without skipping.
  */
 export const CCSTATUSLINE_WIDGET_TYPES: readonly string[] = Object.keys(CC_WIDGET_MAPPINGS);
 
@@ -750,12 +735,6 @@ function mapCcWidget(
     } else if (mappedType === 'token-speed') {
       const winSec = parsePositiveIntInRange(safeMetadata.windowSeconds, 0, 3600);
       if (winSec !== undefined) widget.windowSeconds = winSec;
-    } else if (mappedType === 'extra-usage') {
-      const weekdaysOnly = readBooleanFlag(safeMetadata.weekdaysOnly);
-      if (weekdaysOnly !== undefined) widget.weekdaysOnly = weekdaysOnly;
-      if (safeMetadata.direction === 'used' || safeMetadata.direction === 'remaining') {
-        widget.direction = safeMetadata.direction;
-      }
     } else if (mappedType === 'quota-timer') {
       const showDate = readBooleanFlag(safeMetadata.showDate);
       if (showDate !== undefined) widget.showDate = showDate;

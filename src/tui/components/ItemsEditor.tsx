@@ -70,7 +70,6 @@ export const NUMERIC_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>
   'rate-limit-5h',
   'rate-limit-weekly',
   'spend-limit',
-  'extra-usage',
   'model-quota',
   'quota-timer',
   'free-memory',
@@ -135,12 +134,6 @@ function formatWidgetOptionsSummary(
   if (widget.type === 'spend-limit') {
     if (widget.mode && widget.mode !== 'both') parts.push(widget.mode);
     if (widget.direction === 'remaining') parts.push('remaining');
-    if (widget.showBar) parts.push('bar');
-  }
-  if (widget.type === 'extra-usage') {
-    if (widget.metric && widget.metric !== 'utilization') parts.push(widget.metric);
-    if (widget.direction === 'remaining') parts.push('remaining');
-    if (widget.weekdaysOnly) parts.push('wd');
     if (widget.showBar) parts.push('bar');
   }
   if (widget.type === 'model-quota') {
