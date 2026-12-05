@@ -596,10 +596,14 @@ function mergePowerlineValues(
   if (merged.style !== base.style) {
     const prevGlyphs = POWERLINE_GLYPHS[base.style];
     const nextGlyphs = POWERLINE_GLYPHS[merged.style];
-    if ((!allowed || !allowed.has('startCap')) && base.startCap === prevGlyphs.startCap) {
+    const hasExplicitStartCap =
+      (allowed === null || allowed.has('startCap')) && incoming.startCap !== undefined;
+    const hasExplicitEndCap =
+      (allowed === null || allowed.has('endCap')) && incoming.endCap !== undefined;
+    if (!hasExplicitStartCap && base.startCap === prevGlyphs.startCap) {
       merged.startCap = nextGlyphs.startCap;
     }
-    if ((!allowed || !allowed.has('endCap')) && base.endCap === prevGlyphs.endCap) {
+    if (!hasExplicitEndCap && base.endCap === prevGlyphs.endCap) {
       merged.endCap = nextGlyphs.endCap;
     }
   }

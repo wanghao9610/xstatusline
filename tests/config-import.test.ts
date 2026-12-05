@@ -924,4 +924,42 @@ describe('import-cmd CLI handler', () => {
       expect(() => importCcstatuslineFromFile('/dev/null')).toThrow(/not a regular file/i);
     }
   });
+
+  it('preserves segments alongside format: "fish" when importing cwd with fishStyle: true', () => {
+    const imported = importCcstatuslineObject({
+      version: 3,
+      lines: [
+        [
+          { id: 'c1', type: 'current-working-dir', metadata: { fishStyle: true, segments: 3 } },
+          { id: 'c2', type: 'current-working-dir', metadata: { fishStyle: true, segments: '1' } },
+          { id: 'c3', type: 'current-working-dir', metadata: { segments: 1 } },
+          { id: 'c4', type: 'current-working-dir', metadata: { segments: 4 } },
+        ],
+      ],
+    });
+
+    expect(imported.config.lines[0]![0]).toMatchObject({
+      id: 'c1',
+      type: 'cwd',
+      format: 'fish',
+      segments: 3,
+    });
+    expect(imported.config.lines[0]![1]).toMatchObject({
+      id: 'c2',
+      type: 'cwd',
+      format: 'fish',
+      segments: 1,
+    });
+    expect(imported.config.lines[0]![2]).toMatchObject({
+      id: 'c3',
+      type: 'cwd',
+      format: 'basename',
+    });
+    expect(imported.config.lines[0]![2]!.segments).toBeUndefined();
+    expect(imported.config.lines[0]![3]).toMatchObject({
+      id: 'c4',
+      type: 'cwd',
+      segments: 4,
+    });
+  });
 });

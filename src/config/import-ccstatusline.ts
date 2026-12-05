@@ -691,6 +691,10 @@ function mapCcWidget(
     if (mappedType === 'cwd') {
       if (readBooleanFlag(safeMetadata.fishStyle) === true) {
         widget.format = 'fish';
+        const segs = parsePositiveIntInRange(safeMetadata.segments, 1, 20);
+        if (segs !== undefined) {
+          widget.segments = segs;
+        }
       } else if (safeMetadata.segments === 1 || safeMetadata.segments === '1') {
         widget.format = 'basename';
       } else {

@@ -331,14 +331,13 @@ export function TransferMenu({
         : undefined;
 
     if (action === 'stripped') {
-      const strippedConfig =
-        applyMode === 'merge'
-          ? stripTargetedCustomCommands(result.config, result.customCommands)
-          : stripCustomCommands(result.config).config;
-      const strippedCount =
-        applyMode === 'merge'
-          ? result.customCommands.length
-          : stripCustomCommands(result.config).removed.length;
+      const strippedResult = applyMode === 'merge' ? null : stripCustomCommands(result.config);
+      const strippedConfig = strippedResult
+        ? strippedResult.config
+        : stripTargetedCustomCommands(result.config, result.customCommands);
+      const strippedCount = strippedResult
+        ? strippedResult.removed.length
+        : result.customCommands.length;
       onImportConfig(strippedConfig, {
         detectedFormat: result.detectedFormat,
         importMode: applyMode,

@@ -435,6 +435,7 @@ export function ItemsEditor({
           ...(current.fg !== undefined ? { fg: current.fg } : {}),
           ...(current.bg !== undefined ? { bg: current.bg } : {}),
           ...(current.bold !== undefined ? { bold: current.bold } : {}),
+          ...(current.dim !== undefined ? { dim: current.dim } : {}),
         };
         commitLine(nextLine);
         return;

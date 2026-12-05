@@ -1,5 +1,10 @@
 import type { WidgetDefinition } from '../core/types.js';
-import { buildWidgetSegment, withIcon } from './helpers.js';
+import {
+  buildWidgetSegment,
+  isEffectiveRawValue,
+  resolveWidgetGlyph,
+  withIcon,
+} from './helpers.js';
 
 function compactModelName(name: string): string {
   return name
@@ -57,8 +62,10 @@ export const modelWidget: WidgetDefinition = {
     const showReasoning = widgetConfig.showReasoning !== false;
     const reasoning = (model?.reasoningEffort ?? ctx.status.session.effort)?.trim().toLowerCase();
 
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+
     let text: string;
-    if (widgetConfig.rawValue) {
+    if (raw) {
       text = displayName;
     } else {
       const withEffort =
@@ -67,8 +74,9 @@ export const modelWidget: WidgetDefinition = {
             ? lowercaseEmbeddedEffort(displayName, reasoning)
             : `${displayName} (${reasoning})`
           : displayName;
-      const showIcon = widgetConfig.showIcon === true;
-      text = showIcon ? withIcon(ctx.icons.model, withEffort) : withEffort;
+      const defaultIcon = widgetConfig.showIcon === true ? ctx.icons.model : '';
+      const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+      text = withIcon(glyph, withEffort);
     }
 
     return buildWidgetSegment(widgetConfig, ctx, {

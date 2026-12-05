@@ -105,6 +105,7 @@ export function getEffectiveConfigForScope(
       inheritSeparatorColors: config.inheritSeparatorColors,
       numberFormat: config.numberFormat ? structuredClone(config.numberFormat) : undefined,
       cache: config.cache ? { ...config.cache } : undefined,
+      ...(config.update ? { update: { ...config.update } } : {}),
       maxLines: config.maxLines,
       powerline: { ...config.powerline },
       codex: config.codex ? { ...config.codex } : undefined,

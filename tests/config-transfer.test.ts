@@ -1333,4 +1333,77 @@ describe('ccstatusline v4 detection, mergeImportedConfig, extractCustomCommands 
     ).toBe(0);
     expect((JSON.parse(rReplaceDry.state.out) as { mode: string }).mode).toBe('replace');
   });
+
+  it('preserves explicit custom powerline caps on style switch when presentKeys is omitted', () => {
+    const base = createDefaultConfig();
+    expect(base.powerline.style).toBe('arrow');
+
+    const makeParsed = (
+      config: StatuslineConfig,
+      extra?: Pick<
+        Parameters<typeof mergeImportedConfig>[1],
+        'presentTopLevelKeys' | 'presentNestedKeys'
+      >,
+    ) => ({
+      config,
+      detectedFormat: 'xstatusline-json' as const,
+      sourceVersion: 1 as const,
+      mappedWidgets: 0,
+      skippedWidgets: 0,
+      warnings: [],
+      customCommands: [],
+      ...extra,
+    });
+
+    // Full incoming config without presentNestedKeys.powerline: custom caps must not be clobbered
+    const incomingWithCustomCaps = createDefaultConfig();
+    incomingWithCustomCaps.powerline = {
+      ...incomingWithCustomCaps.powerline,
+      style: 'round',
+      startCap: '[',
+      endCap: ']',
+    };
+    const mergedCustom = mergeImportedConfig(base, makeParsed(incomingWithCustomCaps));
+    expect(mergedCustom.config.powerline.style).toBe('round');
+    expect(mergedCustom.config.powerline.startCap).toBe('[');
+    expect(mergedCustom.config.powerline.endCap).toBe(']');
+
+    // Empty-string custom caps are also preserved when presentKeys is omitted
+    const incomingWithEmptyCaps = createDefaultConfig();
+    incomingWithEmptyCaps.powerline = {
+      ...incomingWithEmptyCaps.powerline,
+      style: 'slant',
+      startCap: '',
+      endCap: '',
+    };
+    const mergedEmpty = mergeImportedConfig(base, makeParsed(incomingWithEmptyCaps));
+    expect(mergedEmpty.config.powerline.style).toBe('slant');
+    expect(mergedEmpty.config.powerline.startCap).toBe('');
+    expect(mergedEmpty.config.powerline.endCap).toBe('');
+
+    // When presentNestedKeys.powerline omits startCap/endCap, style switch still updates default caps
+    const mergedStyleOnly = mergeImportedConfig(
+      base,
+      makeParsed(incomingWithCustomCaps, {
+        presentTopLevelKeys: ['powerline'],
+        presentNestedKeys: { powerline: ['style'] },
+      }),
+    );
+    expect(mergedStyleOnly.config.powerline.style).toBe('round');
+    expect(mergedStyleOnly.config.powerline.startCap).toBe('\uE0B6');
+    expect(mergedStyleOnly.config.powerline.endCap).toBe('\uE0B4');
+
+    // When presentKeys is omitted and incoming omits caps at runtime (undefined), default caps still follow the new style
+    const incomingPartialRuntime = createDefaultConfig();
+    incomingPartialRuntime.powerline = {
+      enabled: true,
+      style: 'round',
+      autoAlign: false,
+      continueThemeAcrossLines: false,
+    } as StatuslineConfig['powerline'];
+    const mergedRuntimePartial = mergeImportedConfig(base, makeParsed(incomingPartialRuntime));
+    expect(mergedRuntimePartial.config.powerline.style).toBe('round');
+    expect(mergedRuntimePartial.config.powerline.startCap).toBe('\uE0B6');
+    expect(mergedRuntimePartial.config.powerline.endCap).toBe('\uE0B4');
+  });
 });

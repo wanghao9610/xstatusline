@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
   UPDATE_CHANNELS,
@@ -105,8 +105,11 @@ export function UpdateModal({
 
   useAcquireInputLock(isActive);
 
-  const installInfo = checkResult?.install ?? detectInstallMethod();
-  const cachedState = checkResult?.state ?? readUpdateState();
+  const installInfo = useMemo(
+    () => checkResult?.install ?? detectInstallMethod(),
+    [checkResult?.install],
+  );
+  const cachedState = useMemo(() => checkResult?.state ?? readUpdateState(), [checkResult?.state]);
   const effectiveLatest = checkResult?.latestVersion ?? cachedState.latestVersion;
   const updateAvailable = effectiveLatest ? isNewerVersion(effectiveLatest, currentVersion) : false;
   const plan = planUpdateExecution(installInfo, {

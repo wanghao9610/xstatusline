@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import React, { useState } from 'react';
 import { render } from 'ink-testing-library';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,6 +8,7 @@ import { ColorMenu } from '../../src/tui/components/ColorMenu.js';
 import { HarnessOverridesMenu } from '../../src/tui/components/HarnessOverridesMenu.js';
 import { ItemsEditor } from '../../src/tui/components/ItemsEditor.js';
 import { PowerlineSetup } from '../../src/tui/components/PowerlineSetup.js';
+import { UpdateModal } from '../../src/tui/components/UpdateModal.js';
 import { WidgetConfigModal } from '../../src/tui/components/WidgetConfigModal.js';
 import { InputLockProvider, useSafeInput } from '../../src/tui/hooks/useSafeInput.js';
 import {
@@ -994,5 +996,129 @@ describe('PowerlineSetup & HarnessOverridesMenu (ink-testing-library)', () => {
     expect(latestConfig.lines[0][2].excludeFromAutoAlign).toBe(true);
 
     unmount();
+  });
+
+  it('preserves dim alongside fg/bg/bold when cycling widget type with Left/Right arrows', async () => {
+    const base = createDefaultConfig();
+    const initialConfig: StatuslineConfig = {
+      ...base,
+      lines: [
+        [
+          {
+            id: '1',
+            type: 'model',
+            fg: '#89b4fa',
+            bg: '#1e1e2e',
+            bold: true,
+            dim: true,
+          },
+        ],
+      ],
+    };
+    let latestConfig = initialConfig;
+
+    function Harness() {
+      const [cfg, setCfg] = useState<StatuslineConfig>(() => structuredClone(initialConfig));
+      return (
+        <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+          <ItemsEditor
+            config={cfg}
+            scope="global"
+            lineIndex={0}
+            width={100}
+            onChangeConfig={(next) => {
+              latestConfig = next;
+              setCfg(next);
+            }}
+            onBack={() => {}}
+          />
+        </InputLockProvider>
+      );
+    }
+
+    const { stdin, unmount } = render(<Harness />);
+    await tick();
+
+    // Right arrow cycles widget type while preserving fg, bg, bold, and dim
+    stdin.write('\u001B[C');
+    await tick();
+    expect(latestConfig.lines[0][0].type).not.toBe('model');
+    expect(latestConfig.lines[0][0].fg).toBe('#89b4fa');
+    expect(latestConfig.lines[0][0].bg).toBe('#1e1e2e');
+    expect(latestConfig.lines[0][0].bold).toBe(true);
+    expect(latestConfig.lines[0][0].dim).toBe(true);
+
+    unmount();
+  });
+});
+
+describe('Scope Helpers update preservation & UpdateModal memoized probes', () => {
+  it('includes cloned update settings in getEffectiveConfigForScope(config, "global")', () => {
+    const base = createDefaultConfig();
+    const withoutUpdate = getEffectiveConfigForScope(base, 'global');
+    expect(withoutUpdate.update).toBeUndefined();
+
+    const withUpdate: StatuslineConfig = {
+      ...base,
+      update: { mode: 'auto', checkIntervalHours: 12, channel: 'beta' },
+    };
+    const globalEff = getEffectiveConfigForScope(withUpdate, 'global');
+    const claudeEff = getEffectiveConfigForScope(withUpdate, 'claude');
+
+    expect(globalEff.update).toEqual({ mode: 'auto', checkIntervalHours: 12, channel: 'beta' });
+    expect(globalEff.update).toEqual(claudeEff.update);
+    expect(globalEff.update).not.toBe(withUpdate.update);
+  });
+
+  it('memoizes detectInstallMethod() and readUpdateState() across UpdateModal keystroke re-renders', async () => {
+    const lstatSpy = vi.spyOn(fs, 'lstatSync');
+    const existsSpy = vi.spyOn(fs, 'existsSync');
+    let latestConfig = createDefaultConfig();
+
+    try {
+      function Harness() {
+        const [cfg, setCfg] = useState<StatuslineConfig>(() => createDefaultConfig());
+        const [locked, setLocked] = useState(false);
+        return (
+          <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+            <UpdateModal
+              config={cfg}
+              currentVersion="0.2.0"
+              initialCheck={null}
+              width={80}
+              onChangeConfig={(next) => {
+                latestConfig = next;
+                setCfg(next);
+              }}
+              onClose={() => {}}
+            />
+          </InputLockProvider>
+        );
+      }
+
+      const { stdin, unmount } = render(<Harness />);
+      await tick();
+
+      const lstatAfterMount = lstatSpy.mock.calls.length;
+      const existsAfterMount = existsSpy.mock.calls.length;
+      expect(lstatAfterMount).toBeGreaterThanOrEqual(1);
+
+      // Re-render multiple times via mode/interval/channel keystrokes without re-probing disk
+      stdin.write('m');
+      await tick();
+      stdin.write('i');
+      await tick();
+      stdin.write('t');
+      await tick();
+
+      expect(latestConfig.update?.mode).toBe('auto');
+      expect(lstatSpy.mock.calls.length).toBe(lstatAfterMount);
+      expect(existsSpy.mock.calls.length).toBe(existsAfterMount);
+
+      unmount();
+    } finally {
+      lstatSpy.mockRestore();
+      existsSpy.mockRestore();
+    }
   });
 });

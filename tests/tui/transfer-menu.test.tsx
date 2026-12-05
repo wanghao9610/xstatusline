@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
 import { render } from 'ink-testing-library';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ClipboardProvider } from '../../src/commands/clipboard.js';
 import { createDefaultConfig } from '../../src/config/defaults.js';
 import type { StatuslineConfig } from '../../src/config/schema.js';
@@ -1117,5 +1117,56 @@ describe('Security hardening — ImportSecurityModal & TextInputModal', () => {
     expect(stripAnsiCodes(lastFrame() ?? '')).toContain('exceeds maximum length (12 characters)');
 
     unmount();
+  });
+
+  it('invokes stripCustomCommands only once when stripping commands in replace mode', async () => {
+    const cfgWithCmds = makeConfigWithCommands();
+    const shareCode = encodeShareCode(cfgWithCmds);
+    const mockCb = createMockClipboard(shareCode);
+    let importedMeta: TransferImportMeta | undefined;
+    let importedConfig: StatuslineConfig | null = null;
+
+    const { stdin, unmount } = renderWithInputLock(
+      <TransferMenu
+        config={createDefaultConfig()}
+        isDirty={false}
+        width={96}
+        clipboard={mockCb.provider}
+        onImportConfig={(cfg, meta) => {
+          importedConfig = cfg;
+          importedMeta = meta;
+        }}
+        onNotify={() => {}}
+        onBack={() => {}}
+      />,
+    );
+    await tick();
+
+    // Row 5: Import from Clipboard (default importMode is 'replace')
+    for (let i = 0; i < 5; i += 1) {
+      stdin.write('j');
+      await tick(20);
+    }
+    stdin.write('\r');
+    await tick();
+
+    // Spy on structuredClone right before confirming "Strip & Load" in replace mode:
+    // stripCustomCommands calls structuredClone(config) once per invocation.
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      stdin.write('\r');
+      await tick(60);
+
+      expect(importedConfig).not.toBeNull();
+      expect(findCustomCommands(importedConfig!)).toHaveLength(0);
+      expect(importedMeta).toMatchObject({
+        importMode: 'replace',
+        strippedCommandsCount: 3,
+      });
+      expect(cloneSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      cloneSpy.mockRestore();
+      unmount();
+    }
   });
 });
