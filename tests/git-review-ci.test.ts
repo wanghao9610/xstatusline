@@ -4,12 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parsePayload } from '../src/adapters/registry.js';
+import { createDefaultConfig } from '../src/config/defaults.js';
+import { runPipeline } from '../src/core/pipeline.js';
+import { writeCache } from '../src/enrichers/cache.js';
 import {
+  DEFAULT_GIT_TIMEOUT_MS,
   enrichGit,
   probeGitStatus,
+  readGitHeadFallback,
   readGitMtimeFingerprint,
   resolveGitDir,
+  resolveWorkspaceCwd,
 } from '../src/enrichers/git.js';
+import { getIconSet, getTheme } from '../src/render/themes.js';
+import { gitChangesWidget } from '../src/widgets/git.js';
 import {
   enrichReview,
   parseGitHubCiChecks,
@@ -369,6 +377,1021 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     expect(noUpstream?.upstreamOwner).toBeUndefined();
     expect(noUpstream?.upstreamRepo).toBeUndefined();
     expect(noUpstream?.isFork).toBeUndefined();
+  });
+
+  it('uses a realistic default timeout (>= 1500ms), never caches isRepo=false on timeout/maxBuffer, and self-heals poisoned negative caches', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-poison-cache-');
+    const seenTimeouts: number[] = [];
+
+    // 1. Default timeout when omitted must be >= 1500ms (never 200ms)
+    await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args, _cwd, timeoutMs) => {
+        seenTimeouts.push(timeoutMs);
+        if (args.includes('status')) {
+          return '# branch.oid 1234567890abcdef\n# branch.head main\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        return '';
+      },
+    });
+    expect(DEFAULT_GIT_TIMEOUT_MS).toBeGreaterThanOrEqual(1500);
+    expect(seenTimeouts.length).toBeGreaterThanOrEqual(5);
+    for (const t of seenTimeouts) {
+      expect(t).toBe(DEFAULT_GIT_TIMEOUT_MS);
+    }
+
+    // 2. Seed a legacy poisoned `{ isRepo: false, fingerprint }` cache entry on disk (as older 200ms timeouts wrote)
+    const fp = readGitMtimeFingerprint(repoDir)!;
+    const t0 = 1_796_500_000_000;
+    writeCache(
+      'git',
+      path.resolve(repoDir),
+      { isRepo: false, fingerprint: fp },
+      1000 * 365 * 24 * 60 * 60 * 1000,
+      { cacheDir, now: t0 },
+    );
+
+    // Self-heals immediately on read even under cacheTtlSeconds=0 (mtime-only)
+    const healed = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + 100,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return '# branch.oid aabbccdd11223344\n# branch.head main\n# branch.ab +14 -0\n1 .M N... 100644 100644 100644 111 222 app.ts\n';
+        }
+        if (args.includes('diff')) {
+          return '842\t534\tapp.ts\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(healed?.branch).toBe('main');
+    expect(healed?.dirty).toBe(true);
+    expect(healed?.insertions).toBe(842);
+    expect(healed?.deletions).toBe(534);
+    expect(healed?.ahead).toBe(14);
+
+    // 3. Even if git times out in a non-git dir, never negative-cache the transient timeout
+    const plainDir = createTempDir('xsl-git-transient-plain-');
+    let plainAttempts = 0;
+    const timeoutErr = Object.assign(new Error('Command timed out'), {
+      killed: true,
+      signal: 'SIGTERM',
+    });
+    const transientRes = await probeGitStatus(plainDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: t0,
+      execGit: async () => {
+        plainAttempts += 1;
+        throw timeoutErr;
+      },
+    });
+    expect(transientRes).toBeNull();
+    const retryRes = await probeGitStatus(plainDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: t0 + 500,
+      execGit: async () => {
+        plainAttempts += 1;
+        throw new Error('fatal: not a git repository');
+      },
+    });
+    expect(retryRes).toBeNull();
+    // Both attempts ran (timeout did NOT poison negative cache)
+    expect(plainAttempts).toBeGreaterThanOrEqual(10);
+  });
+
+  it('falls back to Tier-2 tracked-only status on timeout/maxBuffer and caps its cache TTL under cacheTtlSeconds=0', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-tier2-cache-');
+    const t0 = 1_796_510_000_000;
+    let fullStatusAttempts = 0;
+    let tier2Attempts = 0;
+    let shouldTimeoutFullStatus = true;
+
+    const execGit = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        if (args.includes('--untracked-files=no')) {
+          tier2Attempts += 1;
+          return [
+            '# branch.oid 1122334455667788',
+            '# branch.head main',
+            '# branch.ab +14 -0',
+            '1 .M N... 100644 100644 100644 111 222 src/main.py',
+          ].join('\n');
+        }
+        fullStatusAttempts += 1;
+        if (shouldTimeoutFullStatus) {
+          throw Object.assign(new Error('stdout maxBuffer length exceeded'), {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+          });
+        }
+        return [
+          '# branch.oid 1122334455667788',
+          '# branch.head main',
+          '# branch.ab +14 -0',
+          '1 .M N... 100644 100644 100644 111 222 src/main.py',
+          '? untracked.py',
+        ].join('\n');
+      }
+      if (args.includes('diff')) {
+        return '842\t534\tsrc/main.py\n';
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${repoDir}\n`;
+      }
+      throw new Error('no remote');
+    };
+
+    const degraded = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0,
+      execGit,
+    });
+    expect(fullStatusAttempts).toBe(1);
+    expect(tier2Attempts).toBe(1);
+    expect(degraded?.branch).toBe('main');
+    expect(degraded?.dirty).toBe(true);
+    expect(degraded?.insertions).toBe(842);
+    expect(degraded?.deletions).toBe(534);
+    expect(degraded?.ahead).toBe(14);
+    expect(degraded?.untracked).toBe(0);
+
+    // Within 2s short cap, serves degraded cache without re-running git
+    const withinShortCap = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + 1_000,
+      execGit,
+    });
+    expect(fullStatusAttempts).toBe(1);
+    expect(withinShortCap?.branch).toBe('main');
+
+    // Past 2s short cap (even with cacheTtlSeconds=0 and unchanged mtimes), retries full probe and recovers untracked!
+    shouldTimeoutFullStatus = false;
+    const recovered = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + 3_000,
+      execGit,
+    });
+    expect(fullStatusAttempts).toBe(2);
+    expect(recovered?.untracked).toBe(1);
+    expect(recovered?.insertions).toBe(842);
+  });
+
+  it('falls back to Tier-3 .git/HEAD + live diff/rev-parse on cold double-timeout and stale positive cache on warm double-timeout', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-tier3-cache-');
+    const gitDir = resolveGitDir(repoDir)!;
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).trim();
+
+    // Direct zero-subprocess HEAD fallback works for loose ref, packed-refs, detached HEAD, and linked worktree
+    expect(readGitHeadFallback(gitDir)).toEqual({ branch: 'main', sha: headSha.slice(0, 7) });
+
+    // Pack refs so loose refs/heads/main is removed and packed-refs resolution is exercised
+    execFileSync('git', ['pack-refs', '--all'], { cwd: repoDir });
+    expect(fs.existsSync(path.join(gitDir, 'refs', 'heads', 'main'))).toBe(false);
+    expect(readGitHeadFallback(gitDir)).toEqual({ branch: 'main', sha: headSha.slice(0, 7) });
+
+    const t0 = 1_796_520_000_000;
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+
+    // 1. Cold start: both full and tracked-only `git status` time out, while `diff` + `rev-parse` succeed
+    const coldFallback = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          throw timeoutErr;
+        }
+        if (args.includes('diff')) {
+          return '842\t534\tREADME.md\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(coldFallback?.branch).toBe('main');
+    expect(coldFallback?.sha).toBe(headSha.slice(0, 7));
+    expect(coldFallback?.dirty).toBe(true);
+    expect(coldFallback?.insertions).toBe(842);
+    expect(coldFallback?.deletions).toBe(534);
+    expect(coldFallback?.repoRoot).toBe(path.resolve(repoDir));
+
+    // 2. Next call succeeds cleanly (proving cold Tier-3 did NOT poison cache) and seeds positive cache
+    const warmOk = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 100,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return `# branch.oid ${headSha}\n# branch.head main\n# branch.ab +14 -0\n1 .M N... 100644 100644 100644 111 222 README.md\n`;
+        }
+        if (args.includes('diff')) {
+          return '100\t20\tREADME.md\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(warmOk?.ahead).toBe(14);
+    expect(warmOk?.insertions).toBe(100);
+
+    // 3. After TTL expires, both status tiers time out -> serves stale positive cache (preserving ahead=14) merged with live diff
+    const staleServed = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 10_000,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          throw timeoutErr;
+        }
+        if (args.includes('diff')) {
+          return '250\t40\tREADME.md\n';
+        }
+        throw timeoutErr;
+      },
+    });
+    expect(staleServed?.branch).toBe('main');
+    expect(staleServed?.ahead).toBe(14);
+    expect(staleServed?.insertions).toBe(250);
+    expect(staleServed?.deletions).toBe(40);
+    expect(staleServed?.dirty).toBe(true);
+
+    // 4. Branch switched on disk + double-timeout -> stale fallback updates branch from .git/HEAD and clears old branch's ahead/behind/diff stats
+    execFileSync('git', ['checkout', '-b', 'feat/switched'], { cwd: repoDir, stdio: 'ignore' });
+    const switchedFallback = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 15_000,
+      execGit: async (args) => {
+        if (args.includes('origin')) {
+          return 'git@github.com:liveorg/liverepo.git\n';
+        }
+        if (args.includes('status')) {
+          throw timeoutErr;
+        }
+        throw timeoutErr;
+      },
+    });
+    expect(switchedFallback?.branch).toBe('feat/switched');
+    expect(switchedFallback?.ahead).toBeUndefined();
+    expect(switchedFallback?.behind).toBeUndefined();
+    expect(switchedFallback?.staged).toBe(0);
+    expect(switchedFallback?.dirty).toBe(false);
+    expect(switchedFallback?.insertions).toBeUndefined();
+    expect(switchedFallback?.deletions).toBeUndefined();
+    // Live remote metadata is merged even on stale-cache fallback
+    expect(switchedFallback?.remoteOwner).toBe('liveorg');
+    expect(switchedFallback?.remoteRepo).toBe('liverepo');
+
+    // 4b. Same-branch commit (SHA changes while branch stays 'main') -> clears pre-commit dirty/ahead/diff stats
+    execFileSync('git', ['checkout', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\ncommitted\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'second commit'], { cwd: repoDir, stdio: 'ignore' });
+    const newHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).trim();
+    const afterCommitFallback = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 20_000,
+      execGit: async () => {
+        throw timeoutErr;
+      },
+    });
+    expect(afterCommitFallback?.branch).toBe('main');
+    expect(afterCommitFallback?.sha).toBe(newHeadSha.slice(0, 7));
+    expect(afterCommitFallback?.dirty).toBe(false);
+    expect(afterCommitFallback?.ahead).toBeUndefined();
+    expect(afterCommitFallback?.insertions).toBeUndefined();
+    expect(afterCommitFallback?.deletions).toBeUndefined();
+
+    // 5. Detached HEAD fallback reads short SHA as branch
+    execFileSync('git', ['checkout', '--detach', headSha], { cwd: repoDir, stdio: 'ignore' });
+    expect(readGitHeadFallback(gitDir)).toEqual({
+      branch: headSha.slice(0, 7),
+      sha: headSha.slice(0, 7),
+    });
+  });
+
+  it('skips unborn-HEAD diff retries when git diff times out on a committed repo, handles fake empty .git dirs, symlinks, and projectDir fallback', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-edge-cache-');
+    const t0 = 1_796_530_000_000;
+    const diffCalls: string[][] = [];
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+
+    const diffTimeoutRes = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0,
+      execGit: async (args) => {
+        if (args.includes('diff')) {
+          diffCalls.push(args);
+          throw timeoutErr;
+        }
+        if (args.includes('status')) {
+          return '# branch.oid 1234567890abcdef\n# branch.head main\n1 .M N... 100644 100644 100644 111 222 README.md\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(diffTimeoutRes?.branch).toBe('main');
+    expect(diffTimeoutRes?.dirty).toBe(true);
+    expect(diffTimeoutRes?.insertions).toBeUndefined();
+    // Must NOT spawn redundant `--cached` / working unborn-HEAD diff retries when HEAD exists and diff timed out
+    expect(diffCalls.length).toBe(1);
+
+    // Fake empty `.git` directory (no HEAD) must return null rather than bogus data
+    const fakeRepo = createTempDir('xsl-git-fake-');
+    fs.mkdirSync(path.join(fakeRepo, '.git'));
+    expect(readGitHeadFallback(path.join(fakeRepo, '.git'))).toBeNull();
+    expect(await probeGitStatus(fakeRepo, { cacheDir, cacheTtlMs: 0 })).toBeNull();
+
+    // Symlinked subdirectory resolves `.git` via realpathSync fallback
+    const nested = path.join(repoDir, 'nested', 'dir');
+    fs.mkdirSync(nested, { recursive: true });
+    const linkParent = createTempDir('xsl-git-link-');
+    const symlinkPath = path.join(linkParent, 'linked-sub');
+    fs.symlinkSync(nested, symlinkPath);
+    expect(resolveGitDir(symlinkPath)).toBe(path.join(fs.realpathSync(repoDir), '.git'));
+
+    // `enrichGit` falls back to `projectDir` when `cwd` is empty/whitespace/deleted and replaces whitespace-only native branch
+    const baseCtx = parsePayload({ cwd: '' }, { harness: 'claude' });
+    const ctxWithProjectDir = {
+      ...baseCtx,
+      workspace: { cwd: '   ', projectDir: repoDir },
+      vcs: { type: 'git' as const, branch: '   ' },
+    };
+    const enriched = await enrichGit(ctxWithProjectDir, { cacheDir, cacheTtlMs: 0 });
+    expect(enriched.vcs?.branch).toBe('main');
+    expect(enriched.workspace.repoRoot).toBe(fs.realpathSync(repoDir));
+
+    // `resolveWorkspaceCwd` skips deleted cwd when projectDir exists, and keeps mocked paths when none exist
+    expect(
+      resolveWorkspaceCwd({
+        cwd: path.join(repoDir, 'does-not-exist-subdir'),
+        projectDir: repoDir,
+      }),
+    ).toBe(repoDir);
+    expect(resolveWorkspaceCwd({ cwd: '/mocked/nonexistent/repo' })).toBe(
+      '/mocked/nonexistent/repo',
+    );
+  });
+
+  it('passes safe git flags, tracks packed-refs mtime, handles dubious ownership / submodules / renamed worktrees / AGY dirty=false Tier-3', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-hardening-cache-');
+    const seenArgs: string[][] = [];
+
+    // 1. Safe flags: `--untracked-files=normal` on status and `--no-ext-diff --no-textconv` on diff
+    await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args) => {
+        seenArgs.push(args);
+        if (args.includes('status')) {
+          return '# branch.oid 1234567890abcdef\n# branch.head main\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        return '';
+      },
+    });
+    const statusArgs = seenArgs.find((a) => a.includes('status'));
+    const diffArgs = seenArgs.find((a) => a.includes('diff'));
+    expect(statusArgs).toContain('--untracked-files=normal');
+    expect(diffArgs).toContain('--no-ext-diff');
+    expect(diffArgs).toContain('--no-textconv');
+
+    // 2. Dubious ownership (exit 128, non-timeout) falls back to `.git/HEAD` without caching isRepo=false
+    const dubiousErr = Object.assign(new Error('fatal: detected dubious ownership in repository'), {
+      code: 128,
+      stderr: 'fatal: detected dubious ownership in repository',
+    });
+    const dubiousRes = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      execGit: async () => {
+        throw dubiousErr;
+      },
+    });
+    expect(dubiousRes?.branch).toBe('main');
+    expect(dubiousRes?.repoRoot).toBe(path.resolve(repoDir));
+
+    // 3. Packed-refs mtime invalidation under cacheTtlSeconds=0
+    execFileSync('git', ['pack-refs', '--all'], { cwd: repoDir });
+    const gitDir = resolveGitDir(repoDir)!;
+    const packedPath = path.join(gitDir, 'packed-refs');
+    expect(fs.existsSync(packedPath)).toBe(true);
+    const fpBefore = readGitMtimeFingerprint(repoDir);
+    expect(fpBefore?.refMtimeMs).not.toBeNull();
+    bumpMtime(packedPath, 10);
+    const fpAfter = readGitMtimeFingerprint(repoDir);
+    expect(fpAfter?.refMtimeMs).not.toBe(fpBefore?.refMtimeMs);
+
+    // 4. Renamed linked worktree & submodule resolve exact repoRoot and worktree on Tier-3 fallback
+    const wtParent = createTempDir('xsl-git-renamed-wt-');
+    const origWtDir = path.join(wtParent, 'orig-wt');
+    const renamedWtDir = path.join(wtParent, 'renamed-wt');
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-renamed-branch', origWtDir], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['worktree', 'move', origWtDir, renamedWtDir], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+    const renamedWtFallback = await probeGitStatus(renamedWtDir, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async () => {
+        throw timeoutErr;
+      },
+    });
+    expect(renamedWtFallback?.branch).toBe('wt-renamed-branch');
+    expect(renamedWtFallback?.worktree).toBe('renamed-wt');
+    expect(renamedWtFallback?.repoRoot).toBe(path.resolve(renamedWtDir));
+
+    // Submodule (.git file pointing to modules dir without commondir) -> repoRoot set, worktree omitted
+    const subParent = createTempDir('xsl-git-submod-');
+    const subGitDir = path.join(subParent, 'modules', 'sub-a');
+    const subWorkDir = path.join(subParent, 'sub-a');
+    fs.mkdirSync(subGitDir, { recursive: true });
+    fs.mkdirSync(subWorkDir, { recursive: true });
+    fs.writeFileSync(path.join(subGitDir, 'HEAD'), 'ref: refs/heads/sub-main\n', 'utf8');
+    fs.writeFileSync(path.join(subWorkDir, '.git'), 'gitdir: ../modules/sub-a\n', 'utf8');
+    const subFallback = await probeGitStatus(subWorkDir, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async () => {
+        throw timeoutErr;
+      },
+    });
+    expect(subFallback?.branch).toBe('sub-main');
+    expect(subFallback?.worktree).toBeUndefined();
+    expect(subFallback?.repoRoot).toBe(path.resolve(subWorkDir));
+
+    // 5. AGY native `dirty: false` + Tier-3 live `insertions > 0` still renders `*+42` in git-changes widget
+    const agyCtx = parsePayload(
+      {
+        product: 'antigravity-cli',
+        cwd: repoDir,
+        vcs: { type: 'git', branch: 'main', dirty: false },
+      },
+      { harness: 'agy' },
+    );
+    const agyTier3 = await enrichGit(agyCtx, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args) => {
+        if (args.includes('diff')) {
+          return '42\t7\tREADME.md\n';
+        }
+        throw timeoutErr;
+      },
+    });
+    const cfg = createDefaultConfig();
+    const seg = await gitChangesWidget.render(
+      { id: 'gc', type: 'git-changes', showDiffStat: true },
+      {
+        status: agyTier3,
+        config: { ...cfg, activeHarness: 'agy' },
+        theme: getTheme('default'),
+        icons: getIconSet('none'),
+        now: Date.now(),
+      },
+    );
+    expect(seg?.text).toBe('*+42 -7');
+  });
+
+  it('supports softTimeoutMs non-blocking fallback, in-flight deduplication, background cache warming, and daemon Tier-3 cooldown', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-soft-cache-');
+
+    let releaseSlowStatus!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlowStatus = resolve;
+    });
+    let statusInvocations = 0;
+    let seenBackgroundTimeoutMs = 0;
+
+    const slowExecGit = async (
+      args: string[],
+      _cwd: string,
+      timeoutMs: number,
+    ): Promise<string> => {
+      if (args.includes('status')) {
+        statusInvocations += 1;
+        seenBackgroundTimeoutMs = timeoutMs;
+        await slowGate;
+        return '# branch.oid 1122334455667788\n# branch.head main\n# branch.ab +5 -0\n1 .M N... 100644 100644 100644 111 222 README.md\n';
+      }
+      if (args.includes('diff')) {
+        return '42\t3\tREADME.md\n';
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${repoDir}\n`;
+      }
+      throw new Error('no remote');
+    };
+
+    // Poll #1 hits softTimeoutMs -> returns `.git/HEAD` + already-completed fast live `diff` immediately without blocking
+    const poll1 = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      softTimeoutMs: 30,
+      execGit: slowExecGit,
+    });
+    expect(poll1?.branch).toBe('main');
+    expect(poll1?.dirty).toBe(true);
+    expect(poll1?.insertions).toBe(42);
+    expect(poll1?.deletions).toBe(3);
+    expect(poll1?.ahead).toBeUndefined();
+    expect(statusInvocations).toBe(1);
+    // Background probes under softTimeoutMs get a generous default timeout (> DEFAULT_GIT_TIMEOUT_MS)
+    expect(seenBackgroundTimeoutMs).toBeGreaterThan(DEFAULT_GIT_TIMEOUT_MS);
+
+    // Poll #2 while Poll #1 is still in flight -> deduplicates (NO second status invocation!)
+    const poll2 = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      softTimeoutMs: 20,
+      execGit: slowExecGit,
+    });
+    expect(poll2?.branch).toBe('main');
+    expect(poll2?.insertions).toBe(42);
+    expect(statusInvocations).toBe(1);
+
+    // Release slow status -> background probe finishes and populates disk cache
+    releaseSlowStatus();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Poll #3 hits fresh disk cache immediately with full git diff/ahead stats
+    const poll3 = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      softTimeoutMs: 30,
+      execGit: slowExecGit,
+    });
+    expect(poll3?.branch).toBe('main');
+    expect(poll3?.dirty).toBe(true);
+    expect(poll3?.insertions).toBe(42);
+    expect(poll3?.ahead).toBe(5);
+    expect(statusInvocations).toBe(1);
+
+    // Out-of-order softTimeoutMs probes: when HEAD changes mid-probe and the newer probe finishes
+    // first, the older slow probe must NOT overwrite the fresher disk cache entry.
+    const oooRepoDir = initGitRepo('branch-old');
+    const oooCacheDir = createTempDir('xsl-git-soft-ooo-cache-');
+    const oooGitDir = resolveGitDir(oooRepoDir)!;
+    let releaseOldProbe!: () => void;
+    const oldProbeGate = new Promise<void>((resolve) => {
+      releaseOldProbe = resolve;
+    });
+    let oooStatusCalls = 0;
+    const oooExec = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        oooStatusCalls += 1;
+        if (oooStatusCalls === 1) {
+          await oldProbeGate;
+          return '# branch.oid 1111111111111111\n# branch.head branch-old\n';
+        }
+        return '# branch.oid 2222222222222222\n# branch.head branch-new\n# branch.ab +3 -0\n';
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${oooRepoDir}\n`;
+      }
+      throw new Error('no remote');
+    };
+
+    const oldPoll = await probeGitStatus(oooRepoDir, {
+      cacheDir: oooCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 25,
+      execGit: oooExec,
+    });
+    expect(oldPoll?.branch).toBe('branch-old');
+
+    // Switch branch -> fingerprint changes -> new fast probe finishes and writes fresh disk cache
+    execFileSync('git', ['checkout', '-b', 'branch-new'], { cwd: oooRepoDir, stdio: 'ignore' });
+    bumpMtime(path.join(oooGitDir, 'HEAD'), 5);
+    const newPoll = await probeGitStatus(oooRepoDir, {
+      cacheDir: oooCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 200,
+      execGit: oooExec,
+    });
+    expect(newPoll?.branch).toBe('branch-new');
+    expect(newPoll?.ahead).toBe(3);
+
+    // Now let the older slow probe complete; disk cache must still serve branch-new with zero extra git calls
+    releaseOldProbe();
+    await new Promise((r) => setTimeout(r, 30));
+    const afterOldComplete = await probeGitStatus(oooRepoDir, {
+      cacheDir: oooCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 200,
+      execGit: async () => {
+        throw new Error('cache should remain intact for branch-new');
+      },
+    });
+    expect(afterOldComplete?.branch).toBe('branch-new');
+    expect(afterOldComplete?.ahead).toBe(3);
+
+    // Double-timeout repo under softTimeoutMs caches Tier-3 result in daemon fallback cache (avoiding repeated 2.3s stalls)
+    const doubleTimeoutCacheDir = createTempDir('xsl-git-soft-tier3-cache-');
+    let doubleTimeoutCalls = 0;
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+    const doubleTimeoutExec = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        doubleTimeoutCalls += 1;
+        throw timeoutErr;
+      }
+      if (args.includes('diff')) {
+        return '19\t4\tREADME.md\n';
+      }
+      throw timeoutErr;
+    };
+
+    const firstTier3 = await probeGitStatus(repoDir, {
+      cacheDir: doubleTimeoutCacheDir,
+      cacheTtlSeconds: 2,
+      softTimeoutMs: 200,
+      execGit: doubleTimeoutExec,
+    });
+    expect(firstTier3?.branch).toBe('main');
+    expect(firstTier3?.insertions).toBe(19);
+    const callsAfterFirst = doubleTimeoutCalls;
+    expect(callsAfterFirst).toBe(2); // Tier 1 + Tier 2
+
+    // Wait one microtask for `.then` handler to populate daemonFallbackCache
+    await new Promise((r) => setTimeout(r, 15));
+
+    const secondTier3 = await probeGitStatus(repoDir, {
+      cacheDir: doubleTimeoutCacheDir,
+      cacheTtlSeconds: 2,
+      softTimeoutMs: 200,
+      execGit: doubleTimeoutExec,
+    });
+    expect(secondTier3?.branch).toBe('main');
+    expect(secondTier3?.insertions).toBe(19);
+    // Served from in-memory daemon fallback cache without spawning more doomed git processes!
+    expect(doubleTimeoutCalls).toBe(callsAfterFirst);
+  });
+
+  it('guards mid-probe stale cache overwrites, latestSoftProbeSeq eviction, bypassCache isolation, unborn->commit transitions, non-positive timeoutMs, and XDG softKey scoping', async () => {
+    // 1. One-shot CLI (no softTimeoutMs) mid-probe HEAD switch must NOT overwrite a fresher disk cache
+    const cliRepo = initGitRepo('branch-a');
+    const cliCacheDir = createTempDir('xsl-git-cli-ooo-cache-');
+    const cliGitDir = resolveGitDir(cliRepo)!;
+    let releaseCliOld!: () => void;
+    const cliOldGate = new Promise<void>((resolve) => {
+      releaseCliOld = resolve;
+    });
+    const slowCliProbe = probeGitStatus(cliRepo, {
+      cacheDir: cliCacheDir,
+      cacheTtlSeconds: 60,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          await cliOldGate;
+          return '# branch.oid 1111111111111111\n# branch.head branch-a\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${cliRepo}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    execFileSync('git', ['checkout', '-b', 'branch-b'], { cwd: cliRepo, stdio: 'ignore' });
+    bumpMtime(path.join(cliGitDir, 'HEAD'), 5);
+    const fastCliProbe = await probeGitStatus(cliRepo, {
+      cacheDir: cliCacheDir,
+      cacheTtlSeconds: 60,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return '# branch.oid 2222222222222222\n# branch.head branch-b\n# branch.ab +4 -0\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${cliRepo}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(fastCliProbe?.branch).toBe('branch-b');
+    releaseCliOld();
+    await slowCliProbe;
+    const cliCached = await probeGitStatus(cliRepo, {
+      cacheDir: cliCacheDir,
+      cacheTtlSeconds: 60,
+      execGit: async () => {
+        throw new Error('stale one-shot probe must not overwrite branch-b disk cache');
+      },
+    });
+    expect(cliCached?.branch).toBe('branch-b');
+    expect(cliCached?.ahead).toBe(4);
+
+    // 2. Evicting > 64 entries from latestSoftProbeSeq must NOT let an older soft probe overwrite fresh cache
+    const evictRepo = initGitRepo('evict-old');
+    const evictCacheDir = createTempDir('xsl-git-evict-cache-');
+    const evictGitDir = resolveGitDir(evictRepo)!;
+    let releaseEvictOld!: () => void;
+    const evictOldGate = new Promise<void>((resolve) => {
+      releaseEvictOld = resolve;
+    });
+    await probeGitStatus(evictRepo, {
+      cacheDir: evictCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 20,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          await evictOldGate;
+          return '# branch.oid 1111111111111111\n# branch.head evict-old\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${evictRepo}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    execFileSync('git', ['checkout', '-b', 'evict-new'], { cwd: evictRepo, stdio: 'ignore' });
+    bumpMtime(path.join(evictGitDir, 'HEAD'), 5);
+    await probeGitStatus(evictRepo, {
+      cacheDir: evictCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 200,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return '# branch.oid 2222222222222222\n# branch.head evict-new\n';
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${evictRepo}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    const dummyBase = createTempDir('xsl-git-evict-dummies-');
+    for (let i = 0; i < 66; i += 1) {
+      await probeGitStatus(path.join(dummyBase, `repo-${i}`), {
+        cacheDir: evictCacheDir,
+        cacheTtlSeconds: 60,
+        softTimeoutMs: 50,
+        execGit: async () => {
+          throw new Error('fatal: not a git repository');
+        },
+      });
+    }
+    releaseEvictOld();
+    await new Promise((r) => setTimeout(r, 30));
+    const afterEvict = await probeGitStatus(evictRepo, {
+      cacheDir: evictCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 200,
+      execGit: async () => {
+        throw new Error('evicted stale probe must not overwrite evict-new cache');
+      },
+    });
+    expect(afterEvict?.branch).toBe('evict-new');
+
+    // 3. bypassCache=true (`cacheTtlMs: 0`) under softTimeoutMs must NOT suppress warming for caching callers
+    const bypassRepo = initGitRepo('main');
+    const bypassCacheDir = createTempDir('xsl-git-bypass-cache-');
+    let releaseBypass!: () => void;
+    const bypassGate = new Promise<void>((resolve) => {
+      releaseBypass = resolve;
+    });
+    const sharedExec = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        await bypassGate;
+        return '# branch.oid 1111111111111111\n# branch.head main\n# branch.ab +2 -0\n';
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${bypassRepo}\n`;
+      }
+      throw new Error('no remote');
+    };
+    await probeGitStatus(bypassRepo, {
+      cacheDir: bypassCacheDir,
+      cacheTtlMs: 0,
+      softTimeoutMs: 20,
+      execGit: sharedExec,
+    });
+    await probeGitStatus(bypassRepo, {
+      cacheDir: bypassCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 20,
+      execGit: sharedExec,
+    });
+    releaseBypass();
+    await new Promise((r) => setTimeout(r, 30));
+    const warmedAfterBypass = await probeGitStatus(bypassRepo, {
+      cacheDir: bypassCacheDir,
+      cacheTtlSeconds: 60,
+      softTimeoutMs: 200,
+      execGit: async () => {
+        throw new Error('caching caller should have populated disk cache');
+      },
+    });
+    expect(warmedAfterBypass?.ahead).toBe(2);
+
+    // 4. Unborn HEAD -> initial commit transition clears pre-commit dirty/staged/diff on stale fallback
+    const unbornRepo = createTempDir('xsl-git-unborn-commit-');
+    const unbornCacheDir = createTempDir('xsl-git-unborn-cache-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unbornRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: unbornRepo });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: unbornRepo });
+    fs.writeFileSync(path.join(unbornRepo, 'first.txt'), 'line1\nline2\n', 'utf8');
+    execFileSync('git', ['add', 'first.txt'], { cwd: unbornRepo });
+    const t0 = 1_796_600_000_000;
+    const unbornInitial = await probeGitStatus(unbornRepo, {
+      cacheDir: unbornCacheDir,
+      cacheTtlSeconds: 2,
+      now: t0,
+    });
+    expect(unbornInitial?.sha).toBeUndefined();
+    expect(unbornInitial?.dirty).toBe(true);
+    expect(unbornInitial?.staged).toBe(1);
+    expect(unbornInitial?.insertions).toBe(2);
+
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd: unbornRepo, stdio: 'ignore' });
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+    const afterInitialCommit = await probeGitStatus(unbornRepo, {
+      cacheDir: unbornCacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 10_000,
+      execGit: async () => {
+        throw timeoutErr;
+      },
+    });
+    expect(afterInitialCommit?.branch).toBe('main');
+    expect(afterInitialCommit?.sha).toBeTruthy();
+    expect(afterInitialCommit?.dirty).toBe(false);
+    expect(afterInitialCommit?.staged).toBe(0);
+    expect(afterInitialCommit?.insertions).toBeUndefined();
+
+    // 5. Non-positive / NaN timeoutMs falls back safely, and explicit small timeoutMs < softTimeoutMs caps both tiers
+    const seenZeroTimeouts: number[] = [];
+    await probeGitStatus(cliRepo, {
+      cacheTtlMs: 0,
+      timeoutMs: 0,
+      execGit: async (args, _cwd, t) => {
+        seenZeroTimeouts.push(t);
+        if (args.includes('status'))
+          return '# branch.oid 2222222222222222\n# branch.head branch-b\n';
+        if (args.includes('rev-parse')) return `.git\n.git\n${cliRepo}\n`;
+        throw new Error('no remote');
+      },
+    });
+    expect(seenZeroTimeouts.every((t) => t === DEFAULT_GIT_TIMEOUT_MS)).toBe(true);
+
+    const seenSmallStatusTimeouts: number[] = [];
+    const smallTimeoutCacheDir = createTempDir('xsl-git-small-timeout-');
+    await probeGitStatus(cliRepo, {
+      cacheDir: smallTimeoutCacheDir,
+      cacheTtlSeconds: 2,
+      timeoutMs: 200,
+      softTimeoutMs: 500,
+      execGit: async (args, _cwd, t) => {
+        if (args.includes('status')) {
+          seenSmallStatusTimeouts.push(t);
+          throw timeoutErr;
+        }
+        throw timeoutErr;
+      },
+    });
+    expect(seenSmallStatusTimeouts).toEqual([200, 200]);
+
+    // 6. Omitted options.cacheDir scopes softKey by effective XDG_CACHE_HOME
+    const xdgRepo = initGitRepo('main');
+    const xdg1 = createTempDir('xsl-git-xdg1-');
+    const xdg2 = createTempDir('xsl-git-xdg2-');
+    const prevXdg = process.env.XDG_CACHE_HOME;
+    try {
+      process.env.XDG_CACHE_HOME = xdg1;
+      await probeGitStatus(xdgRepo, {
+        cacheTtlSeconds: 60,
+        softTimeoutMs: 200,
+        execGit: async (args) => {
+          if (args.includes('diff')) return '77\t0\tREADME.md\n';
+          throw timeoutErr;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      process.env.XDG_CACHE_HOME = xdg2;
+      const xdg2Res = await probeGitStatus(xdgRepo, {
+        cacheTtlSeconds: 60,
+        softTimeoutMs: 200,
+        execGit: async (args) => {
+          if (args.includes('status')) {
+            return '# branch.oid 1111111111111111\n# branch.head main\n';
+          }
+          if (args.includes('diff')) return '3\t1\tREADME.md\n';
+          if (args.includes('rev-parse')) return `.git\n.git\n${xdgRepo}\n`;
+          throw new Error('no remote');
+        },
+      });
+      expect(xdg2Res?.insertions).toBe(3);
+      expect(xdg2Res?.deletions).toBe(1);
+    } finally {
+      if (prevXdg === undefined) {
+        delete process.env.XDG_CACHE_HOME;
+      } else {
+        process.env.XDG_CACHE_HOME = prevXdg;
+      }
+    }
+  });
+
+  it('renders git-branch and git-changes consistently across Claude, AGY, Grok, and Codex pipelines on a dirty repo', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-multi-harness-cache-');
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'hello\nline2\nline3\n', 'utf8');
+
+    const cfg = createDefaultConfig();
+    cfg.lines = [
+      [
+        { id: '1', type: 'cwd', format: 'basename' },
+        { id: '2', type: 'git-branch', merge: 'merge' },
+        { id: '3', type: 'git-worktree' },
+        { id: '4', type: 'git-changes', showAheadBehind: true, showDiffStat: true },
+      ],
+    ];
+
+    const payloads = [
+      {
+        harness: 'claude' as const,
+        payload: {
+          cwd: repoDir,
+          output_style: { name: 'default' },
+          workspace: { current_dir: repoDir, project_dir: repoDir },
+        },
+      },
+      {
+        harness: 'agy' as const,
+        payload: {
+          product: 'antigravity-cli',
+          cwd: repoDir,
+          workspace: { current_dir: repoDir, project_dir: repoDir },
+        },
+      },
+      {
+        harness: 'grok' as const,
+        payload: {
+          schema_version: 1,
+          cwd: repoDir,
+          workspace: { current_dir: repoDir },
+        },
+      },
+      {
+        harness: 'codex' as const,
+        payload: {
+          app: { cli_version: '0.173.0' },
+          thread: { id: 'thr_git_1', workspace: { cwd: repoDir } },
+        },
+      },
+    ];
+
+    for (const { harness, payload } of payloads) {
+      const res = await runPipeline(payload, {
+        harness,
+        config: cfg,
+        cacheDir,
+        terminalWidth: 120,
+      });
+      expect(res.status.vcs?.branch, `${harness} branch`).toBe('main');
+      expect(res.status.vcs?.dirty, `${harness} dirty`).toBe(true);
+      expect(res.status.vcs?.insertions, `${harness} insertions`).toBe(2);
+      expect(res.plain, `${harness} plain`).toContain('main');
+      expect(res.plain, `${harness} plain diff`).toContain('*+2');
+    }
   });
 });
 

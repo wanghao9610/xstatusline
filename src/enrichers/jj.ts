@@ -4,6 +4,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { NormalizedStatusContext } from '../core/types.js';
 import { readCache, writeCache } from './cache.js';
+import { resolveWorkspaceCwd } from './git.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -409,7 +410,7 @@ export async function enrichJj(
   options?: JjEnrichOptions,
 ): Promise<NormalizedStatusContext> {
   try {
-    const cwd = status.workspace.cwd;
+    const cwd = resolveWorkspaceCwd(status.workspace);
     if (!cwd) {
       return status;
     }

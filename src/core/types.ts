@@ -431,6 +431,12 @@ export interface RenderPipelineOptions {
   codexSessionState?: CodexSessionStateInfo;
   /** Optional configuration load warnings surfaced by the renderer (e.g. corrupt config badge). */
   configWarnings?: string[];
+  /**
+   * Optional soft timeout (ms) for git probing in long-lived daemons (e.g. Codex MCP).
+   * When a cold/expired git probe exceeds this budget, the pipeline returns stale cache or
+   * `.git/HEAD` fallback immediately while the full git probe finishes in the background.
+   */
+  gitSoftTimeoutMs?: number;
   /** Whether `custom-command` widgets may execute shell commands (defaults to `true`). */
   allowCustomCommands?: boolean;
 }

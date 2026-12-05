@@ -154,7 +154,13 @@ export const gitChangesWidget: WidgetDefinition = {
     const insertions = vcs.insertions ?? 0;
     const deletions = vcs.deletions ?? 0;
     const isDirty = Boolean(
-      vcs.dirty || staged > 0 || unstaged > 0 || untracked > 0 || conflicts > 0,
+      vcs.dirty ||
+      staged > 0 ||
+      unstaged > 0 ||
+      untracked > 0 ||
+      conflicts > 0 ||
+      insertions > 0 ||
+      deletions > 0,
     );
 
     const part = widgetConfig.part ?? 'all';

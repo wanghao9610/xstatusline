@@ -13,7 +13,7 @@ import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
 import { enrichClaudeSettings, readClaudeLocalAccountEmail } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
 import { CLAUDE_USAGE_IDLE_REFRESH_MS, enrichClaudeUsage } from '../enrichers/claude-usage.js';
-import { enrichGit } from '../enrichers/git.js';
+import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
@@ -251,9 +251,9 @@ function shouldEnrichClaudeUsage(
 
 async function enrichVcs(
   status: NormalizedStatusContext,
-  options: { now: number; cacheDir?: string; cacheTtlSeconds?: number },
+  options: { now?: number; cacheDir?: string; cacheTtlSeconds?: number; gitSoftTimeoutMs?: number },
 ): Promise<NormalizedStatusContext> {
-  const cwd = status.workspace.cwd;
+  const cwd = resolveWorkspaceCwd(status.workspace);
   const isJjRepo = status.vcs?.type === 'jj' || Boolean(cwd && detectJjRoot(cwd));
   if (isJjRepo) {
     const jjEnriched = await enrichJj(status, options);
@@ -261,7 +261,12 @@ async function enrichVcs(
       return jjEnriched;
     }
   }
-  return enrichGit(status, options);
+  return enrichGit(status, {
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    cacheDir: options.cacheDir,
+    cacheTtlSeconds: options.cacheTtlSeconds,
+    ...(options.gitSoftTimeoutMs !== undefined ? { softTimeoutMs: options.gitSoftTimeoutMs } : {}),
+  });
 }
 
 async function renderFromContext(
@@ -439,9 +444,12 @@ export async function runPipeline(
       await Promise.allSettled([
         needVcs
           ? enrichVcs(status, {
-              now,
+              ...(options?.now !== undefined ? { now: options.now } : {}),
               cacheDir: effectiveCacheDir,
               cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
+              ...(options?.gitSoftTimeoutMs !== undefined
+                ? { gitSoftTimeoutMs: options.gitSoftTimeoutMs }
+                : {}),
             })
           : Promise.resolve(status),
         enrichTranscript(status, {

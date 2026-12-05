@@ -9,6 +9,14 @@ export interface CacheOptions {
   now?: number;
 }
 
+export interface ReadCacheEntryOptions extends CacheOptions {
+  /**
+   * When `true`, return an expired entry as long as its age does not exceed `ttlMs`
+   * (ignoring `entry.expiresAt`). Useful for stale-while-revalidate and timeout fallbacks.
+   */
+  allowExpired?: boolean;
+}
+
 export interface CacheEntry<T> {
   createdAt: number;
   expiresAt: number;
@@ -125,6 +133,7 @@ function readCacheEntryFromDir<T>(
   ttlMs: number,
   now: number,
   requirePrivateMode: boolean,
+  allowExpired: boolean = false,
 ): CacheEntry<T> | null {
   if (!isSecureCacheDir(dir, { requirePrivateMode })) {
     return null;
@@ -146,7 +155,7 @@ function readCacheEntryFromDir<T>(
     ) {
       return null;
     }
-    if (now > parsed.expiresAt || now - parsed.createdAt > ttlMs) {
+    if ((!allowExpired && now > parsed.expiresAt) || now - parsed.createdAt > ttlMs) {
       return null;
     }
     return {
@@ -166,26 +175,43 @@ export function readCacheEntry<T>(
   namespace: string,
   key: string,
   ttlMs: number,
-  options?: CacheOptions,
+  options?: ReadCacheEntryOptions,
 ): CacheEntry<T> | null {
   if (ttlMs <= 0) {
     return null;
   }
   const now = options?.now ?? Date.now();
+  const allowExpired = options?.allowExpired === true;
 
   if (options?.cacheDir) {
-    return readCacheEntryFromDir<T>(options.cacheDir, namespace, key, ttlMs, now, false);
+    return readCacheEntryFromDir<T>(
+      options.cacheDir,
+      namespace,
+      key,
+      ttlMs,
+      now,
+      false,
+      allowExpired,
+    );
   }
 
   const primary = getDefaultCacheDir();
-  const fromPrimary = readCacheEntryFromDir<T>(primary, namespace, key, ttlMs, now, false);
+  const fromPrimary = readCacheEntryFromDir<T>(
+    primary,
+    namespace,
+    key,
+    ttlMs,
+    now,
+    false,
+    allowExpired,
+  );
   if (fromPrimary !== null) {
     return fromPrimary;
   }
 
   const fallback = getTempFallbackCacheDir();
   if (fallback !== primary) {
-    return readCacheEntryFromDir<T>(fallback, namespace, key, ttlMs, now, true);
+    return readCacheEntryFromDir<T>(fallback, namespace, key, ttlMs, now, true, allowExpired);
   }
   return null;
 }
