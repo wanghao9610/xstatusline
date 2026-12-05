@@ -1,8 +1,10 @@
+import { execFileSync, spawn } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createCodexMcpRenderFn } from '../src/commands/mcp-cmd.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
@@ -912,6 +914,421 @@ describe('createCodexWidthTracker & parsers', () => {
       expect(wideTree).not.toBeNull();
       expect(measureCodexUiTreeWidth(wideTree)).toBeGreaterThan(90);
       expect(measureCodexUiTreeWidth(wideTree)).toBeLessThanOrEqual(155);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps Codex MCP responsive under 700ms on slow git repos, showing branch on Poll #1 and full diff stats once background probe warms cache', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-slow-git-'));
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      const cacheDir = path.join(tmpDir, 'cache');
+      const cfgPath = path.join(tmpDir, 'settings.json');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+      fs.writeFileSync(path.join(repoDir, 'app.ts'), 'line1\n', 'utf8');
+      execFileSync('git', ['add', 'app.ts'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repoDir, 'app.ts'), 'line1\nline2\nline3\n', 'utf8');
+
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'cwd', format: 'basename' },
+            { id: '3', type: 'git-branch' },
+            { id: '4', type: 'git-changes', showDiffStat: true },
+          ],
+        ],
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+      const codexState = {
+        app: { cli_version: '0.173.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_slow_git',
+          model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+          workspace: { cwd: repoDir },
+        },
+      };
+
+      // 1. Direct in-process renderFn + handler renders git branch & diff stats cleanly
+      const renderFn = createCodexMcpRenderFn({
+        configPath: cfgPath,
+        cacheDir,
+        skipWidthProbe: true,
+      });
+      const handler = createCodexMcpHandler(renderFn, { renderTimeoutMs: 700 });
+      const fastRes = await handler({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: codexState },
+        },
+      });
+      const fastText = (fastRes?.result as { contents: Array<{ text: string }> }).contents[0].text;
+      expect(fastText).not.toBe('null');
+      expect(fastText).toContain('main');
+      expect(fastText).toContain('*+2');
+
+      // 2. End-to-end slow git status + diff (> 700ms Codex render timeout) via isolated child MCP server on POSIX
+      const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+      const distCli = path.join(rootDir, 'dist', 'cli.js');
+      if (process.platform !== 'win32' && fs.existsSync(distCli)) {
+        const binDir = path.join(tmpDir, 'bin');
+        const slowCacheDir = path.join(tmpDir, 'slow-cache');
+        const statusCountFile = path.join(tmpDir, 'status-count.log');
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.mkdirSync(slowCacheDir, { recursive: true });
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const fakeGitPath = path.join(binDir, 'git');
+        fs.writeFileSync(
+          fakeGitPath,
+          [
+            '#!/bin/sh',
+            'for arg in "$@"; do',
+            '  if [ "$arg" = "status" ]; then',
+            `    printf '1\\n' >> "${statusCountFile}"`,
+            '    sleep 0.85',
+            '    break',
+            '  fi',
+            '  if [ "$arg" = "diff" ]; then',
+            '    sleep 0.85',
+            '    break',
+            '  fi',
+            'done',
+            `exec "${realGit}" "$@"`,
+            '',
+          ].join('\n'),
+          { mode: 0o755 },
+        );
+        // Prime first-exec OS script evaluation (e.g., macOS provenance check) without touching `status`/`diff`
+        execFileSync(fakeGitPath, ['--version'], { stdio: 'ignore' });
+
+        const child = spawn(
+          process.execPath,
+          [distCli, 'mcp', '--harness', 'codex', '--config', cfgPath],
+          {
+            cwd: rootDir,
+            env: {
+              ...process.env,
+              PATH: `${binDir}:${process.env.PATH ?? ''}`,
+              XDG_CACHE_HOME: slowCacheDir,
+              COLUMNS: '120',
+              XSTATUSLINE_NO_NETWORK: '1',
+              XSTATUSLINE_NO_UPDATE_CHECK: '1',
+            },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          },
+        );
+
+        try {
+          const waiters = new Map<number, (resp: JsonRpcResponse) => void>();
+          const bufferedResponses = new Map<number, JsonRpcResponse>();
+          let buf = '';
+          child.stdout.setEncoding('utf8');
+          child.stdout.on('data', (chunk: string) => {
+            buf += chunk;
+            let nlIdx: number;
+            while ((nlIdx = buf.indexOf('\n')) !== -1) {
+              const line = buf.slice(0, nlIdx).trim();
+              buf = buf.slice(nlIdx + 1);
+              if (!line) continue;
+              const parsed = JSON.parse(line) as JsonRpcResponse;
+              if (typeof parsed.id === 'number') {
+                const waiter = waiters.get(parsed.id);
+                if (waiter) {
+                  waiters.delete(parsed.id);
+                  waiter(parsed);
+                } else {
+                  bufferedResponses.set(parsed.id, parsed);
+                }
+              }
+            }
+          });
+
+          const sendAndWait = (
+            msg: Record<string, unknown> & { id: number },
+            timeoutMs = 5_000,
+          ): Promise<JsonRpcResponse> => {
+            const existing = bufferedResponses.get(msg.id);
+            if (existing) {
+              bufferedResponses.delete(msg.id);
+              return Promise.resolve(existing);
+            }
+            return new Promise<JsonRpcResponse>((resolve, reject) => {
+              const timer = setTimeout(() => {
+                waiters.delete(msg.id);
+                reject(new Error(`Timed out waiting for MCP response id=${msg.id}`));
+              }, timeoutMs);
+              waiters.set(msg.id, (resp) => {
+                clearTimeout(timer);
+                resolve(resp);
+              });
+              child.stdin.write(`${JSON.stringify(msg)}\n`);
+            });
+          };
+
+          const readStatuslineText = async (id: number): Promise<string | undefined> => {
+            const resp = await sendAndWait({
+              jsonrpc: '2.0',
+              id,
+              method: 'resources/read',
+              params: {
+                uri: CODEX_RESOURCE_URI,
+                _meta: { [CODEX_STATE_META_KEY]: codexState },
+              },
+            });
+            return (resp.result as { contents?: Array<{ text?: string }> } | undefined)
+              ?.contents?.[0]?.text;
+          };
+
+          // Wait for MCP server startup handshake before issuing timed statusline polls
+          const initResp = await sendAndWait({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {},
+          });
+          expect(initResp.error).toBeUndefined();
+
+          // Poll #1 must NEVER return null (blank statusline) — renders branch immediately via soft timeout (< 700ms)
+          const poll1StartMs = performance.now();
+          const poll1 = await readStatuslineText(101);
+          const poll1ElapsedMs = performance.now() - poll1StartMs;
+          expect(poll1).toBeDefined();
+          expect(poll1).not.toBe('null');
+          expect(poll1).toContain('main');
+          expect(poll1ElapsedMs).toBeLessThan(700);
+
+          // Poll #2 while Poll #1's background probe is still running must stay responsive & deduplicate
+          const poll2 = await readStatuslineText(102);
+          expect(poll2).toBeDefined();
+          expect(poll2).not.toBe('null');
+          expect(poll2).toContain('main');
+
+          // Once the background git probe finishes, subsequent polls serve full diff stats from cache
+          let warmedPoll = poll2;
+          let nextId = 103;
+          const warmDeadline = Date.now() + 5_000;
+          while (!warmedPoll?.includes('*+2') && Date.now() < warmDeadline) {
+            await new Promise((r) => setTimeout(r, 150));
+            warmedPoll = await readStatuslineText(nextId);
+            nextId += 1;
+          }
+          expect(warmedPoll).toBeDefined();
+          expect(warmedPoll).toContain('main');
+          expect(warmedPoll).toContain('*+2');
+
+          // Follow-up poll immediately hits the warm cache without spawning another slow git status
+          const cachedPoll = await readStatuslineText(nextId);
+          expect(cachedPoll).toBeDefined();
+          expect(cachedPoll).toContain('main');
+          expect(cachedPoll).toContain('*+2');
+
+          child.stdin.end();
+          await new Promise<void>((resolve) => {
+            child.once('exit', () => resolve());
+          });
+
+          const statusRuns = fs.existsSync(statusCountFile)
+            ? fs.readFileSync(statusCountFile, 'utf8').trim().split('\n').filter(Boolean).length
+            : 0;
+          expect(statusRuns).toBe(1);
+        } finally {
+          if (child.exitCode === null && !child.killed) {
+            child.kill('SIGTERM');
+          }
+        }
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds slow multi-step widthTracker and combined hung widthTracker + slow git under 700ms so Poll #1 never returns null', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-width-git-'));
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      const cfgPath = path.join(tmpDir, 'settings.json');
+      fs.mkdirSync(repoDir, { recursive: true });
+
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+      fs.writeFileSync(path.join(repoDir, 'app.ts'), 'line1\n', 'utf8');
+      execFileSync('git', ['add', 'app.ts'], { cwd: repoDir });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repoDir, 'app.ts'), 'line1\nline2\nline3\n', 'utf8');
+
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'model' },
+            { id: '2', type: 'git-branch' },
+            { id: '3', type: 'git-changes', showDiffStat: true },
+          ],
+        ],
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+      const codexState = {
+        app: { cli_version: '0.173.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_slow_width',
+          model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+          workspace: { cwd: repoDir },
+        },
+      };
+
+      // 1. Real createCodexWidthTracker with slow discovery (330ms) + failing stty (200ms) + slow tmux (190ms) = 720ms unguarded
+      const slowRealWidthCacheDir = path.join(tmpDir, 'slow-real-width-cache');
+      fs.mkdirSync(slowRealWidthCacheDir, { recursive: true });
+      const slowRealWidthTracker = createCodexWidthTracker({
+        env: { TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%1' },
+        platform: 'darwin',
+        discoverCodexProcesses: async () => {
+          await new Promise((r) => setTimeout(r, 330));
+          return [{ pid: 101, tty: 'ttys001' }];
+        },
+        readTtyWidth: async () => {
+          await new Promise((r) => setTimeout(r, 200));
+          return undefined;
+        },
+        probeTmuxPane: async () => {
+          await new Promise((r) => setTimeout(r, 190));
+          return 120;
+        },
+      });
+      const slowRealWidthRenderFn = createCodexMcpRenderFn({
+        configPath: cfgPath,
+        cacheDir: slowRealWidthCacheDir,
+        widthTracker: slowRealWidthTracker,
+      });
+      const slowRealWidthHandler = createCodexMcpHandler(slowRealWidthRenderFn, {
+        renderTimeoutMs: 700,
+      });
+      const slowRealStartMs = performance.now();
+      const slowRealRes = await slowRealWidthHandler({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'resources/read',
+        params: {
+          uri: CODEX_RESOURCE_URI,
+          _meta: { [CODEX_STATE_META_KEY]: codexState },
+        },
+      });
+      const slowRealElapsedMs = performance.now() - slowRealStartMs;
+      const slowRealText = (slowRealRes?.result as { contents: Array<{ text: string }> })
+        .contents[0].text;
+      expect(slowRealText).not.toBe('null');
+      expect(slowRealText).toContain('main');
+      expect(slowRealElapsedMs).toBeLessThan(700);
+
+      // 2. Combined worst case on POSIX: hung cold widthTracker (650ms) + simultaneously slow git (0.85s) under 700ms
+      if (process.platform !== 'win32') {
+        const binDir = path.join(tmpDir, 'bin');
+        const combinedCacheDir = path.join(tmpDir, 'combined-cache');
+        fs.mkdirSync(binDir, { recursive: true });
+        fs.mkdirSync(combinedCacheDir, { recursive: true });
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const fakeGitPath = path.join(binDir, 'git');
+        fs.writeFileSync(
+          fakeGitPath,
+          [
+            '#!/bin/sh',
+            'for arg in "$@"; do',
+            '  if [ "$arg" = "status" ] || [ "$arg" = "diff" ]; then',
+            '    sleep 0.85',
+            '    break',
+            '  fi',
+            'done',
+            `exec "${realGit}" "$@"`,
+            '',
+          ].join('\n'),
+          { mode: 0o755 },
+        );
+        execFileSync(fakeGitPath, ['--version'], { stdio: 'ignore' });
+
+        const prevPath = process.env.PATH;
+        try {
+          process.env.PATH = `${binDir}:${prevPath ?? ''}`;
+          let coldWidthDone = false;
+          const combinedRenderFn = createCodexMcpRenderFn({
+            configPath: cfgPath,
+            cacheDir: combinedCacheDir,
+            widthTracker: {
+              resolveWidth: async () => {
+                if (!coldWidthDone) {
+                  await new Promise((r) => setTimeout(r, 650));
+                  coldWidthDone = true;
+                }
+                return 120;
+              },
+              clear: () => {},
+            },
+          });
+          const combinedHandler = createCodexMcpHandler(combinedRenderFn, {
+            renderTimeoutMs: 700,
+          });
+          const combinedStartMs = performance.now();
+          const combinedRes = await combinedHandler({
+            jsonrpc: '2.0',
+            id: 201,
+            method: 'resources/read',
+            params: {
+              uri: CODEX_RESOURCE_URI,
+              _meta: { [CODEX_STATE_META_KEY]: codexState },
+            },
+          });
+          const combinedElapsedMs = performance.now() - combinedStartMs;
+          const combinedText = (combinedRes?.result as { contents: Array<{ text: string }> })
+            .contents[0].text;
+          expect(combinedText).not.toBe('null');
+          expect(combinedText).toContain('main');
+          expect(combinedElapsedMs).toBeLessThan(700);
+
+          // Once background git probe finishes, follow-up poll serves full diff stats from cache
+          let warmedCombinedText = combinedText;
+          let combinedId = 202;
+          const combinedDeadline = Date.now() + 4_000;
+          while (!warmedCombinedText.includes('*+2') && Date.now() < combinedDeadline) {
+            await new Promise((r) => setTimeout(r, 150));
+            const nextRes = await combinedHandler({
+              jsonrpc: '2.0',
+              id: combinedId,
+              method: 'resources/read',
+              params: {
+                uri: CODEX_RESOURCE_URI,
+                _meta: { [CODEX_STATE_META_KEY]: codexState },
+              },
+            });
+            warmedCombinedText = (nextRes?.result as { contents: Array<{ text: string }> })
+              .contents[0].text;
+            combinedId += 1;
+          }
+          expect(warmedCombinedText).toContain('*+2');
+        } finally {
+          if (prevPath === undefined) {
+            delete process.env.PATH;
+          } else {
+            process.env.PATH = prevPath;
+          }
+        }
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -785,7 +785,13 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
       }
 
       const now = getNow();
-      if (discoveredAt === 0) {
+      const isCold = discoveredAt === 0;
+      const startMs = performance.now();
+      const totalBudgetMs = isCold ? coldTimeoutMs : SUBPROCESS_TTY_TIMEOUT_MS + 50;
+      const remainingBudgetMs = (): number =>
+        Math.max(0, Math.floor(totalBudgetMs - (performance.now() - startMs)));
+
+      if (isCold) {
         // Cold start: wait briefly for initial discovery so poll #1 fits cleanly.
         await runWithTimeout(() => refreshDiscovery(), coldTimeoutMs);
       } else if (now - discoveredAt >= discoveryTtlMs) {
@@ -797,9 +803,19 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
       const candidates = selectCandidateTtyPaths(discovered, targetCwd);
 
       if (candidates.length > 0) {
-        const widths = (
-          await Promise.all(candidates.map((ttyPath) => readCachedTtyWidth(ttyPath, now)))
-        ).filter((w): w is number => w !== undefined);
+        const readAllWidths = (): Promise<Array<number | undefined>> =>
+          Promise.all(candidates.map((ttyPath) => readCachedTtyWidth(ttyPath, now)));
+        const ttyBudget = remainingBudgetMs();
+        if (ttyBudget <= 0) {
+          // Warm TTY width cache in background without exceeding this poll's budget.
+          void readAllWidths();
+          return undefined;
+        }
+        const ttyOutcome = await runWithTimeout(readAllWidths, ttyBudget);
+        if (ttyOutcome.timedOut) {
+          return undefined;
+        }
+        const widths = ttyOutcome.value.filter((w): w is number => w !== undefined);
 
         if (widths.length > 0) {
           // Conservative minimum when multiple Codex panes share a workspace so none wraps.
@@ -811,7 +827,13 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
         void refreshDiscovery();
       }
 
-      return resolveEnvTmuxWidth(now);
+      const tmuxBudget = remainingBudgetMs();
+      if (tmuxBudget <= 0) {
+        void resolveEnvTmuxWidth(now);
+        return undefined;
+      }
+      const tmuxOutcome = await runWithTimeout(() => resolveEnvTmuxWidth(now), tmuxBudget);
+      return tmuxOutcome.timedOut ? undefined : tmuxOutcome.value;
     },
 
     clear(): void {

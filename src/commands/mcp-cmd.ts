@@ -17,11 +17,16 @@ import {
 import { saveCaptureSnapshot } from './capture-cmd.js';
 import { maybeScheduleBackgroundUpdate } from '../update/updater.js';
 
+/** Hard ceiling for awaiting `widthTracker.resolveWidth` so Poll #1 never starves `runPipeline`. */
+const MAX_WIDTH_PROBE_WAIT_MS = 420;
+
 export interface McpCommandOptions {
   harness?: string;
   captureDir?: string;
   redact?: boolean;
   configPath?: string;
+  /** Optional isolated cache directory (primarily for tests). */
+  cacheDir?: string;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   skipEnrichers?: boolean;
@@ -47,6 +52,7 @@ export function createCodexMcpRenderFn(
     | 'captureDir'
     | 'redact'
     | 'configPath'
+    | 'cacheDir'
     | 'skipEnrichers'
     | 'skipWidthProbe'
     | 'widthTracker'
@@ -118,19 +124,44 @@ export function createCodexMcpRenderFn(
     }
 
     const run = (async (): Promise<CodexUiTree> => {
+      const renderStartMs = performance.now();
       const now = getNow();
       const speed = speedTracker.record(rawState, now);
       const codexSessionState = sessionTracker.record(rawState, now);
       const { config, configWarnings } = getCurrentConfig();
-      const rawWidth = widthTracker ? await widthTracker.resolveWidth(rawState) : undefined;
+      let rawWidth: number | undefined;
+      if (widthTracker) {
+        let widthTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const widthPromise = Promise.resolve()
+            .then(() => widthTracker.resolveWidth(rawState))
+            .catch(() => undefined);
+          const widthTimeout = new Promise<undefined>((resolve) => {
+            widthTimer = setTimeout(() => resolve(undefined), MAX_WIDTH_PROBE_WAIT_MS);
+            widthTimer.unref?.();
+          });
+          rawWidth = await Promise.race([widthPromise, widthTimeout]);
+        } finally {
+          if (widthTimer !== undefined) {
+            clearTimeout(widthTimer);
+          }
+        }
+      }
       const terminalWidth = rawWidth !== undefined ? applyCodexChromeMargin(rawWidth) : undefined;
+      const widthElapsedMs = performance.now() - renderStartMs;
+      // Leave generous headroom under Codex MCP's 700ms render timeout guard while allowing
+      // slow cold git probes to finish in the background and populate the cache for poll #2.
+      // Keep the floor low (10ms) so slow cold TTY width discovery never pushes Poll #1 past 700ms.
+      const gitSoftTimeoutMs = Math.max(10, Math.min(400, Math.floor(480 - widthElapsedMs)));
       const result = await runPipeline(rawState ?? {}, {
         harness: 'codex',
         config,
         ...(configWarnings ? { configWarnings } : {}),
         ...(terminalWidth !== undefined ? { terminalWidth } : {}),
+        ...(options.cacheDir ? { cacheDir: options.cacheDir } : {}),
         skipEnrichers: options.skipEnrichers,
-        now,
+        ...(options.now !== undefined ? { now } : {}),
+        gitSoftTimeoutMs,
         speed,
         codexSessionState,
       });
