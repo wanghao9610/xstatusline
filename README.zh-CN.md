@@ -21,6 +21,7 @@
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
   <a href="#支持的宿主-cli"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="支持的宿主 CLI" /></a>
+  <a href="https://github.com/wanghao9610/xstatusline/discussions/1"><img src="https://img.shields.io/badge/Presets-Showcase-34d399?style=flat-square&logo=github&logoColor=white&labelColor=1e293b" alt="社区配置分享" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f472b6?style=flat-square&labelColor=1e293b" alt="License: MIT" /></a>
 </p>
 
@@ -32,6 +33,7 @@
   <a href="#内置-widget">内置组件 (75)</a> ·
   <a href="#cli-参考">CLI 参考</a> ·
   <a href="#配置与环境变量">配置</a> ·
+  <a href="https://github.com/wanghao9610/xstatusline/discussions/1">配置分享</a> ·
   <a href="#排障与诊断">排障与诊断</a> ·
   <a href="#更新日志">更新日志</a>
 </p>
@@ -393,6 +395,8 @@ xsl import ./shared.json --allow-commands --force    # 审查后显式信任并�
 xsl import --from ccstatusline --dry-run             # 默认读取 ~/.config/ccstatusline/settings.json
 xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 ```
+
+> 🎨 **推荐配置与社区分享帖**：想直接导入[**作者自用的单行三栏纯文本首推配置**](https://github.com/wanghao9610/xstatusline/discussions/1#discussioncomment-20176865)，或浏览、晒出你的 `xsl1:...` 分享码？欢迎前往 [**GitHub Discussions #1**](https://github.com/wanghao9610/xstatusline/discussions/1)！
 
 ---
 

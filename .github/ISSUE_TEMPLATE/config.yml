@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Recommended & Community Config Showcase
+    url: https://github.com/wanghao9610/xstatusline/discussions/1
+    about: Grab the recommended 3-zone daily-driver setup, browse community presets, or share your own xsl1:... config in GitHub Discussions.
   - name: Security Vulnerability Report
     url: https://github.com/wanghao9610/xstatusline/security/advisories/new
     about: Please report security vulnerabilities privately via GitHub Security Advisories instead of opening a public issue.

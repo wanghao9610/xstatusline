@@ -21,6 +21,7 @@
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
   <a href="#supported-harnesses"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="Supported Harnesses" /></a>
+  <a href="https://github.com/wanghao9610/xstatusline/discussions/1"><img src="https://img.shields.io/badge/Presets-Showcase-34d399?style=flat-square&logo=github&logoColor=white&labelColor=1e293b" alt="Community Config Showcase" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f472b6?style=flat-square&labelColor=1e293b" alt="License: MIT" /></a>
 </p>
 
@@ -32,6 +33,7 @@
   <a href="#built-in-widgets">Widgets (75)</a> ·
   <a href="#cli-reference">CLI</a> ·
   <a href="#configuration">Config</a> ·
+  <a href="https://github.com/wanghao9610/xstatusline/discussions/1">Showcase</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="#changelog">Changelog</a>
 </p>
@@ -393,6 +395,8 @@ xsl import ./shared.json --allow-commands --force    # Explicitly trust and keep
 xsl import --from ccstatusline --dry-run             # Reads ~/.config/ccstatusline/settings.json
 xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 ```
+
+> 🎨 **Recommended & Community Setups**: Grab the [**author's recommended 3-zone pure-text daily driver**](https://github.com/wanghao9610/xstatusline/discussions/1#discussioncomment-20176865) or browse & share `xsl1:...` setups in [**GitHub Discussions #1**](https://github.com/wanghao9610/xstatusline/discussions/1).
 
 ---
 
