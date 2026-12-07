@@ -165,9 +165,13 @@ function parseAgyQuotaEntry(
   if (resetTime) {
     const parsedMs = Date.parse(resetTime);
     if (Number.isFinite(parsedMs)) {
-      resetsAt = parsedMs;
-      if (resetInSeconds === undefined) {
-        resetInSeconds = Math.max(0, Math.round((parsedMs - now) / 1000));
+      if (parsedMs > 0) {
+        resetsAt = parsedMs;
+        if (resetInSeconds === undefined) {
+          resetInSeconds = Math.max(0, Math.round((parsedMs - now) / 1000));
+        }
+      } else if (resetInSeconds !== undefined && resetInSeconds > 0) {
+        resetsAt = now + Math.round(resetInSeconds * 1000);
       }
     } else {
       resetsAt = resetTime;

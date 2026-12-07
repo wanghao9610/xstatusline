@@ -3647,4 +3647,101 @@ describe('Enrichers (cache, git, transcript)', () => {
     });
     expect(genericZeroGoZeroZero.contextWindow?.usedTokens).toBeUndefined();
   });
+
+  it('ignores AGY epoch-0 and non-positive reset_time placeholders so unused buckets are not misclassified', () => {
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+    const parsed = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+        quota: {
+          '3p-5h': {
+            remaining_fraction: 1,
+            reset_time: '1970-01-01T00:00:00Z',
+          },
+          'unnamed-unused': {
+            remaining_fraction: 1,
+            reset_time: '1970-01-01T00:00:00Z',
+          },
+          'claude-weekly': {
+            remaining_fraction: 0.75,
+            reset_time: new Date(now + 4 * 86_400_000).toISOString(),
+          },
+        },
+      },
+      { now },
+    );
+
+    expect(parsed.quotas?.fiveHour?.usedPercent).toBe(0);
+    expect(parsed.quotas?.fiveHour?.resetsAt).toBeUndefined();
+    expect(parsed.quotas?.weekly?.usedPercent).toBe(25);
+    expect(parsed.quotas?.weekly?.resetsAt).toBe(now + 4 * 86_400_000);
+  });
+
+  it('prevents idle sessions from downgrading fresher higher usedPercent within the same resetsAt window in startup cache', async () => {
+    const cacheDir = createTempDir('xsl-startup-same-window-');
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+    const windowResetsAt = now + 3 * 3_600_000;
+
+    const makeClaudeQuotaStatus = (usedPercent: number, resetsAt: number) =>
+      parsePayload(
+        {
+          session_id: 'cc-multi-pane',
+          cwd: '/repo',
+          model: { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+          rate_limits: {
+            five_hour: {
+              used_percentage: usedPercent,
+              resets_at: Math.floor(resetsAt / 1000),
+            },
+          },
+        },
+        { harness: 'claude', now },
+      );
+
+    // 1. Active Session B writes 55% to shared startup cache
+    const activeB = await enrichStartupCache(makeClaudeQuotaStatus(55, windowResetsAt), {
+      cacheDir,
+      now,
+    });
+    expect(activeB.quotas?.fiveHour?.usedPercent).toBe(55);
+
+    // 2. Idle Session A ticks with stale in-memory 20% (same resetsAt within ±2m jitter)
+    //    -> displays fresher 55% AND does NOT overwrite disk cache back down to 20%
+    const idleA = await enrichStartupCache(makeClaudeQuotaStatus(20, windowResetsAt + 30_000), {
+      cacheDir,
+      now: now + 5_000,
+    });
+    expect(idleA.quotas?.fiveHour?.usedPercent).toBe(55);
+
+    // Verify disk cache still holds 55% (Turn-0 hydration gets 55%, not 20%)
+    const turn0 = parsePayload(
+      {
+        session_id: 'cc-turn0',
+        cwd: '/repo',
+        model: { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+      },
+      { harness: 'claude', now: now + 10_000 },
+    );
+    const hydratedTurn0 = await enrichStartupCache(turn0, { cacheDir, now: now + 10_000 });
+    expect(hydratedTurn0.quotas?.fiveHour?.usedPercent).toBe(55);
+
+    // 3. Explicit 0% banked-reset drop within same window IS accepted and persisted
+    const bankedReset = await enrichStartupCache(makeClaudeQuotaStatus(0, windowResetsAt), {
+      cacheDir,
+      now: now + 15_000,
+    });
+    expect(bankedReset.quotas?.fiveHour?.usedPercent).toBe(0);
+
+    // Re-seed 60% then advance to a NEW resetsAt window (+5h) with 10% -> accepted and persisted
+    await enrichStartupCache(makeClaudeQuotaStatus(60, windowResetsAt), {
+      cacheDir,
+      now: now + 20_000,
+    });
+    const nextWindow = await enrichStartupCache(
+      makeClaudeQuotaStatus(10, windowResetsAt + 5 * 3_600_000),
+      { cacheDir, now: now + 25_000 },
+    );
+    expect(nextWindow.quotas?.fiveHour?.usedPercent).toBe(10);
+  });
 });

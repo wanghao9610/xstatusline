@@ -11,6 +11,7 @@ import { readCacheEntry, writeCache } from './cache.js';
 const STARTUP_CACHE_NAMESPACE = 'startup';
 const DEFAULT_STARTUP_CACHE_TTL_MS = 900_000; // 15 minutes
 const MIN_HEARTBEAT_REWRITE_MS = 60_000;
+const SAME_RESET_WINDOW_JITTER_MS = 2 * 60 * 1_000; // ±2 minutes
 const MAX_CACHED_MODELS = 10;
 const MAX_QUOTA_SCOPES = 8;
 const ELIGIBLE_HARNESSES = new Set(['claude', 'agy', 'codex']);
@@ -142,6 +143,69 @@ function upsertScopedQuotas(
     }
   }
   return next;
+}
+
+function parseResetsAtMs(resetsAt: number | string | undefined): number | undefined {
+  if (resetsAt === undefined || resetsAt === null) {
+    return undefined;
+  }
+  if (typeof resetsAt === 'number') {
+    if (!Number.isFinite(resetsAt) || resetsAt <= 0) {
+      return undefined;
+    }
+    return resetsAt < 1_000_000_000_000 ? resetsAt * 1_000 : resetsAt;
+  }
+  const trimmed = resetsAt.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      return undefined;
+    }
+    return numeric < 1_000_000_000_000 ? numeric * 1_000 : numeric;
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+function isSameResetWindow(a: QuotaBucket, b: QuotaBucket): boolean {
+  const aMs = parseResetsAtMs(a.resetsAt);
+  const bMs = parseResetsAtMs(b.resetsAt);
+  if (aMs === undefined || bMs === undefined) {
+    return false;
+  }
+  return Math.abs(aMs - bMs) <= SAME_RESET_WINDOW_JITTER_MS;
+}
+
+/**
+ * Prevent an idle session holding stale in-memory quota utilization from downgrading a fresher
+ * higher `usedPercent` written by an active sibling session within the same `resetsAt` window
+ * (±2m jitter). Still allows new `resetsAt` windows and explicit `usedPercent === 0` drops
+ * (e.g. banked-reset / quota top-up).
+ */
+function shouldPreferCachedQuota(
+  live: QuotaBucket | undefined,
+  cached: QuotaBucket | undefined,
+  cachedUpdatedAt: number | undefined,
+  now: number,
+): boolean {
+  if (!live || !cached) {
+    return false;
+  }
+  if (!Number.isFinite(live.usedPercent) || !Number.isFinite(cached.usedPercent)) {
+    return false;
+  }
+  if (cachedUpdatedAt === undefined || !Number.isFinite(cachedUpdatedAt) || cachedUpdatedAt > now) {
+    return false;
+  }
+  if (live.usedPercent <= 0) {
+    return false;
+  }
+  return isSameResetWindow(live, cached) && cached.usedPercent > live.usedPercent;
 }
 
 function isBucketStillValid(
@@ -369,6 +433,20 @@ export async function enrichStartupCache(
 
     const liveFiveHour = status.quotas?.fiveHour;
     const liveWeekly = status.quotas?.weekly;
+    const preferCachedFiveHour = shouldPreferCachedQuota(
+      liveFiveHour,
+      validCachedFiveHour,
+      prevFiveHourUpdatedAt,
+      now,
+    );
+    const preferCachedWeekly = shouldPreferCachedQuota(
+      liveWeekly,
+      validCachedWeekly,
+      prevWeeklyUpdatedAt,
+      now,
+    );
+    const effectiveLiveFiveHour = preferCachedFiveHour ? undefined : liveFiveHour;
+    const effectiveLiveWeekly = preferCachedWeekly ? undefined : liveWeekly;
     const liveMaxTokens =
       status.contextWindow?.maxTokens !== undefined &&
       Number.isFinite(status.contextWindow.maxTokens) &&
@@ -378,15 +456,15 @@ export async function enrichStartupCache(
 
     // 1. Persist any fresh live quotas or model maxTokens (skipping redundant rewrites when
     //    structurally identical and recently written to avoid disk thrashing on 1Hz MCP polls).
-    if (liveFiveHour || liveWeekly || (liveMaxTokens !== undefined && modelKey)) {
-      const mergedFiveHour = liveFiveHour ?? validCachedFiveHour;
-      const mergedWeekly = liveWeekly ?? validCachedWeekly;
-      const nextFiveHourUpdatedAt = liveFiveHour
+    if (effectiveLiveFiveHour || effectiveLiveWeekly || (liveMaxTokens !== undefined && modelKey)) {
+      const mergedFiveHour = effectiveLiveFiveHour ?? validCachedFiveHour;
+      const mergedWeekly = effectiveLiveWeekly ?? validCachedWeekly;
+      const nextFiveHourUpdatedAt = effectiveLiveFiveHour
         ? now
         : validCachedFiveHour
           ? prevFiveHourUpdatedAt
           : undefined;
-      const nextWeeklyUpdatedAt = liveWeekly
+      const nextWeeklyUpdatedAt = effectiveLiveWeekly
         ? now
         : validCachedWeekly
           ? prevWeeklyUpdatedAt
@@ -435,10 +513,10 @@ export async function enrichStartupCache(
 
       const heartbeatIntervalMs = Math.min(MIN_HEARTBEAT_REWRITE_MS, ttlMs / 2);
       const needsLiveQuotaHeartbeat =
-        (Boolean(liveFiveHour) &&
+        (Boolean(effectiveLiveFiveHour) &&
           (prevFiveHourUpdatedAt === undefined ||
             now - prevFiveHourUpdatedAt >= heartbeatIntervalMs)) ||
-        (Boolean(liveWeekly) &&
+        (Boolean(effectiveLiveWeekly) &&
           (prevWeeklyUpdatedAt === undefined || now - prevWeeklyUpdatedAt >= heartbeatIntervalMs));
       const shouldWrite =
         !cachedEntry ||
@@ -455,10 +533,10 @@ export async function enrichStartupCache(
       return status;
     }
 
-    // 2. Hydrate missing quotas from valid (unexpired) entries in the matching scope
+    // 2. Hydrate missing (or stale same-window lower-%) quotas from valid (unexpired) entries in the matching scope
     let nextQuotas = status.quotas;
-    const hydratedFiveHour = !liveFiveHour ? validCachedFiveHour : undefined;
-    const hydratedWeekly = !liveWeekly ? validCachedWeekly : undefined;
+    const hydratedFiveHour = !effectiveLiveFiveHour ? validCachedFiveHour : undefined;
+    const hydratedWeekly = !effectiveLiveWeekly ? validCachedWeekly : undefined;
 
     if (hydratedFiveHour || hydratedWeekly) {
       nextQuotas = {
