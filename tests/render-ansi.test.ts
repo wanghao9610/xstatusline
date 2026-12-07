@@ -379,6 +379,30 @@ describe('renderAnsi', () => {
     );
     expect(displayWidth(agyCompactHigh)).toBe(120);
 
+    // Token headroom gate (Claude Code shows its auto-compact notice within ~53k tokens of the
+    // window): 1M windows keep full width at 75% and only reserve near the notice threshold,
+    // while 200k windows still reserve from 70% (140k used = 60k headroom).
+    const compactAt = (usedTokens: number, maxTokens: number) =>
+      displayWidth(
+        renderAnsi(
+          [line],
+          makeConfig('claude', { flexMode: 'full-until-compact', powerline: noPl }),
+          makeStatus({
+            contextWindow: {
+              usedTokens,
+              maxTokens,
+              usedPercent: Math.round((usedTokens / maxTokens) * 100),
+            },
+            terminal: { width: 120, colorLevel: 3 },
+          }),
+        ),
+      );
+    expect(compactAt(750_000, 1_000_000)).toBe(120);
+    expect(compactAt(939_999, 1_000_000)).toBe(120);
+    expect(compactAt(940_000, 1_000_000)).toBe(80);
+    expect(compactAt(139_999, 200_000)).toBe(120);
+    expect(compactAt(140_000, 200_000)).toBe(80);
+
     // Monotonic safe floor under full-minus-40 (no cliff between 50 -> 51 -> 60 -> 120)
     const widths = [50, 51, 60, 80, 100, 120].map((w) =>
       displayWidth(

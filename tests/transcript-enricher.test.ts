@@ -2893,3 +2893,233 @@ describe('Transcript Enricher Phase 2', () => {
     });
   });
 });
+
+describe('Claude context-scoped totals token speed', () => {
+  const t0 = Date.parse('2026-12-06T10:00:00.000Z');
+  const TURNS = 10;
+  const OUT_PER_TURN = 400;
+
+  // Each turn: user prompt at t, assistant (thinking + tool_use blocks sharing one message.id and
+  // final usage, as Claude Code 2.1.x writes them) completing 2s later.
+  function writeClaudeSession(transcriptPath: string, padding = ''): void {
+    const records: unknown[] = [];
+    for (let i = 0; i < TURNS; i += 1) {
+      const ts = t0 + i * 60_000;
+      records.push({
+        type: 'user',
+        timestamp: new Date(ts).toISOString(),
+        message: { role: 'user', content: `prompt ${i} ${padding}` },
+      });
+      const usage = {
+        input_tokens: 5,
+        cache_read_input_tokens: 50_000,
+        cache_creation_input_tokens: 500,
+        output_tokens: OUT_PER_TURN,
+      };
+      for (const [offset, block] of [
+        [1_500, 'thinking'],
+        [2_000, 'tool_use'],
+      ] as const) {
+        records.push({
+          type: 'assistant',
+          timestamp: new Date(ts + offset).toISOString(),
+          message: { id: `msg-${i}`, role: 'assistant', content: [{ type: block }], usage },
+        });
+      }
+    }
+    writeJsonl(transcriptPath, records);
+  }
+
+  // Real Claude Code 2.1.337 payload shape: `total_output_tokens` echoes the last call's
+  // `current_usage.output_tokens` while `total_api_duration_ms` is cumulative.
+  function parseContextScoped(transcriptPath: string) {
+    return claudeAdapter.parse({
+      cwd: path.dirname(transcriptPath),
+      transcript_path: transcriptPath,
+      cost: { total_duration_ms: 3_600_000, total_api_duration_ms: 40_000 },
+      context_window: {
+        context_window_size: 1_000_000,
+        total_input_tokens: 50_505,
+        total_output_tokens: OUT_PER_TURN,
+        current_usage: {
+          input_tokens: 5,
+          output_tokens: OUT_PER_TURN,
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: 50_000,
+        },
+      },
+    });
+  }
+
+  it('skips native speed for context-scoped totals but keeps cumulative apiDurationMs', () => {
+    const ctx = parseContextScoped('/tmp/xsl-unused.jsonl');
+    expect(ctx.speed).toBeUndefined();
+    expect(ctx.session.apiDurationMs).toBe(40_000);
+  });
+
+  it('divides full-session transcript output by cumulative API duration', async () => {
+    const dir = createTempDir('xsl-claude-ctx-speed-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath);
+
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSpeed: true,
+      now: t0 + TURNS * 60_000,
+    });
+    // 10 turns x 400 out (deduped per message.id) / 40s API time = 100 tok/s, not 400 / 40s = 10
+    expect(enriched.speed).toEqual({
+      outputTokPerSec: 100,
+      inputTokPerSec: 1.25,
+      totalTokPerSec: 101.25,
+      source: 'api-duration',
+    });
+  });
+
+  it('uses the incremental full-session scan for large transcripts', async () => {
+    const dir = createTempDir('xsl-claude-ctx-speed-scan-');
+    const cacheDir = createTempDir('xsl-claude-ctx-speed-cache-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath, 'x'.repeat(2_000));
+    expect(fs.statSync(transcriptPath).size).toBeGreaterThan(4_096 * 4);
+
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSpeed: true,
+      maxTailBytes: 4_096,
+      maxSessionScanBytes: 1024 * 1024,
+      cacheDir,
+      now: t0 + TURNS * 60_000,
+    });
+    expect(enriched.speed?.outputTokPerSec).toBe(100);
+    expect(enriched.speed?.source).toBe('api-duration');
+  });
+
+  it('never divides tail-only token sums by session API time when the full scan is unavailable', async () => {
+    const dir = createTempDir('xsl-claude-ctx-speed-tail-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath, 'x'.repeat(2_000));
+
+    // `maxTailBytes` caps `maxSessionScanBytes` too, so only the tail is read.
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSpeed: true,
+      maxTailBytes: 4_096,
+      now: t0 + TURNS * 60_000,
+    });
+    // Falls back to measured active windows (<= 2s per 400-token turn => >= 200 tok/s) instead of
+    // collapsing toward `tail tokens / 40s` (~20 tok/s).
+    expect(enriched.speed?.source).toBe('transcript');
+    expect(enriched.speed?.outputTokPerSec).toBeGreaterThanOrEqual(200);
+  });
+
+  it('keeps native api-duration speed for cumulative totals (older Claude Code payloads)', () => {
+    const ctx = claudeAdapter.parse({
+      cwd: '/tmp',
+      cost: { total_api_duration_ms: 40_000 },
+      context_window: {
+        total_input_tokens: 2_000,
+        total_output_tokens: 4_000,
+        current_usage: { input_tokens: 5, output_tokens: OUT_PER_TURN },
+      },
+    });
+    expect(ctx.speed).toEqual({
+      outputTokPerSec: 100,
+      inputTokPerSec: 50,
+      totalTokPerSec: 150,
+      source: 'api-duration',
+    });
+  });
+
+  it('tags context-scoped totals whose input already includes the last call cache', () => {
+    const ctx = parseContextScoped('/tmp/xsl-unused.jsonl');
+    expect(ctx.tokens).toMatchObject({ input: 50_505, output: OUT_PER_TURN, total: 50_905 });
+    expect(getTokenCacheSemantics(ctx.tokens)).toMatchObject({
+      totalsScope: 'context',
+      inputIncludesCache: true,
+      cacheScope: 'turn',
+    });
+  });
+
+  it('replaces context-scoped totals with full-session transcript sums for token widgets', async () => {
+    const dir = createTempDir('xsl-claude-ctx-tokens-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath);
+
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSessionTokens: true,
+      now: t0 + TURNS * 60_000,
+    });
+    // input = 10 x 5 non-cached, output = 10 x 400 (deduped per message.id),
+    // total = input + output + 10 x (50k cache read + 500 cache write)
+    expect(enriched.tokens).toMatchObject({
+      input: 50,
+      output: 4_000,
+      total: 509_050,
+      // Turn-scoped fields (cache-rate / cache-io turn scope) are untouched.
+      turnInput: 5,
+      turnOutput: OUT_PER_TURN,
+      turnCachedRead: 50_000,
+      turnCachedWrite: 500,
+    });
+    expect(getTokenCacheSemantics(enriched.tokens)).toMatchObject({
+      totalsScope: 'session',
+      inputIncludesCache: false,
+    });
+  });
+
+  it('uses the incremental full-session scan for large transcripts when replacing totals', async () => {
+    const dir = createTempDir('xsl-claude-ctx-tokens-scan-');
+    const cacheDir = createTempDir('xsl-claude-ctx-tokens-cache-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath, 'x'.repeat(2_000));
+
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSessionTokens: true,
+      maxTailBytes: 4_096,
+      maxSessionScanBytes: 1024 * 1024,
+      cacheDir,
+      now: t0 + TURNS * 60_000,
+    });
+    expect(enriched.tokens).toMatchObject({ input: 50, output: 4_000, total: 509_050 });
+  });
+
+  it('keeps adapter totals when only the transcript tail can be read', async () => {
+    const dir = createTempDir('xsl-claude-ctx-tokens-tail-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath, 'x'.repeat(2_000));
+
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), {
+      needSessionTokens: true,
+      maxTailBytes: 4_096,
+      now: t0 + TURNS * 60_000,
+    });
+    expect(enriched.tokens).toMatchObject({ input: 50_505, output: OUT_PER_TURN, total: 50_905 });
+    expect(getTokenCacheSemantics(enriched.tokens)?.totalsScope).toBe('context');
+  });
+
+  it('never opens the transcript for context-scoped totals when no token widget needs them', async () => {
+    const ctx = parseContextScoped('/tmp/xsl-claude-ctx-missing-transcript.jsonl');
+    expect(await enrichTranscript(ctx, { now: t0 })).toBe(ctx);
+    expect(await enrichTranscript(ctx, { needSessionTokens: false, now: t0 })).toBe(ctx);
+  });
+
+  it('keeps cumulative totals (older Claude Code payloads) even when token widgets are active', async () => {
+    const dir = createTempDir('xsl-claude-cumulative-tokens-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath);
+    const ctx = claudeAdapter.parse({
+      cwd: dir,
+      transcript_path: transcriptPath,
+      cost: { total_duration_ms: 3_600_000 },
+      context_window: {
+        total_input_tokens: 2_000,
+        total_output_tokens: 4_000,
+        current_usage: { input_tokens: 5, output_tokens: OUT_PER_TURN },
+      },
+    });
+    expect(getTokenCacheSemantics(ctx.tokens)).toMatchObject({
+      totalsScope: 'session',
+      inputIncludesCache: false,
+    });
+    const enriched = await enrichTranscript(ctx, { needSessionTokens: true, now: t0 });
+    expect(enriched.tokens).toMatchObject({ input: 2_000, output: 4_000, total: 6_000 });
+  });
+});

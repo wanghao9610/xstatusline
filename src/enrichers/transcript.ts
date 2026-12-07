@@ -41,6 +41,11 @@ export interface TranscriptEnrichOptions {
   needSessionCache?: boolean;
   /** Force reading transcript for session-level cache read/write token volumes (e.g. `cache-io` session scope, `tokens-cached`). */
   needSessionCacheVolumes?: boolean;
+  /**
+   * Replace context-scoped `tokens.input`/`output`/`total` (`totalsScope: 'context'`, e.g. Claude
+   * Code 2.1.x) with full-session transcript sums (`tokens-input`, `tokens-output`, `tokens-total`).
+   */
+  needSessionTokens?: boolean;
   /** Derive prompt-cache anchor/warm state from transcript when native expiresAt/warm is absent. */
   needCacheAnchor?: boolean;
   /** Fallback prompt-cache TTL in seconds (default `300`, e.g. `3600` for 1h). */
@@ -1287,6 +1292,20 @@ function hasExactContextTokens(status: NormalizedStatusContext): boolean {
 }
 
 /**
+ * True when token widgets need session totals but the adapter only had context-scoped
+ * `tokens.input`/`output`/`total` (`TokenCacheSemantics.totalsScope === 'context'`).
+ */
+function wantsSessionTokenTotals(
+  status: NormalizedStatusContext,
+  options?: TranscriptEnrichOptions,
+): boolean {
+  return (
+    Boolean(options?.needSessionTokens) &&
+    getTokenCacheSemantics(status.tokens)?.totalsScope === 'context'
+  );
+}
+
+/**
  * Fast-path gate that determines whether `enrichTranscript` needs to open and inspect the
  * transcript file for any missing baseline metrics (duration, tokens, exact non-synthetic
  * context tokens) or opted-in widget requirements (turns, compactions, speed, Claude/AGY
@@ -1339,7 +1358,8 @@ function needsTranscriptEnrichment(
     wantSpeed ||
     wantWindowedSpeed ||
     wantSessionCache ||
-    wantCacheAnchor
+    wantCacheAnchor ||
+    wantsSessionTokenTotals(status, options)
   );
 }
 
@@ -1843,7 +1863,9 @@ export async function enrichTranscript(
       Boolean(options?.needSessionCache) &&
       (status.harness.id === 'agy' ||
         (status.harness.id === 'claude' && !hasNativePromptCacheHitRatio(status)));
+    const wantSessionTokens = wantsSessionTokenTotals(status, options);
     const wantFullSessionCache =
+      wantSessionTokens ||
       wantTranscriptSessionVolumes ||
       wantTranscriptSessionHitRatio ||
       status.promptCache?.hitRatio === undefined ||
@@ -1860,6 +1882,20 @@ export async function enrichTranscript(
         observedCacheTtlSeconds === undefined) ||
         lastCacheAnchorMs === undefined);
 
+    // Claude Code 2.1.x payloads carry a cumulative `total_api_duration_ms` but only context-scoped
+    // token totals, so the adapter leaves `speed` unset. Session output tokens from the transcript
+    // divided by that authoritative API time restore the intended full-session throughput, but only
+    // when the token sums cover the whole file (tail-only sums would bias tok/s toward zero).
+    const claudeApiDurationMs =
+      status.harness.id === 'claude' &&
+      status.speed === undefined &&
+      speedWindowSec === 0 &&
+      status.session.apiDurationMs !== undefined &&
+      status.session.apiDurationMs >= MIN_SPEED_DURATION_MS
+        ? status.session.apiDurationMs
+        : undefined;
+    const wantClaudeApiSpeed = Boolean(options?.needSpeed) && claudeApiDurationMs !== undefined;
+
     const maxGlitchTokens = Math.max(
       MIN_COMPACTION_BASELINE_TOKENS,
       Math.round((status.contextWindow?.maxTokens ?? 0) * GLITCH_MIN_RETAIN_RATIO),
@@ -1872,7 +1908,7 @@ export async function enrichTranscript(
     if (
       tailOffset > 0 &&
       stat.size <= maxSessionScanBytes &&
-      (wantFullSessionCache || wantFullSessionTtl || wantFullSessionContext)
+      (wantFullSessionCache || wantFullSessionTtl || wantFullSessionContext || wantClaudeApiSpeed)
     ) {
       const fullTotals = await scanFullSessionCache(handle, resolvedPath, stat, status.harness.id, {
         cacheDir: options?.cacheDir,
@@ -1966,6 +2002,23 @@ export async function enrichTranscript(
     if (
       allowSpeedUpdate &&
       nextSpeed === undefined &&
+      claudeApiDurationMs !== undefined &&
+      isFullSessionCacheScan &&
+      sawUsage &&
+      sumOutput > 0
+    ) {
+      const apiSec = claudeApiDurationMs / 1000;
+      nextSpeed = {
+        outputTokPerSec: round2(sumOutput / apiSec),
+        inputTokPerSec: round2(sumInput / apiSec),
+        totalTokPerSec: round2((sumInput + sumOutput) / apiSec),
+        source: 'api-duration',
+      };
+    }
+
+    if (
+      allowSpeedUpdate &&
+      nextSpeed === undefined &&
       sawUsage &&
       effectiveDurationMs >= MIN_SPEED_DURATION_MS
     ) {
@@ -1991,16 +2044,19 @@ export async function enrichTranscript(
       mainSumCacheRead >= (status.tokens?.turnCachedRead ?? 0) &&
       mainSumCacheWrite >= (status.tokens?.turnCachedWrite ?? 0);
 
+    // Context-scoped totals are only replaced by full-session sums (tail-only sums would undercount).
+    const replaceContextTotals = wantSessionTokens && isFullSessionCacheScan;
+
     let nextTokens = status.tokens;
     if (sawUsage) {
       const prevSemantics = getTokenCacheSemantics(status.tokens);
-      const inputFromTranscript = status.tokens?.input === undefined;
+      const inputFromTranscript = replaceContextTotals || status.tokens?.input === undefined;
       const hadExistingCache =
         status.tokens?.cachedRead !== undefined || status.tokens?.cachedWrite !== undefined;
       const fillMissingCacheFromTranscript =
         !hadExistingCache && sawMainCacheTokens && (isFullSessionCacheScan || inputFromTranscript);
-      const input = status.tokens?.input ?? sumInput;
-      const output = status.tokens?.output ?? sumOutput;
+      const input = replaceContextTotals ? sumInput : (status.tokens?.input ?? sumInput);
+      const output = replaceContextTotals ? sumOutput : (status.tokens?.output ?? sumOutput);
       const cachedRead = canUpgradeSessionCacheVolumes
         ? mainSumCacheRead
         : hadExistingCache
@@ -2021,10 +2077,12 @@ export async function enrichTranscript(
         inputFromTranscript && mainRecordCount > 0
           ? allMainInclusive
           : prevSemantics?.inputIncludesCache;
-      const cacheSumForTotal =
-        upgradedCacheVolumes ||
-        fillMissingCacheFromTranscript ||
-        prevSemantics?.cacheScope === 'session'
+      // Session totals count every cache read/write, even when `cachedRead`/`cachedWrite` stay turn-scoped.
+      const cacheSumForTotal = replaceContextTotals
+        ? mainSumCacheRead + mainSumCacheWrite
+        : upgradedCacheVolumes ||
+            fillMissingCacheFromTranscript ||
+            prevSemantics?.cacheScope === 'session'
           ? (cachedRead ?? 0) + (cachedWrite ?? 0)
           : 0;
       const derivedTotal =
@@ -2033,7 +2091,7 @@ export async function enrichTranscript(
           : inputFromTranscript && mainInclusiveCount > 0 && !allMainInclusive
             ? Math.max(mainCacheTotalInput, input) + output
             : input + output + cacheSumForTotal;
-      const total = status.tokens?.total ?? derivedTotal;
+      const total = replaceContextTotals ? derivedTotal : (status.tokens?.total ?? derivedTotal);
       nextTokens = {
         ...status.tokens,
         input,
@@ -2051,6 +2109,7 @@ export async function enrichTranscript(
         ...(upgradedCacheVolumes && mainCacheTotalInput > 0
           ? { sessionCacheTotalInput: mainCacheTotalInput }
           : {}),
+        ...(replaceContextTotals ? { totalsScope: 'session' as const } : {}),
       });
     }
 

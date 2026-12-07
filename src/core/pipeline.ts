@@ -369,6 +369,10 @@ export async function runPipeline(
     );
     const needSessionCacheVolumes = hasCacheIoSession || activeWidgets.has('tokens-cached');
     const needSessionCache = hasCacheRateSession || needSessionCacheVolumes;
+    const needSessionTokens =
+      activeWidgets.has('tokens-input') ||
+      activeWidgets.has('tokens-output') ||
+      activeWidgets.has('tokens-total');
     const needCacheAnchor =
       status.harness.id === 'claude' && (activeWidgets.has('cache-timer') || hasCacheRateWithTtl);
     const fallbackCacheTtlSeconds = resolveFallbackCacheTtlSeconds(resolvedConfig);
@@ -417,6 +421,7 @@ export async function runPipeline(
           ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
           needSessionCache,
           needSessionCacheVolumes,
+          needSessionTokens,
           needCacheAnchor,
           ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
           ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),

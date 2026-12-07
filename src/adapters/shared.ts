@@ -32,6 +32,12 @@ export interface TokenCacheSemantics {
   turnInputIncludesCache?: boolean;
   /** Exact canonical total-input denominator for session cache metrics when it differs from `tokens.input`. */
   sessionCacheTotalInput?: number;
+  /**
+   * Whether `tokens.input`/`output`/`total` are full-session totals or only describe the current
+   * context (last API call, e.g. Claude Code 2.1.x `context_window.total_*_tokens`). `'context'`
+   * lets `enrichTranscript` replace them with full-session transcript sums when token widgets need it.
+   */
+  totalsScope?: 'context' | 'session';
 }
 
 const tokenCacheSemanticsMap = new WeakMap<

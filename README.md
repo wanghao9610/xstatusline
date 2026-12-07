@@ -257,10 +257,10 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `context-window` | Context Window Size | Maximum context window token capacity (e.g. `200k`, `1M`; supports env overrides & model `[1m]` hints) | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `numberFormat`, `rawValue` |
 | `exceeds-200k` | >200k Alert | High-visibility alert badge when session context exceeds 200k tokens | 🟢 | 🟢 | ⚫ | ⚫ | `style`: `badge` \| `text`, `rawValue` |
 | `compaction-count` | Compaction Counter | Context compaction count, trigger breakdown (`auto`/`manual`/`unknown`), and reclaimed tokens from transcript | 🔵 | 🔵 | 🔵 | ⚫ | `metric`: `count` \| `auto` \| `manual` \| `unknown` \| `reclaimed`, `showTriggers` (`false`), `showReclaimed` (`false`), `hideWhenZero` (`true`) |
-| `tokens-input` | Input Tokens | Session/current input token count | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-output` | Output Tokens | Session/current output token count | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-input` | Input Tokens | Session/current input token count (Claude Code 2.1+: session sum of non-cached input from the transcript) | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-output` | Output Tokens | Session/current output token count (Claude Code 2.1+: session sum from the transcript) | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `tokens-cached` | Cached Tokens | Prompt cache read + write token count (`💾 12.4k`) | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-total` | Total Tokens | Total session tokens across input, output, and cache | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-total` | Total Tokens | Total session tokens across input, output, and cache (Claude Code 2.1+: session sum from the transcript) | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `token-speed` | Token Speed | Token throughput (`⚡ 48.2 tok/s`) from API duration, rolling transcript window, or Codex MCP delta | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-rate` | Cache Hit Rate | Prompt cache hit % with per-harness denominator accuracy (`🔥 93% (4m)` / `🧊 74%`) | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt cache warm TTL countdown (numeric or `"5m"`/`"1h"` + transcript anchor fallback) or cold recache cost | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `showTtl`, `fallbackTtl`, `hideWhenZero` |
@@ -476,7 +476,7 @@ Configuration path resolution order:
   - `colorLevel`: `none` \| `16` \| `256` \| `truecolor` (capped by terminal capability & `NO_COLOR`/`FORCE_COLOR`)
   - `iconStyle`: `emoji+nerd` \| `emoji` \| `nerd` \| `text` \| `none`
   - `defaultSeparator` / `defaultPadding` / `defaultPaddingSide`: custom separator, padding strings (`""` supported), and padding placement (`both` \| `left` \| `right`)
-  - `flexMode`: `full` (fill terminal width) \| `full-minus-40` (reserve 40 cols, floor 60) \| `full-until-compact` (full width until Claude context reaches `>= 70%`)
+  - `flexMode`: `full` (fill terminal width) \| `full-minus-40` (reserve 40 cols, floor 60) \| `full-until-compact` (full width until Claude context is within ~60k tokens of the window, when Claude Code shows its auto-compact notice: `70%` of 200k, `~94%` of 1M; `>= 70%` when token counts are unknown)
   - `truncateMode`: `smart` (drop lowest-priority pills, then ellipsis-truncate) \| `drop` \| `ellipsis` \| `none`
   - `globalBold`, `globalFg`, `globalBg`: global typography and fallback foreground/background overrides (`globalFg` also accepts `gradient:<preset>` or hex-stop gradients for continuous whole-line sweeps)
   - `minimalistMode`: boolean; globally forces raw values (`rawValue: true`) across widgets for ultra-compact bars

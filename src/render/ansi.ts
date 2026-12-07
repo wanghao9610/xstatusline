@@ -673,6 +673,32 @@ function itemsToLine(items: LineItem[]): RenderedLine {
   return normalizeRenderedLine({ segments });
 }
 
+/**
+ * Claude Code renders its "N% until auto-compact" / "Context low" notice beside the statusline
+ * once context is within `min(maxOutput, 20k) + 13k + 20k = 53k` tokens of the window (40k with
+ * auto-compact off). `usedTokens` omits the last turn's output, so reserve from 60k headroom:
+ * identical to the legacy 70% trigger on 200k windows, but ~94% (not 70%) on 1M windows.
+ */
+const CLAUDE_COMPACT_NOTICE_HEADROOM_TOKENS = 60_000;
+/** Percentage fallback when `usedTokens`/`maxTokens` are unknown. */
+const CLAUDE_COMPACT_NOTICE_FALLBACK_PERCENT = 70;
+
+function isClaudeCompactNoticeLikely(status: NormalizedStatusContext): boolean {
+  const usedTokens = status.contextWindow?.usedTokens;
+  const maxTokens = status.contextWindow?.maxTokens;
+  if (
+    typeof usedTokens === 'number' &&
+    Number.isFinite(usedTokens) &&
+    usedTokens >= 0 &&
+    typeof maxTokens === 'number' &&
+    Number.isFinite(maxTokens) &&
+    maxTokens > 0
+  ) {
+    return maxTokens - usedTokens <= CLAUDE_COMPACT_NOTICE_HEADROOM_TOKENS;
+  }
+  return (status.contextWindow?.usedPercent ?? 0) >= CLAUDE_COMPACT_NOTICE_FALLBACK_PERCENT;
+}
+
 function computeTargetWidth(
   terminalWidth: number,
   flexMode: FlexMode,
@@ -683,12 +709,11 @@ function computeTargetWidth(
     return safeWidth;
   }
   if (flexMode === 'full-until-compact') {
-    const used = status.contextWindow?.usedPercent ?? 0;
-    if (status.harness.id !== 'claude' || used < 70) {
+    if (status.harness.id !== 'claude' || !isClaudeCompactNoticeLikely(status)) {
       return safeWidth;
     }
   }
-  // full-minus-40 (or Claude full-until-compact once >= 70%):
+  // full-minus-40 (or Claude full-until-compact once the auto-compact notice is likely):
   // monotonic with safe floor of min(safeWidth, 60) so narrow widths never cliff-drop.
   return Math.max(Math.min(safeWidth, 60), safeWidth - 40);
 }

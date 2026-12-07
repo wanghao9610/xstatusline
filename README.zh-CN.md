@@ -257,10 +257,10 @@ xsl uninstall all
 | `context-window` | Context Window Size | 模型最大上下文窗口容量（如 `200k`、`1M`；支持环境变量覆盖与 `[1m]` 推断） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `numberFormat`, `rawValue` |
 | `exceeds-200k` | >200k Alert | 上下文超过 200k Token 时的高可见度告警徽标 | 🟢 | 🟢 | ⚫ | ⚫ | `style`: `badge` \| `text`, `rawValue` |
 | `compaction-count` | Compaction Counter | 基于 Transcript `compact_boundary` 解析的压缩次数、触发类型与回收 Token 数 | 🔵 | 🔵 | 🔵 | ⚫ | `metric`: `count` \| `auto` \| `manual` \| `unknown` \| `reclaimed`, `showTriggers` (`false`), `showReclaimed` (`false`), `hideWhenZero` (`true`) |
-| `tokens-input` | Input Tokens | 输入 Token 计数 | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-output` | Output Tokens | 输出 Token 计数 | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-input` | Input Tokens | 输入 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话的非缓存输入） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-output` | Output Tokens | 输出 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `tokens-cached` | Cached Tokens | Prompt Cache 读写命中 Token 计数（`💾 12.4k`） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-total` | Total Tokens | 输入、输出与缓存汇总总 Token 数 | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-total` | Total Tokens | 输入、输出与缓存汇总总 Token 数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `token-speed` | Token Speed | Token 吞吐率（`⚡ 48.2 tok/s`，支持 API 耗时 / Transcript 滚动窗口 / Codex MCP 增量） | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-rate` | Cache Hit Rate | 精确按各宿主语义计算的 Prompt Cache 命中率（`🔥 93% (4m)` / `🧊 74%`） | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt Cache 温/冷状态与剩余 TTL（兼容数字及 `"5m"`/`"1h"` 与 Transcript 锚点降级） | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `showTtl`, `fallbackTtl`, `hideWhenZero` |
@@ -476,7 +476,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
   - `colorLevel`：`none` \| `16` \| `256` \| `truecolor`（同时受终端色彩能力及 `NO_COLOR`/`FORCE_COLOR` 约束）
   - `iconStyle`：`emoji+nerd` \| `emoji` \| `nerd` \| `text` \| `none`
   - `defaultSeparator` / `defaultPadding` / `defaultPaddingSide`：默认分隔符、内边距（支持 `""`）及内边距方向（`both` \| `left` \| `right`）
-  - `flexMode`：`full`（占满终端宽度）\| `full-minus-40`（预留 40 列，下限 60 列）\| `full-until-compact`（Claude 上下文达到 `>= 70%` 后自动收缩）
+  - `flexMode`：`full`（占满终端宽度）\| `full-minus-40`（预留 40 列，下限 60 列）\| `full-until-compact`（Claude 上下文距窗口上限不足约 60k tokens、即 Claude Code 显示 auto-compact 提示时自动收缩：200k 约 `70%`，1M 约 `94%`；无 token 数时按 `>= 70%`）
   - `truncateMode`：`smart`（先按优先级移除低优先级胶囊，再省略号截断）\| `drop` \| `ellipsis` \| `none`
   - `globalBold`、`globalFg`、`globalBg`：全局粗体与兜底前景/背景覆盖（`globalFg` 支持 `gradient:<preset>` 或 Hex 色标整行连续渐变）
   - `minimalistMode`：布尔值；全局等效强制所有组件开启 `rawValue: true`，打造极简纯数值状态栏

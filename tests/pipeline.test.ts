@@ -2627,3 +2627,68 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(claudeStatusRes.status.harness.serviceStatus?.stale).toBe(true);
   });
 });
+
+describe('Claude Code 2.1.x context-scoped token totals', () => {
+  it('renders session token totals from the transcript when token widgets are active', async () => {
+    const tmpRoot = createTempDir('xsl-pipeline-claude-session-tokens-');
+    const transcriptPath = path.join(tmpRoot, 'session.jsonl');
+    const t0 = Date.parse('2026-12-06T10:00:00.000Z');
+    const records = Array.from({ length: 10 }, (_, i) =>
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(t0 + i * 60_000).toISOString(),
+        message: {
+          id: `msg-${i}`,
+          role: 'assistant',
+          usage: {
+            input_tokens: 5,
+            cache_read_input_tokens: 50_000,
+            cache_creation_input_tokens: 500,
+            output_tokens: 400,
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(transcriptPath, `${records.join('\n')}\n`, 'utf8');
+
+    // Real 2.1.x shape: `total_*_tokens` describe the last call (context), not the session.
+    const payload = {
+      session_id: 'cc-ctx-tokens',
+      cwd: tmpRoot,
+      transcript_path: transcriptPath,
+      cost: { total_duration_ms: 3_600_000, total_api_duration_ms: 40_000 },
+      context_window: {
+        context_window_size: 1_000_000,
+        total_input_tokens: 50_505,
+        total_output_tokens: 400,
+        current_usage: {
+          input_tokens: 5,
+          output_tokens: 400,
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: 50_000,
+        },
+      },
+    };
+    const cfg = createDefaultConfig();
+    cfg.lines = [
+      [
+        { id: '1', type: 'tokens-input' },
+        { id: '2', type: 'tokens-output' },
+        { id: '3', type: 'tokens-total', rawValue: true },
+      ],
+    ];
+    const res = await runPipeline(payload, {
+      harness: 'claude',
+      config: cfg,
+      cacheDir: createTempDir('xsl-pipeline-claude-session-tokens-cache-'),
+      env: { HOME: tmpRoot, XSTATUSLINE_NO_NETWORK: '1' },
+      terminalWidth: 120,
+      now: t0 + 10 * 60_000,
+    });
+    expect(res.status.tokens).toMatchObject({ input: 50, output: 4_000, total: 509_050 });
+    expect(res.plain).toContain('in 50');
+    expect(res.plain).toContain('out 4k');
+    expect(res.plain).toContain('509k');
+    expect(res.plain).not.toContain('50.5k');
+  });
+});

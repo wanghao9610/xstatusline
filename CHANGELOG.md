@@ -4,6 +4,14 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Claude `token-speed` stuck below ~10 tok/s**: Claude Code 2.1.x reports `context_window.total_output_tokens` scoped to the last API call (equal to `current_usage.output_tokens`) while `cost.total_api_duration_ms` is cumulative, so `output ÷ API time` collapsed toward zero. Native speed is now only derived from provably cumulative totals; otherwise the transcript enricher divides full-session transcript output tokens by the cumulative API duration (forcing the incremental full-session scan, and never dividing tail-only sums).
+- **Claude `tokens-input` / `tokens-output` / `tokens-total` showing the current context instead of session totals**: In Claude Code 2.1.x, `total_input_tokens` is the last call's context size (input + cache read/write) and `total_output_tokens` the last call's output. When these widgets are active, the transcript enricher now replaces them with full-session transcript sums deduped per `message.id` (non-cached input, output, and input + output + cache read/write for the total) via the incremental full-session scan, falling back to the payload values when only the transcript tail can be read (> 32 MiB). Configs without these widgets never open the transcript for it. The adapter also marks context-scoped `tokens.input` as cache-inclusive.
+- **`full-until-compact` shrinking too early on 1M-context models**: The 40-column reservation for Claude Code's auto-compact notice now triggers on token headroom (`<= 60k` tokens left, matching Claude Code's `53k` warning buffer plus slack) instead of a fixed `70%`, so 1M-context sessions keep full width (and lower-priority widgets such as the 5h/7d quotas) until ~94%. 200k windows still reserve at 70%.
+
 ## [0.3.0] - 2026-12-05
 
 ### Removed

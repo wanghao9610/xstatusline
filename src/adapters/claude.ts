@@ -319,11 +319,30 @@ export function parseClaudePayload(
     usedTokensFromCurrentUsage: useDerivedTurnUsedTokens,
   });
 
-  // Cumulative session totals (`total_input_tokens`/`total_output_tokens`) + turn-scoped
-  // `current_usage` cache fields. `tokensTotal` sums cumulative input + output without
-  // double-adding turn-only cache counts.
-  const tokensInput = asNonNegNumber(cwRaw?.total_input_tokens) ?? turnInput;
-  const tokensOutput = asNonNegNumber(cwRaw?.total_output_tokens) ?? turnOutput;
+  // `total_input_tokens`/`total_output_tokens` + turn-scoped `current_usage` cache fields.
+  // `tokensTotal` sums input + output without double-adding turn-only cache counts.
+  // NOTE: Claude Code 2.1.x reports these "totals" scoped to the current context (last API call:
+  // `total_output_tokens === current_usage.output_tokens`, `total_input_tokens` = input + cache
+  // tokens), not cumulative session totals; older payloads were cumulative.
+  const rawTotalInput = asNonNegNumber(cwRaw?.total_input_tokens);
+  const rawTotalOutput = asNonNegNumber(cwRaw?.total_output_tokens);
+  const tokensInput = rawTotalInput ?? turnInput;
+  const tokensOutput = rawTotalOutput ?? turnOutput;
+  // Totals are provably cumulative only when they exceed the last call's output. When they merely
+  // echo `current_usage`, dividing them by the cumulative `total_api_duration_ms` collapses tok/s
+  // toward zero, so native speed is skipped and `enrichTranscript` derives session output instead.
+  const totalsAreCumulative = rawTotalOutput !== undefined && rawTotalOutput > (turnOutput ?? 0);
+  // Context-scoped (or `current_usage`-only) totals are tagged so `enrichTranscript` can swap in
+  // full-session transcript sums when `tokens-input`/`tokens-output`/`tokens-total` are shown.
+  const totalsAreContextScoped =
+    !totalsAreCumulative && (tokensInput !== undefined || tokensOutput !== undefined);
+  // 2.1.x context-scoped `total_input_tokens` already includes the last call's cache read/write.
+  const turnCacheSum = (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
+  const contextInputIncludesCache =
+    totalsAreContextScoped &&
+    rawTotalInput !== undefined &&
+    turnCacheSum > 0 &&
+    rawTotalInput === (turnInput ?? 0) + turnCacheSum;
   const cachedRead = turnCachedRead;
   const cachedWrite = turnCachedWrite;
   const tokensTotal =
@@ -352,8 +371,13 @@ export function parseClaudePayload(
   const hasTurnCache = cachedRead !== undefined || cachedWrite !== undefined;
   setTokenCacheSemantics(tokens, {
     ...(hasTurnCache ? { cacheScope: 'turn' as const } : {}),
-    inputIncludesCache: false,
+    inputIncludesCache: contextInputIncludesCache,
     turnInputIncludesCache: false,
+    ...(totalsAreCumulative
+      ? { totalsScope: 'session' as const }
+      : totalsAreContextScoped
+        ? { totalsScope: 'context' as const }
+        : {}),
   });
 
   // Prompt cache telemetry (native `prompt_cache` preferred unless `caching_observed === false`;
@@ -428,10 +452,12 @@ export function parseClaudePayload(
         }
       : undefined;
 
-  // Native token speed from `cost.total_api_duration_ms` (>= 500ms guard)
+  // Native token speed from `cost.total_api_duration_ms` (>= 500ms guard), only when the token
+  // totals are cumulative (see `totalsAreCumulative`); otherwise the transcript enricher divides
+  // transcript session output by the same cumulative API duration.
   const apiDurationMs = asNumber(costRaw?.total_api_duration_ms);
   let speed: NormalizedStatusContext['speed'];
-  if (apiDurationMs !== undefined && apiDurationMs >= 500) {
+  if (totalsAreCumulative && apiDurationMs !== undefined && apiDurationMs >= 500) {
     const apiSec = apiDurationMs / 1000;
     const outputTokPerSec = tokensOutput !== undefined ? round2(tokensOutput / apiSec) : undefined;
     const inputTokPerSec = tokensInput !== undefined ? round2(tokensInput / apiSec) : undefined;
