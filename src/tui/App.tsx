@@ -615,6 +615,7 @@ function AppShell({
             <HarnessOverridesMenu
               config={state.draftConfig}
               activeScope={state.activeScope}
+              homeDir={homeDir}
               width={contentWidth}
               compact={layout.compact}
               layout={layout}
@@ -624,6 +625,16 @@ function AppShell({
                 dispatch({ type: 'NAVIGATE', screen: { name: 'main' } });
               }}
               onChangeConfig={handleConfigChange}
+              onOpenHostParams={(harnessId) =>
+                dispatch({
+                  type: 'NAVIGATE',
+                  screen: {
+                    name: 'install',
+                    hostParamsHarness: harnessId,
+                    returnTo: 'harness-overrides',
+                  },
+                })
+              }
               onBack={() => dispatch({ type: 'NAVIGATE', screen: { name: 'main' } })}
             />
           ) : state.screen.name === 'transfer' ? (
@@ -647,6 +658,9 @@ function AppShell({
               config={state.draftConfig}
               homeDir={homeDir}
               configPath={configPath}
+              initialHostParamsHarness={
+                state.screen.name === 'install' ? state.screen.hostParamsHarness : undefined
+              }
               width={contentWidth}
               compact={layout.compact}
               layout={layout}
@@ -656,7 +670,15 @@ function AppShell({
               }}
               onNotify={setToast}
               onStatusesUpdated={setHarnessStatuses}
-              onBack={() => dispatch({ type: 'NAVIGATE', screen: { name: 'main' } })}
+              onBack={() =>
+                dispatch({
+                  type: 'NAVIGATE',
+                  screen: {
+                    name:
+                      state.screen.name === 'install' ? (state.screen.returnTo ?? 'main') : 'main',
+                  },
+                })
+              }
             />
           )}
         </Box>

@@ -52,6 +52,8 @@ export interface InstallMenuProps {
   homeDir?: string;
   envPath?: string;
   configPath?: string;
+  /** Optional harness whose Host Parameters sub-view should open immediately on mount. */
+  initialHostParamsHarness?: PrimaryHarnessId;
   width?: number;
   compact?: boolean;
   layout?: LayoutTokens;
@@ -63,14 +65,15 @@ export interface InstallMenuProps {
 }
 
 const COMMAND_MODES: HarnessCommandMode[] = ['global', 'npx', 'local'];
+const HARNESS_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
 const COMMAND_MODE_LABELS: Record<HarnessCommandMode, string> = {
   global: 'global binary (xstatusline)',
   npx: 'npx (npx -y xstatusline@latest)',
   local: 'local build (node dist/cli.js)',
 };
 
-const CLAUDE_REFRESH_OPTIONS: ReadonlyArray<number | null> = [null, 5, 10, 30, 60];
-const GROK_REFRESH_OPTIONS: readonly number[] = [60, 300, 600];
+const CLAUDE_REFRESH_OPTIONS: ReadonlyArray<number | null> = [null, 1, 2, 5, 10, 30, 60];
+const GROK_REFRESH_OPTIONS: readonly number[] = [1, 2, 5, 10, 30, 60, 300, 600];
 
 const HARNESS_COL_WIDTH = 22;
 const VERSION_COL_WIDTH = 15;
@@ -88,7 +91,7 @@ type PendingDiffAction =
   | { kind: 'claude-hooks'; plans: InstallActionResult[] };
 
 interface HostParamsViewState {
-  harnessId: 'claude' | 'agy' | 'grok';
+  harnessId: PrimaryHarnessId;
   initialParams: HostStatuslineParams;
   draftParams: HostStatuslineParams;
   hooksStatus?: ClaudeSkillsHooksStatus;
@@ -96,7 +99,7 @@ interface HostParamsViewState {
 }
 
 function buildInitialDraftParams(
-  harnessId: 'claude' | 'agy' | 'grok',
+  harnessId: PrimaryHarnessId,
   inspected: HostStatuslineParams,
 ): HostStatuslineParams {
   if (harnessId === 'claude') {
@@ -110,8 +113,26 @@ function buildInitialDraftParams(
       agyStackWithDefault: inspected.agyStackWithDefault ?? false,
     };
   }
+  if (harnessId === 'grok') {
+    return {
+      grokRefreshInterval: inspected.grokRefreshInterval ?? 60,
+    };
+  }
+  return {};
+}
+
+function createHostParamsViewState(
+  harnessId: PrimaryHarnessId,
+  homeDir?: string,
+): HostParamsViewState {
+  const inspected = harnessId === 'codex' ? {} : inspectHostParams(harnessId, { homeDir });
+  const hooksStatus = harnessId === 'claude' ? inspectClaudeSkillsHooks({ homeDir }) : undefined;
   return {
-    grokRefreshInterval: inspected.grokRefreshInterval ?? 60,
+    harnessId,
+    initialParams: inspected,
+    draftParams: buildInitialDraftParams(harnessId, inspected),
+    hooksStatus,
+    selectedRow: 0,
   };
 }
 
@@ -139,7 +160,10 @@ function buildHostParamsPatch(view: HostParamsViewState): HostStatuslineParams {
   if (view.harnessId === 'agy') {
     return { agyStackWithDefault: view.draftParams.agyStackWithDefault ?? false };
   }
-  return { grokRefreshInterval: view.draftParams.grokRefreshInterval ?? 60 };
+  if (view.harnessId === 'grok') {
+    return { grokRefreshInterval: view.draftParams.grokRefreshInterval ?? 60 };
+  }
+  return {};
 }
 
 export function InstallMenu({
@@ -147,6 +171,7 @@ export function InstallMenu({
   homeDir,
   envPath,
   configPath,
+  initialHostParamsHarness,
   width = 76,
   compact = false,
   layout,
@@ -158,10 +183,15 @@ export function InstallMenu({
 }: InstallMenuProps): React.ReactElement {
   const [statuses, setStatuses] = useState<HarnessInstallStatus[]>([]);
   const [loading, setLoading] = useState(true);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedIndex, setSelectedIndex] = useState(() => {
+    const idx = initialHostParamsHarness ? HARNESS_ORDER.indexOf(initialHostParamsHarness) : -1;
+    return idx >= 0 ? idx : 0;
+  });
   const [commandMode, setCommandMode] = useState<HarnessCommandMode>('global');
   const [pendingAction, setPendingAction] = useState<PendingDiffAction | null>(null);
-  const [hostParamsView, setHostParamsView] = useState<HostParamsViewState | null>(null);
+  const [hostParamsView, setHostParamsView] = useState<HostParamsViewState | null>(() =>
+    initialHostParamsHarness ? createHostParamsViewState(initialHostParamsHarness, homeDir) : null,
+  );
   const [pendingCcImport, setPendingCcImport] = useState<UnifiedImportResult | null>(null);
   const [doctorOpen, setDoctorOpen] = useState(false);
 
@@ -214,22 +244,7 @@ export function InstallMenu({
     selectedStatus?.harnessId === 'claude' && selectedStatus.state === 'installed';
 
   const openHostParamsFor = (harnessId: PrimaryHarnessId) => {
-    if (harnessId === 'codex') {
-      onNotify({
-        kind: 'info',
-        text: 'Codex CLI has no host parameters (configure Codex mode in Terminal Options).',
-      });
-      return;
-    }
-    const inspected = inspectHostParams(harnessId, { homeDir });
-    const hooksStatus = harnessId === 'claude' ? inspectClaudeSkillsHooks({ homeDir }) : undefined;
-    setHostParamsView({
-      harnessId,
-      initialParams: inspected,
-      draftParams: buildInitialDraftParams(harnessId, inspected),
-      hooksStatus,
-      selectedRow: 0,
-    });
+    setHostParamsView(createHostParamsViewState(harnessId, homeDir));
   };
 
   const openClaudeHooksSyncPlan = () => {
@@ -250,6 +265,13 @@ export function InstallMenu({
   };
 
   const openHostParamsPlan = (view: HostParamsViewState) => {
+    if (view.harnessId === 'codex') {
+      onNotify({
+        kind: 'info',
+        text: 'Codex CLI host refresh is automatic via MCP (configure mode in Terminal Options).',
+      });
+      return;
+    }
     const patch = buildHostParamsPatch(view);
     const plan = updateHostParams(view.harnessId, patch, { homeDir, dryRun: true });
     if (!plan.success) {
@@ -582,10 +604,21 @@ export function InstallMenu({
     (input, key) => {
       if (!hostParamsView) return;
       const claudeInstalled = Boolean(hostParamsView.hooksStatus?.statusLineManaged);
-      const rowCount = hostParamsView.harnessId === 'claude' ? (claudeInstalled ? 3 : 2) : 1;
+      const rowCount =
+        hostParamsView.harnessId === 'claude'
+          ? claudeInstalled
+            ? 3
+            : 2
+          : hostParamsView.harnessId === 'grok'
+            ? 1
+            : 2;
 
       if (key.escape) {
-        setHostParamsView(null);
+        if (initialHostParamsHarness) {
+          onBack();
+        } else {
+          setHostParamsView(null);
+        }
         return;
       }
       if (key.upArrow || input === 'k') {
@@ -646,17 +679,19 @@ export function InstallMenu({
             );
           }
         } else if (hostParamsView.harnessId === 'agy') {
-          setHostParamsView((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  draftParams: {
-                    ...prev.draftParams,
-                    agyStackWithDefault: !prev.draftParams.agyStackWithDefault,
-                  },
-                }
-              : null,
-          );
+          if (row === 0) {
+            setHostParamsView((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    draftParams: {
+                      ...prev.draftParams,
+                      agyStackWithDefault: !prev.draftParams.agyStackWithDefault,
+                    },
+                  }
+                : null,
+            );
+          }
         } else if (hostParamsView.harnessId === 'grok') {
           const cur = hostParamsView.draftParams.grokRefreshInterval ?? 60;
           const idx = GROK_REFRESH_OPTIONS.indexOf(cur);
@@ -770,7 +805,13 @@ export function InstallMenu({
     const claudeInstalled = Boolean(hostParamsView.hooksStatus?.statusLineManaged);
     const usesSkills = config ? configUsesSkillsWidget(config) : false;
 
-    const paramRows: Array<{ label: string; value: string; hint?: string; on?: boolean }> = [];
+    const paramRows: Array<{
+      label: string;
+      value: string;
+      hint?: string;
+      on?: boolean;
+      readOnly?: boolean;
+    }> = [];
     if (hostParamsView.harnessId === 'claude') {
       const refreshVal = hostParamsView.draftParams.claudeRefreshInterval ?? null;
       const hideVim = hostParamsView.draftParams.claudeHideVimModeIndicator ?? false;
@@ -778,7 +819,7 @@ export function InstallMenu({
         {
           label: 'Refresh Interval',
           value: formatCycleValue(refreshVal === null ? 'off' : `${refreshVal}s`),
-          hint: '(off · 5s · 10s · 30s · 60s)',
+          hint: '(off · 1s · 2s · 5s · 10s · 30s · 60s)',
         },
         {
           label: 'Hide Vim Indicator',
@@ -799,19 +840,47 @@ export function InstallMenu({
       }
     } else if (hostParamsView.harnessId === 'agy') {
       const stack = hostParamsView.draftParams.agyStackWithDefault ?? false;
-      paramRows.push({
-        label: 'Stack With Default',
-        value: stack ? '[ON]' : '[OFF]',
-        on: stack,
-        hint: '(statusLine.stack_with_default)',
-      });
-    } else {
+      paramRows.push(
+        {
+          label: 'Stack With Default',
+          value: stack ? '[ON]' : '[OFF]',
+          on: stack,
+          hint: '(statusLine.stack_with_default)',
+        },
+        {
+          label: 'Refresh Interval',
+          value: 'event-driven',
+          hint: '(AGY host has no timer · read-only)',
+          readOnly: true,
+        },
+      );
+    } else if (hostParamsView.harnessId === 'grok') {
       const grokRefresh = hostParamsView.draftParams.grokRefreshInterval ?? 60;
       paramRows.push({
         label: 'Refresh Interval',
         value: formatCycleValue(`${grokRefresh}s`),
-        hint: '(60s · 300s · 600s)',
+        hint: '(1s · 2s · 5s · 10s · 30s · 60s · 300s · 600s)',
       });
+    } else if (hostParamsView.harnessId === 'codex') {
+      const codexStatus = statuses.find((s) => s.harnessId === 'codex');
+      const effectiveCodexMode = codexStatus?.mode ?? configuredCodexMode;
+      paramRows.push(
+        {
+          label: 'Refresh Interval',
+          value: effectiveCodexMode === 'legacy' ? 'native built-in' : '~1s (MCP live)',
+          hint:
+            effectiveCodexMode === 'legacy'
+              ? '(Codex legacy built-in · read-only)'
+              : '(Codex MCP polls automatically · read-only)',
+          readOnly: true,
+        },
+        {
+          label: 'Integration Mode',
+          value: effectiveCodexMode === 'legacy' ? 'legacy' : 'MCP',
+          hint: '(configure in Terminal Options · read-only)',
+          readOnly: true,
+        },
+      );
     }
 
     const pLabelWidth = computeColumnWidth(
@@ -833,14 +902,19 @@ export function InstallMenu({
             🔧 Host Parameters › <Text color={meta.accentColor}>{meta.emoji}</Text>{' '}
             {meta.displayName}
           </Text>
-          <Text color={TUI_COLORS.muted}>Preview diff on Enter</Text>
+          <Text color={TUI_COLORS.muted}>
+            {hostParamsView.harnessId === 'codex'
+              ? 'Read-only host telemetry'
+              : 'Preview diff on Enter'}
+          </Text>
         </Box>
 
         <Box flexDirection="column">
           {paramRows.map((row, idx) => {
             const isSelected = idx === hostParamsView.selectedRow;
-            const valueColor =
-              row.on !== undefined
+            const valueColor = row.readOnly
+              ? TUI_COLORS.muted
+              : row.on !== undefined
                 ? row.on
                   ? TUI_COLORS.success
                   : TUI_COLORS.muted
@@ -867,7 +941,7 @@ export function InstallMenu({
                     text: row.value,
                     width: row.hint && !tokens.compact ? pValueColWidth : undefined,
                     color: valueColor,
-                    bold: isSelected,
+                    bold: isSelected && !row.readOnly,
                   },
                   ...(row.hint && !tokens.compact
                     ? [{ text: row.hint, color: TUI_COLORS.muted }]
@@ -880,9 +954,11 @@ export function InstallMenu({
 
         <KeyHintBar
           hints={
-            hostParamsView.harnessId === 'claude' && claudeInstalled
-              ? '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · H Sync Skills Hooks · Esc Back'
-              : '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · Esc Back'
+            hostParamsView.harnessId === 'codex'
+              ? '↑↓/jk Inspect · Esc Back'
+              : hostParamsView.harnessId === 'claude' && claudeInstalled
+                ? '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · H Sync Skills Hooks · Esc Back'
+                : '↑↓/jk Field · ←→/Space Change · Enter Preview & Apply · Esc Back'
           }
           width={width}
           compact={tokens.compact}

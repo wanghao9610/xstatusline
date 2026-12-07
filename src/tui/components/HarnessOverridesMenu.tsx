@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Box, Text } from 'ink';
 import type { StatuslineConfig } from '../../config/schema.js';
 import type { PrimaryHarnessId } from '../../core/types.js';
+import { inspectHostParams } from '../../installers/manager.js';
 import { displayWidth, padRight, truncateAnsi } from '../../render/width.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
 import {
   HARNESS_META,
+  getEffectiveConfigForScope,
   resetHarnessOverride,
   summarizeHarnessOverride,
   type ConfigScope,
@@ -18,26 +20,50 @@ import { KeyHintBar } from './KeyHintBar.js';
 export interface HarnessOverridesMenuProps {
   config: StatuslineConfig;
   activeScope: ConfigScope;
+  homeDir?: string;
   width?: number;
   compact?: boolean;
   layout?: LayoutTokens;
   isActive?: boolean;
   onSelectScope: (scope: ConfigScope) => void;
   onChangeConfig: (next: StatuslineConfig) => void;
+  onOpenHostParams?: (harnessId: PrimaryHarnessId) => void;
   onBack: () => void;
 }
 
 const HARNESS_LIST: PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
 
+function formatHostRefreshSummary(
+  harnessId: PrimaryHarnessId,
+  config: StatuslineConfig,
+  homeDir?: string,
+): string {
+  if (harnessId === 'claude') {
+    const interval = inspectHostParams('claude', { homeDir }).claudeRefreshInterval;
+    return interval !== undefined && interval !== null ? `Refresh: ${interval}s` : 'Refresh: off';
+  }
+  if (harnessId === 'agy') {
+    return 'Refresh: event-driven';
+  }
+  if (harnessId === 'grok') {
+    const interval = inspectHostParams('grok', { homeDir }).grokRefreshInterval;
+    return interval !== undefined ? `Refresh: ${interval}s` : 'Refresh: default';
+  }
+  const codexMode = getEffectiveConfigForScope(config, 'codex').codex?.mode ?? 'mcp';
+  return codexMode === 'legacy' ? 'Refresh: built-in' : 'Refresh: ~1s (MCP)';
+}
+
 export function HarnessOverridesMenu({
   config,
   activeScope,
+  homeDir,
   width = 76,
   compact = false,
   layout,
   isActive = true,
   onSelectScope,
   onChangeConfig,
+  onOpenHostParams,
   onBack,
 }: HarnessOverridesMenuProps): React.ReactElement {
   const [selectedIndex, setSelectedIndex] = useState(() => {
@@ -46,6 +72,17 @@ export function HarnessOverridesMenu({
   });
   const [confirmReset, setConfirmReset] = useState<PrimaryHarnessId | null>(null);
   const tokens = resolveLayoutTokens(layout, width, compact);
+
+  const refreshSummaries = useMemo(
+    () =>
+      Object.fromEntries(
+        HARNESS_LIST.map((harnessId) => [
+          harnessId,
+          formatHostRefreshSummary(harnessId, config, homeDir),
+        ]),
+      ) as Record<PrimaryHarnessId, string>,
+    [config, homeDir],
+  );
 
   useSafeInput(
     (input, key) => {
@@ -63,6 +100,10 @@ export function HarnessOverridesMenu({
       }
       if (key.return) {
         onSelectScope(HARNESS_LIST[selectedIndex]);
+        return;
+      }
+      if ((input === 'p' || input === 'P') && onOpenHostParams) {
+        onOpenHostParams(HARNESS_LIST[selectedIndex]);
         return;
       }
       if (input === 'g') {
@@ -84,7 +125,14 @@ export function HarnessOverridesMenu({
     return formatIconLabel(meta.emoji, `${meta.displayName} (${harnessId})`);
   });
   const labelColWidth = computeColumnWidth(rowLabels, 28, 0);
-  const summaryMaxWidth = Math.max(16, width - 2 - labelColWidth - 3);
+  const showRefreshCol = !tokens.compact && width >= 72;
+  const refreshColWidth = showRefreshCol
+    ? computeColumnWidth(Object.values(refreshSummaries), 18, 0)
+    : 0;
+  const summaryMaxWidth = Math.max(
+    14,
+    width - 2 - labelColWidth - 3 - (showRefreshCol ? refreshColWidth + 3 : 0),
+  );
 
   return (
     <Box flexDirection="column" marginTop={tokens.sectionGap}>
@@ -116,6 +164,8 @@ export function HarnessOverridesMenu({
           const iconSlot = `${padRight(meta.emoji, 2)} `;
           const labelBody = `${meta.displayName} (${harnessId})`;
           const labelContentWidth = displayWidth(iconSlot) + displayWidth(labelBody);
+          const summaryContentWidth =
+            displayWidth(trimmedSummary) + (isCurrentScope ? displayWidth(' [Active]') : 0);
 
           return (
             <AlignedRow
@@ -154,7 +204,19 @@ export function HarnessOverridesMenu({
                       ) : null}
                     </>
                   ),
+                  ...(showRefreshCol
+                    ? { contentWidth: summaryContentWidth, width: summaryMaxWidth }
+                    : {}),
                 },
+                ...(showRefreshCol
+                  ? [
+                      {
+                        text: refreshSummaries[harnessId],
+                        width: refreshColWidth,
+                        color: TUI_COLORS.muted,
+                      },
+                    ]
+                  : []),
               ]}
             />
           );
@@ -180,7 +242,11 @@ export function HarnessOverridesMenu({
       ) : null}
 
       <KeyHintBar
-        hints="↑↓/jk Select · Enter Edit Scope · r Reset Selected · g Global Scope · Esc Back"
+        hints={
+          onOpenHostParams
+            ? '↑↓/jk Select · Enter Edit Scope · P Host Params · r Reset · g Global · Esc Back'
+            : '↑↓/jk Select · Enter Edit Scope · r Reset Selected · g Global Scope · Esc Back'
+        }
         width={width}
         compact={tokens.compact}
         layout={tokens}

@@ -721,6 +721,41 @@ describe('PowerlineSetup & HarnessOverridesMenu (ink-testing-library)', () => {
     unmount();
   });
 
+  it('invokes onOpenHostParams for the selected harness when pressing P in HarnessOverridesMenu', async () => {
+    const opened: string[] = [];
+    const cfg = createDefaultConfig();
+
+    const { lastFrame, stdin, unmount } = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <HarnessOverridesMenu
+          config={cfg}
+          activeScope="global"
+          width={96}
+          onSelectScope={() => {}}
+          onChangeConfig={() => {}}
+          onOpenHostParams={(harnessId) => {
+            opened.push(harnessId);
+          }}
+          onBack={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+
+    expect(lastFrame() ?? '').toContain('P Host Params');
+    // Default selected is claude -> press 'p'
+    stdin.write('p');
+    await tick();
+    // Move to agy (index 1) -> press 'P'
+    stdin.write('j');
+    await tick();
+    stdin.write('P');
+    await tick();
+
+    expect(opened).toEqual(['claude', 'agy']);
+    unmount();
+  });
+
   it('auto-syncs default start/end caps when cycling Separator Style while preserving explicit none/none caps', async () => {
     let latestConfig = createDefaultConfig();
 

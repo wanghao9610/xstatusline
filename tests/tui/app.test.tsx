@@ -584,12 +584,20 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
     await tick(80);
     expect(lastFrame() ?? '').toContain('Host Parameters');
     expect(lastFrame() ?? '').toContain('Refresh Interval');
+    expect(lastFrame() ?? '').toContain('(off · 1s · 2s · 5s · 10s · 30s · 60s)');
     expect(lastFrame() ?? '').toContain('Hide Vim Indicator');
     expect(lastFrame() ?? '').toContain('Sync Skills Hooks');
 
-    // Cycle Refresh Interval (off -> 5s), move down and toggle Hide Vim Indicator (OFF -> ON)
+    // Cycle Refresh Interval (off -> 1s -> 2s -> 5s), move down and toggle Hide Vim Indicator (OFF -> ON)
     stdin.write('\u001B[C');
     await tick(50);
+    expect(lastFrame() ?? '').toContain('1s');
+    stdin.write('\u001B[C');
+    await tick(50);
+    expect(lastFrame() ?? '').toContain('2s');
+    stdin.write('\u001B[C');
+    await tick(50);
+    expect(lastFrame() ?? '').toContain('5s');
     stdin.write('j');
     await tick(50);
     stdin.write(' ');
@@ -629,14 +637,24 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
     );
     expect(claudeAfterHooks.hooks?.UserPromptSubmit?.length).toBeGreaterThanOrEqual(1);
 
-    // Esc back to main InstallMenu, move to AGY (row 1), press 'p', toggle stack_with_default ON and apply
+    // Esc back to main InstallMenu, move to AGY (row 1), press 'p' -> shows Stack With Default + read-only Refresh Interval
     stdin.write('\u001B');
     await tick(60);
     stdin.write('j');
     await tick(50);
     stdin.write('p');
     await tick(80);
-    expect(lastFrame() ?? '').toContain('Stack With Default');
+    const agyParamsFrame = lastFrame() ?? '';
+    expect(agyParamsFrame).toContain('Stack With Default');
+    expect(agyParamsFrame).toContain('Refresh Interval');
+    expect(agyParamsFrame).toContain('event-driven');
+    // Moving to read-only Refresh Interval row and pressing Space must NOT toggle Stack With Default
+    stdin.write('j');
+    await tick(50);
+    stdin.write(' ');
+    await tick(50);
+    stdin.write('k');
+    await tick(50);
     stdin.write(' ');
     await tick(50);
     stdin.write('\r');
@@ -649,14 +667,16 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
     };
     expect(agyAfter.statusLine?.stack_with_default).toBe(true);
 
-    // Esc back, move to Grok (row 2), press 'p', cycle refresh_interval 60s -> 300s and apply
+    // Esc back, move to Grok (row 2), press 'p' -> aligned presets (1s · 2s · 5s · 10s · 30s · 60s · 300s · 600s), cycle 60s -> 300s and apply
     stdin.write('\u001B');
     await tick(60);
     stdin.write('j');
     await tick(50);
     stdin.write('p');
     await tick(80);
-    expect(lastFrame() ?? '').toContain('60s');
+    const grokParamsFrame = lastFrame() ?? '';
+    expect(grokParamsFrame).toContain('60s');
+    expect(grokParamsFrame).toContain('(1s · 2s · 5s · 10s · 30s · 60s · 300s · 600s)');
     stdin.write('\u001B[C');
     await tick(50);
     stdin.write('\r');
@@ -666,11 +686,23 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
     await tick(300);
     expect(fs.readFileSync(grokConfig, 'utf8')).toContain('refresh_interval = 300');
 
-    // Esc back, move to Codex (row 3), Enter plans Codex legacy auto-mapped from config (`current-dir`, `fast-mode`)
+    // Esc back, move to Codex (row 3), press 'p' -> shows read-only Codex host params (never Grok's Refresh Interval!)
     stdin.write('\u001B');
     await tick(60);
     stdin.write('j');
     await tick(50);
+    stdin.write('p');
+    await tick(80);
+    const codexParamsFrame = lastFrame() ?? '';
+    expect(codexParamsFrame).toContain('Host Parameters');
+    expect(codexParamsFrame).toContain('Codex CLI');
+    expect(codexParamsFrame).toContain('native built-in');
+    expect(codexParamsFrame).toContain('Integration Mode');
+    expect(codexParamsFrame).not.toContain('300s · 600s');
+    stdin.write('\u001B');
+    await tick(60);
+
+    // Enter plans Codex legacy auto-mapped from config (`current-dir`, `fast-mode`)
     stdin.write('\r');
     await tick(150);
     const codexPlanFrame = lastFrame() ?? '';
@@ -678,6 +710,71 @@ describe('TUI InstallMenu + InstallDiffModal + DoctorModal (sandboxed homeDir)',
     expect(codexPlanFrame).toContain('fast-mode');
     stdin.write('n');
     await tick(60);
+
+    unmount();
+  });
+
+  it('navigates from HarnessOverridesMenu via P directly into Host Parameters and returns cleanly on Esc', async () => {
+    const tmp = makeTempDir('xsl-tui-overrides-host-params-');
+    const claudeDir = path.join(tmp, '.claude');
+    const grokDir = path.join(tmp, '.grok');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(grokDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({
+        statusLine: {
+          type: 'command',
+          command: 'xstatusline --harness claude',
+          refreshInterval: 5,
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(grokDir, 'config.toml'),
+      '[ui.status_line]\ntype = "command"\ncommand = "xstatusline --harness grok"\nrefresh_interval = 2\n',
+      'utf8',
+    );
+
+    const { lastFrame, stdin, unmount } = render(
+      <App initialConfig={createDefaultConfig()} homeDir={tmp} />,
+    );
+    await tick(120);
+
+    // Navigate MainMenu -> Harness Overrides (index 5: lines, colors, powerline, terminal, global-overrides, harness-overrides)
+    for (let i = 0; i < 5; i += 1) {
+      stdin.write('j');
+      await tick(30);
+    }
+    stdin.write('\r');
+    await tick(100);
+
+    const overridesFrame = lastFrame() ?? '';
+    expect(overridesFrame).toContain('Harness Overrides');
+    expect(overridesFrame).toContain('Refresh: 5s');
+    expect(overridesFrame).toContain('Refresh: event-driven');
+    expect(overridesFrame).toContain('Refresh: 2s');
+    expect(overridesFrame).toContain('Refresh: ~1s (MCP)');
+    expect(overridesFrame).toContain('P Host Params');
+
+    // Move to Grok (row 2) and press 'p' -> jumps directly into Grok Host Parameters
+    stdin.write('j');
+    await tick(40);
+    stdin.write('j');
+    await tick(40);
+    stdin.write('p');
+    await tick(100);
+
+    const grokHostParams = lastFrame() ?? '';
+    expect(grokHostParams).toContain('Host Parameters');
+    expect(grokHostParams).toContain('Grok CLI');
+    expect(grokHostParams).toContain('2s');
+
+    // Press Esc -> returns directly back to Harness Overrides
+    stdin.write('\u001B');
+    await tick(100);
+    expect(lastFrame() ?? '').toContain('Harness Overrides');
 
     unmount();
   });

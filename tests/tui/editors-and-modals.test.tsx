@@ -1054,23 +1054,37 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
     await tick();
     const frame = stripAnsiCodes(lastFrame() ?? '');
     expect(frame).toContain('Git Cache TTL');
+    expect(frame).toContain('2s (default)');
+    expect(frame).not.toContain('0 (mtime)');
     expect(frame).toContain('Custom Cmd Cache TTL');
     expect(frame).toContain('Width Cache TTL');
 
-    // Move down 7 rows to Row 7 (Git Cache TTL): 0 -> 2s -> 5s, then 'r' resets
+    // Move down 7 rows to Row 7 (Git Cache TTL): undefined (`2s (default)`) -> 5s -> 15s,
+    // Left Arrow steps back -> 5s -> 2s -> 0 (`0 (mtime)`), then 'r' resets to `2s (default)`
     for (let i = 0; i < 7; i += 1) {
       stdin.write('j');
       await tick();
     }
     stdin.write('\u001B[C');
     await tick();
-    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(2);
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(5);
     stdin.write('\u001B[C');
     await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(15);
+    stdin.write('\u001B[D');
+    await tick();
     expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(5);
+    stdin.write('\u001B[D');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(2);
+    stdin.write('\u001B[D');
+    await tick();
+    expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBe(0);
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('0 (mtime)');
     stdin.write('r');
     await tick();
     expect(latestConfig.overrides.claude?.cache?.gitTtlSeconds).toBeUndefined();
+    expect(stripAnsiCodes(lastFrame() ?? '')).toContain('2s (default)');
 
     // Row 8 (Custom Cmd Cache TTL): 0s -> 5s
     stdin.write('j');

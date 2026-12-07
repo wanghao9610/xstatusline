@@ -55,8 +55,10 @@ const OVERRIDE_ROW_COUNT = 10;
 const GLOBAL_ROW_COUNT = 13;
 
 function formatGitTtl(seconds: number | undefined): string {
-  const val = seconds ?? 0;
-  return val === 0 ? '0 (mtime)' : `${val}s`;
+  if (seconds === undefined) {
+    return '2s (default)';
+  }
+  return seconds === 0 ? '0 (mtime)' : `${seconds}s`;
 }
 
 function formatSecondsTtl(seconds: number | undefined): string {
@@ -160,9 +162,9 @@ export function TerminalOptionsMenu({
       return;
     }
     if (row === 7) {
-      const cur = effective.cache?.gitTtlSeconds ?? 0;
+      const cur = effective.cache?.gitTtlSeconds ?? 2;
       const idx = GIT_CACHE_TTL_OPTIONS.indexOf(cur);
-      const base = idx >= 0 ? idx : 0;
+      const base = idx >= 0 ? idx : 1;
       const next =
         GIT_CACHE_TTL_OPTIONS[
           (base + dir + GIT_CACHE_TTL_OPTIONS.length) % GIT_CACHE_TTL_OPTIONS.length

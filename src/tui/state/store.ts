@@ -15,7 +15,11 @@ export type TuiScreen =
   | { name: 'terminal' }
   | { name: 'global-overrides' }
   | { name: 'harness-overrides' }
-  | { name: 'install' }
+  | {
+      name: 'install';
+      hostParamsHarness?: PrimaryHarnessId;
+      returnTo?: 'main' | 'harness-overrides';
+    }
   | { name: 'transfer' };
 
 export interface ToastMessage {
