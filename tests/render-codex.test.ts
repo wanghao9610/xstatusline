@@ -43,7 +43,15 @@ const CODEX_STATE_FIXTURE = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'fixtures', 'codex-state.json'), 'utf8'),
 );
 
-const VALID_CODEX_ELEMENT_TYPES = new Set(['row', 'text', 'link', 'bold', 'italic', 'underline']);
+const VALID_CODEX_ELEMENT_TYPES = new Set([
+  'col',
+  'row',
+  'text',
+  'link',
+  'bold',
+  'italic',
+  'underline',
+]);
 const VALID_CODEX_NAMED_COLORS = new Set([
   'primary',
   'surface',
@@ -88,6 +96,16 @@ function assertValidCodexTree(tree: CodexUiTree): void {
     }
     expect(VALID_CODEX_ELEMENT_TYPES.has(node.type)).toBe(true);
     expect(Array.isArray(node.children)).toBe(true);
+
+    if (node.type === 'col') {
+      expect(typeof node.props.gap).toBe('number');
+      expect(Number.isInteger(node.props.gap)).toBe(true);
+      expect(node.props.gap).toBeGreaterThanOrEqual(0);
+      // Codex `ColProps` ONLY accepts `gap` (no `background`, `wrap`, or `justify`).
+      expect('background' in node.props).toBe(false);
+      expect('wrap' in node.props).toBe(false);
+      expect('justify' in node.props).toBe(false);
+    }
 
     if (node.type === 'row') {
       expect(typeof node.props.gap).toBe('number');
@@ -1089,21 +1107,30 @@ describe('renderCodexUiTree', () => {
     expect(rightPreview.endsWith('$0.25')).toBe(true);
     expect(rightPreview.startsWith(' ')).toBe(true);
 
-    // 4. Multi-line flattening when maxLines allows > 1 line
+    // 4. Multi-line vertical stacking via `col` when maxLines allows > 1 line
     const twoLines: RenderedLine[] = [
       { segments: [createWidgetSegment({ id: 'l1', widgetType: 'model', text: 'GPT-6.2-Sol' })] },
       { segments: [createWidgetSegment({ id: 'l2', widgetType: 'git-branch', text: 'main' })] },
     ];
-    const flatTree = renderCodexUiTree(twoLines, { ...baseConfig, maxLines: 2 }, status);
-    assertValidCodexTree(flatTree);
-    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(flatTree, 80))).toContain(
-      'GPT-6.2-Sol │ main',
-    );
+    const stackedTree = renderCodexUiTree(twoLines, { ...baseConfig, maxLines: 2 }, status);
+    assertValidCodexTree(stackedTree);
+    expect(stackedTree && typeof stackedTree === 'object' && stackedTree.type === 'col').toBe(true);
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(stackedTree, 80))).toBe('GPT-6.2-Sol\nmain');
   });
 
   it('preserves spacing for merged widgets via row gap=1 (merge) vs gap=0 (merge-no-pad) without bare ASCII space row children', () => {
     const assertNoBareSpaceRowChild = (node: CodexUiTree): void => {
       if (!node || typeof node === 'string') return;
+      if (node.type === 'col') {
+        expect(typeof node.props.gap).toBe('number');
+        expect(Number.isInteger(node.props.gap)).toBe(true);
+        expect(node.props.gap).toBeGreaterThanOrEqual(0);
+        // Codex `ColProps` ONLY accepts `gap` (no `background`, `wrap`, or `justify`).
+        expect('background' in node.props).toBe(false);
+        expect('wrap' in node.props).toBe(false);
+        expect('justify' in node.props).toBe(false);
+      }
+
       if (node.type === 'row') {
         for (const child of node.children) {
           if (typeof child === 'string') {
@@ -1610,6 +1637,516 @@ describe('renderCodexUiTree', () => {
     // Warning row uses danger hex (#f79db5 in catppuccin-mocha) and dark #1e1e2e fg (protected from gradient)
     expect(json).toContain('"background":"#f79db5"');
     expect(json).toContain('"color":"#1e1e2e"');
+  });
+
+  it('stacks multi-line Codex layouts in a col container with independent per-line flex alignment and width fitting', () => {
+    const twoFlexLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'l1-model',
+            widgetType: 'model',
+            text: 'GPT-6.2-Sol (xhigh)',
+            fg: 'widgets.model',
+            priority: 92,
+          }),
+          createWidgetSegment({
+            id: 'l1-ctx',
+            widgetType: 'context-length',
+            text: '0/1M',
+            fg: 'muted',
+            mergeWithNext: true,
+            priority: 75,
+          }),
+          createWidgetSegment({
+            id: 'l1-pct',
+            widgetType: 'context-percentage',
+            text: '0%',
+            fg: 'muted',
+            priority: 85,
+          }),
+          createWidgetSegment({
+            id: 'l1-cache',
+            widgetType: 'cache-rate',
+            text: '0%',
+            fg: 'muted',
+            priority: 54,
+          }),
+          createWidgetSegment({
+            id: 'l1-speed',
+            widgetType: 'token-speed',
+            text: '0.0 t/s',
+            fg: 'muted',
+            priority: 58,
+          }),
+          createFlexSegment('l1-flex-1'),
+          createWidgetSegment({
+            id: 'l1-cwd',
+            widgetType: 'cwd',
+            text: 'xstatusline',
+            fg: 'widgets.cwd',
+            priority: 88,
+          }),
+          createWidgetSegment({
+            id: 'l1-branch',
+            widgetType: 'git-branch',
+            text: 'main',
+            fg: 'widgets.gitBranch',
+            priority: 84,
+          }),
+          createFlexSegment('l1-flex-2'),
+          createWidgetSegment({
+            id: 'l1-5h',
+            widgetType: 'rate-limit-5h',
+            text: '5h 24% (1h33m)',
+            fg: 'widgets.quota',
+            priority: 80,
+          }),
+          createWidgetSegment({
+            id: 'l1-7d',
+            widgetType: 'rate-limit-weekly',
+            text: '7d 33% (2d23h)',
+            fg: 'widgets.quota',
+            priority: 62,
+          }),
+        ],
+      },
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'l2-harness',
+            widgetType: 'harness',
+            text: 'Codex',
+            fg: 'widgets.harness',
+            bold: false,
+            priority: 95,
+          }),
+          createFlexSegment('l2-flex-1'),
+          createWidgetSegment({
+            id: 'l2-clock',
+            widgetType: 'session-clock',
+            text: '0s',
+            fg: 'muted',
+            bold: false,
+            priority: 45,
+          }),
+          createWidgetSegment({
+            id: 'l2-turns',
+            widgetType: 'turn-count',
+            text: '0 turns',
+            fg: 'muted',
+            bold: false,
+            priority: 38,
+          }),
+          createWidgetSegment({
+            id: 'l2-tot',
+            widgetType: 'tokens-total',
+            text: 'tot 0',
+            fg: 'widgets.session',
+            bold: false,
+            priority: 50,
+          }),
+          createFlexSegment('l2-flex-2'),
+          createWidgetSegment({
+            id: 'l2-sid',
+            widgetType: 'session-id',
+            text: '019a1234-5678-7a',
+            fg: 'widgets.session',
+            bold: false,
+            priority: 20,
+          }),
+          createWidgetSegment({
+            id: 'l2-ver',
+            widgetType: 'version',
+            text: 'v0.174.0',
+            fg: '#6ee7a8',
+            bold: false,
+            priority: 25,
+          }),
+        ],
+      },
+    ];
+
+    const multiLineConfig = { ...baseConfig, maxLines: undefined };
+    const wideStatus = { ...status, terminal: { ...status.terminal, width: 135 } };
+    const tree = renderCodexUiTree(twoFlexLines, multiLineConfig, wideStatus);
+    expect(tree).not.toBeNull();
+    assertValidCodexTree(tree);
+    expect(tree && typeof tree === 'object' && tree.type === 'col').toBe(true);
+    if (tree && typeof tree === 'object' && tree.type === 'col') {
+      expect(tree.props.gap).toBe(0);
+      expect(tree.children).toHaveLength(2);
+      for (const child of tree.children) {
+        expect(child && typeof child === 'object' && child.type === 'row').toBe(true);
+        if (child && typeof child === 'object' && child.type === 'row') {
+          expect(child.props.justify).toBe('between');
+        }
+      }
+    }
+
+    const previewLines = stripAnsiCodes(renderCodexTreePreviewAnsi(tree, 135)).split('\n');
+    expect(previewLines).toHaveLength(2);
+    expect(displayWidth(previewLines[0])).toBe(135);
+    expect(displayWidth(previewLines[1])).toBe(135);
+    expect(previewLines[0]).toContain('GPT-6.2-Sol (xhigh)');
+    expect(previewLines[0]).toContain('7d 33% (2d23h)');
+    expect(previewLines[1]).toContain('Codex');
+    expect(previewLines[1]).toContain('0s │ 0 turns │ tot 0');
+    expect(previewLines[1]).toContain('019a1234-5678-7a │ v0.174.0');
+
+    // Narrow width: Line 1 drops its own low-priority pills while Line 2 stays completely intact!
+    const narrowStatus = { ...status, terminal: { ...status.terminal, width: 85 } };
+    const narrowTree = renderCodexUiTree(twoFlexLines, multiLineConfig, narrowStatus);
+    assertValidCodexTree(narrowTree);
+    expect(measureCodexUiTreeWidth(narrowTree)).toBeLessThanOrEqual(85);
+    const narrowPreviewLines = stripAnsiCodes(renderCodexTreePreviewAnsi(narrowTree, 85)).split(
+      '\n',
+    );
+    expect(narrowPreviewLines).toHaveLength(2);
+    expect(displayWidth(narrowPreviewLines[0])).toBeLessThanOrEqual(85);
+    expect(displayWidth(narrowPreviewLines[1])).toBe(85);
+    expect(narrowPreviewLines[0]).not.toContain('0.0 t/s');
+    expect(narrowPreviewLines[1]).toContain('0s │ 0 turns │ tot 0');
+    expect(narrowPreviewLines[1]).toContain('019a1234-5678-7a │ v0.174.0');
+
+    // maxLines: 1 or empty second line unwraps to a direct `row` without a `col` container
+    const singleLineTree = renderCodexUiTree(
+      twoFlexLines,
+      { ...baseConfig, maxLines: 1 },
+      wideStatus,
+    );
+    assertValidCodexTree(singleLineTree);
+    expect(singleLineTree && typeof singleLineTree === 'object' && singleLineTree.type).toBe('row');
+
+    const emptySecondLineTree = renderCodexUiTree(
+      [twoFlexLines[0], { segments: [] }],
+      multiLineConfig,
+      wideStatus,
+    );
+    assertValidCodexTree(emptySecondLineTree);
+    expect(
+      emptySecondLineTree && typeof emptySecondLineTree === 'object' && emptySecondLineTree.type,
+    ).toBe('row');
+  });
+
+  it('handles multi-line Codex edge cases: maxItems across lines, bare-string wrapping, continueThemeAcrossLines, node-limit drops, and col gap preview', () => {
+    const twoLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({ id: 'a1', widgetType: 'model', text: 'ModelA', priority: 90 }),
+          createWidgetSegment({ id: 'a2', widgetType: 'cache-rate', text: 'CacheA', priority: 30 }),
+        ],
+      },
+      {
+        segments: [
+          createWidgetSegment({ id: 'b1', widgetType: 'harness', text: 'Codex', priority: 95 }),
+          createWidgetSegment({ id: 'b2', widgetType: 'version', text: 'v0.174.0', priority: 20 }),
+        ],
+      },
+    ];
+
+    // 1. `codex.maxItems` keeps top-N across all lines and unwraps `col` if only 1 line survives
+    const capped2 = renderCodexUiTree(
+      twoLines,
+      { ...baseConfig, maxLines: 2, codex: { mode: 'mcp', maxItems: 2, compact: false } },
+      status,
+    );
+    assertValidCodexTree(capped2);
+    expect(capped2 && typeof capped2 === 'object' && capped2.type).toBe('col');
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(capped2, 80))).toBe('ModelA\nCodex');
+
+    const capped1 = renderCodexUiTree(
+      twoLines,
+      { ...baseConfig, maxLines: 2, codex: { mode: 'mcp', maxItems: 1, compact: false } },
+      status,
+    );
+    assertValidCodexTree(capped1);
+    expect(capped1 && typeof capped1 === 'object' && capped1.type).toBe('row');
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(capped1, 80))).toBe('Codex');
+
+    // 2. Ultra-narrow width bare-string failsafe wraps strings in `text` inside `col` so lines stay separate
+    const ultraNarrowStatus = { ...status, terminal: { ...status.terminal, width: 10 } };
+    const ultraNarrowLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'u1',
+            widgetType: 'model',
+            text: 'VeryLongModelNameHere',
+            priority: 90,
+          }),
+        ],
+      },
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'u2',
+            widgetType: 'session-name',
+            text: 'VeryLongSessionTitle',
+            priority: 80,
+          }),
+        ],
+      },
+    ];
+    const ultraNarrowTree = renderCodexUiTree(
+      ultraNarrowLines,
+      {
+        ...baseConfig,
+        maxLines: 2,
+        powerline: { ...baseConfig.powerline, enabled: true, style: 'arrow' },
+      },
+      ultraNarrowStatus,
+    );
+    assertValidCodexTree(ultraNarrowTree);
+    expect(measureCodexUiTreeWidth(ultraNarrowTree)).toBeLessThanOrEqual(10);
+    expect(ultraNarrowTree && typeof ultraNarrowTree === 'object' && ultraNarrowTree.type).toBe(
+      'col',
+    );
+    if (ultraNarrowTree && typeof ultraNarrowTree === 'object' && ultraNarrowTree.type === 'col') {
+      expect(ultraNarrowTree.children).toHaveLength(2);
+      for (const child of ultraNarrowTree.children) {
+        expect(typeof child).not.toBe('string');
+      }
+    }
+    const ultraPreviewLines = stripAnsiCodes(renderCodexTreePreviewAnsi(ultraNarrowTree, 10)).split(
+      '\n',
+    );
+    expect(ultraPreviewLines).toHaveLength(2);
+    expect(displayWidth(ultraPreviewLines[0])).toBeLessThanOrEqual(10);
+    expect(displayWidth(ultraPreviewLines[1])).toBeLessThanOrEqual(10);
+
+    // 3. Unstyled (`colorLevel: 'none'`, `globalBold: false`) flex row wraps bare strings in `text`
+    // so Codex's `justify: 'between'` never merges adjacent bare strings into a single item.
+    const unstyledFlexTree = renderCodexUiTree(
+      [
+        {
+          segments: [
+            createWidgetSegment({ id: 'uf1', widgetType: 'harness', text: 'Codex', priority: 90 }),
+            createFlexSegment('uf-flex'),
+            createWidgetSegment({ id: 'uf2', widgetType: 'version', text: 'v0.174', priority: 80 }),
+          ],
+        },
+      ],
+      { ...baseConfig, colorLevel: 'none', globalBold: false },
+      status,
+    );
+    assertValidCodexTree(unstyledFlexTree);
+    if (
+      unstyledFlexTree &&
+      typeof unstyledFlexTree === 'object' &&
+      unstyledFlexTree.type === 'row'
+    ) {
+      expect(unstyledFlexTree.props.justify).toBe('between');
+      expect(unstyledFlexTree.children).toHaveLength(2);
+      expect(typeof unstyledFlexTree.children[0]).not.toBe('string');
+      expect(typeof unstyledFlexTree.children[1]).not.toBe('string');
+    }
+
+    // 4. `powerline.continueThemeAcrossLines` advances segment background palette across lines
+    const plLines: RenderedLine[] = [
+      { segments: [createWidgetSegment({ id: 'p1', widgetType: 'model', text: 'M1' })] },
+      { segments: [createWidgetSegment({ id: 'p2', widgetType: 'git-branch', text: 'B1' })] },
+    ];
+    const plResetTree = renderCodexUiTree(
+      plLines,
+      {
+        ...baseConfig,
+        maxLines: 2,
+        powerline: {
+          ...baseConfig.powerline,
+          enabled: true,
+          style: 'none',
+          continueThemeAcrossLines: false,
+        },
+      },
+      status,
+    );
+    const plContinueTree = renderCodexUiTree(
+      plLines,
+      {
+        ...baseConfig,
+        maxLines: 2,
+        powerline: {
+          ...baseConfig.powerline,
+          enabled: true,
+          style: 'none',
+          continueThemeAcrossLines: true,
+        },
+      },
+      status,
+    );
+    assertValidCodexTree(plResetTree);
+    assertValidCodexTree(plContinueTree);
+    const getFirstRowBg = (node: CodexElement | null): string | null | undefined => {
+      if (!node || typeof node === 'string' || node.type !== 'row') return undefined;
+      if (node.props.background) return node.props.background;
+      for (const ch of node.children) {
+        const bg = getFirstRowBg(ch);
+        if (bg) return bg;
+      }
+      return undefined;
+    };
+    if (
+      plResetTree &&
+      typeof plResetTree === 'object' &&
+      plResetTree.type === 'col' &&
+      plContinueTree &&
+      typeof plContinueTree === 'object' &&
+      plContinueTree.type === 'col'
+    ) {
+      expect(getFirstRowBg(plResetTree.children[0])).toBe(getFirstRowBg(plResetTree.children[1]));
+      expect(getFirstRowBg(plContinueTree.children[0])).not.toBe(
+        getFirstRowBg(plContinueTree.children[1]),
+      );
+    }
+
+    // 5. Multi-line stress test enforces <= 256 nodes across both lines
+    const makeManySegments = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) =>
+        createWidgetSegment({
+          id: `${prefix}-${idx}`,
+          widgetType: 'custom-text',
+          text: `${prefix}${idx} (info)`,
+          fg: 'accent',
+          dim: 'parens',
+          priority: 100 - idx,
+        }),
+      );
+    const stressMultiLineTree = renderCodexUiTree(
+      [{ segments: makeManySegments('A', 40) }, { segments: makeManySegments('B', 40) }],
+      {
+        ...baseConfig,
+        maxLines: 2,
+        truncateMode: 'none',
+        powerline: { ...baseConfig.powerline, enabled: true, style: 'arrow' },
+      },
+      { ...status, terminal: { ...status.terminal, width: 400 } },
+    );
+    assertValidCodexTree(stressMultiLineTree);
+    expect(measureCodexUiTree(stressMultiLineTree).nodeCount).toBeLessThanOrEqual(
+      CODEX_LIMITS.MAX_NODES,
+    );
+
+    // 6. Preview renderer respects `col` gap > 0 and per-line maxWidth truncation
+    const spacedCol: CodexUiTree = {
+      type: 'col',
+      props: { gap: 1 },
+      children: [
+        { type: 'row', props: { gap: 1, wrap: 'nowrap' }, children: ['LineOneLongText'] },
+        { type: 'row', props: { gap: 1, wrap: 'nowrap' }, children: ['LineTwoLongText'] },
+      ],
+    };
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(spacedCol, 8, false))).toBe(
+      'LineOne…\n\nLineTwo…',
+    );
+  });
+
+  it('preserves bare-string gaps in unstyled left/right rows and prevents mergeWithNext leaks on item drops', () => {
+    const unstyledConfig = {
+      ...baseConfig,
+      maxLines: 2,
+      colorLevel: 'none' as const,
+      globalBold: false,
+    };
+
+    // 1. Left-aligned row omits `justify` so Codex keeps `gap: 1` between authored bare strings;
+    //    right-aligned (`justify: 'end'`) row wraps bare strings in `text` so Codex never merges them.
+    const unstyledTwoLines: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({ id: 'u1', widgetType: 'model', text: 'GPT-6.2-Sol', priority: 90 }),
+          createWidgetSegment({ id: 'u2', widgetType: 'git-branch', text: 'main', priority: 80 }),
+          createWidgetSegment({ id: 'u3', widgetType: 'cwd', text: 'xstatusline', priority: 70 }),
+        ],
+      },
+      {
+        segments: [
+          createFlexSegment('uf-lead'),
+          createWidgetSegment({ id: 'u4', widgetType: 'harness', text: 'Codex', priority: 85 }),
+          createWidgetSegment({ id: 'u5', widgetType: 'version', text: 'v0.174.0', priority: 75 }),
+        ],
+      },
+    ];
+    const unstyledTree = renderCodexUiTree(unstyledTwoLines, unstyledConfig, status);
+    assertValidCodexTree(unstyledTree);
+    expect(unstyledTree && typeof unstyledTree === 'object' && unstyledTree.type === 'col').toBe(
+      true,
+    );
+    if (unstyledTree && typeof unstyledTree === 'object' && unstyledTree.type === 'col') {
+      const row1 = unstyledTree.children[0];
+      const row2 = unstyledTree.children[1];
+      expect(row1 && typeof row1 === 'object' && row1.type === 'row').toBe(true);
+      if (row1 && typeof row1 === 'object' && row1.type === 'row') {
+        expect(row1.props.justify).toBeUndefined();
+      }
+      expect(row2 && typeof row2 === 'object' && row2.type === 'row').toBe(true);
+      if (row2 && typeof row2 === 'object' && row2.type === 'row') {
+        expect(row2.props.justify).toBe('end');
+        for (const ch of row2.children) {
+          expect(typeof ch).not.toBe('string');
+        }
+      }
+    }
+    const previewLines = stripAnsiCodes(renderCodexTreePreviewAnsi(unstyledTree, 50, false)).split(
+      '\n',
+    );
+    expect(previewLines).toHaveLength(2);
+    expect(previewLines[0]).toBe('GPT-6.2-Sol │ main │ xstatusline');
+    expect(displayWidth(previewLines[1])).toBe(50);
+    expect(previewLines[1].endsWith('Codex │ v0.174.0')).toBe(true);
+
+    // 2. Width measurer and preview renderer mirror Codex `RowProps` bare-string grouping:
+    //    explicit `justify` merges adjacent bare strings without `gap`; omitted `justify` keeps `gap`.
+    const justifiedBareRow: CodexUiTree = {
+      type: 'row',
+      props: { gap: 1, wrap: 'nowrap', justify: 'start' },
+      children: ['A', '│', 'B'],
+    };
+    const plainBareRow: CodexUiTree = {
+      type: 'row',
+      props: { gap: 1, wrap: 'nowrap' },
+      children: ['A', '│', 'B'],
+    };
+    expect(measureCodexUiTreeWidth(justifiedBareRow)).toBe(3);
+    expect(renderCodexTreePreviewAnsi(justifiedBareRow, 20, false)).toBe('A│B');
+    expect(measureCodexUiTreeWidth(plainBareRow)).toBe(5);
+    expect(renderCodexTreePreviewAnsi(plainBareRow, 20, false)).toBe('A │ B');
+
+    // 3. Dropping the right-hand partner of a `mergeWithNext` widget via `codex.maxItems`
+    //    must clear the stale merge flag rather than merging into the next unrelated widget.
+    const mergeDropLine: RenderedLine[] = [
+      {
+        segments: [
+          createWidgetSegment({
+            id: 'm1',
+            widgetType: 'context-length',
+            text: '0/1M',
+            mergeWithNext: true,
+            mergeNoPad: true,
+            priority: 90,
+          }),
+          createWidgetSegment({
+            id: 'm2',
+            widgetType: 'context-percentage',
+            text: '0%',
+            priority: 10,
+          }),
+          createWidgetSegment({
+            id: 'm3',
+            widgetType: 'git-branch',
+            text: 'main',
+            priority: 80,
+          }),
+        ],
+      },
+    ];
+    const prunedTree = renderCodexUiTree(
+      mergeDropLine,
+      { ...baseConfig, codex: { mode: 'mcp', maxItems: 2, compact: false } },
+      status,
+    );
+    assertValidCodexTree(prunedTree);
+    expect(stripAnsiCodes(renderCodexTreePreviewAnsi(prunedTree, 60))).toBe('0/1M │ main');
   });
 });
 

@@ -33,6 +33,14 @@ export type CodexHexColor = `#${string}`;
 
 export type CodexColor = CodexThemeColor | CodexAnsiColor | CodexStatusColor | CodexHexColor;
 
+export interface CodexColElement {
+  type: 'col';
+  props: {
+    gap: number;
+  };
+  children: Array<CodexElement | null>;
+}
+
 export interface CodexRowElement {
   type: 'row';
   props: {
@@ -70,7 +78,12 @@ export interface CodexInlineStyleElement {
 }
 
 export type CodexElement =
-  string | CodexRowElement | CodexTextElement | CodexLinkElement | CodexInlineStyleElement;
+  | string
+  | CodexColElement
+  | CodexRowElement
+  | CodexTextElement
+  | CodexLinkElement
+  | CodexInlineStyleElement;
 
 export type CodexUiTree = CodexElement | null;
 
@@ -247,9 +260,10 @@ export function measureCodexUiTree(tree: CodexUiTree): CodexTreeMetrics {
 }
 
 /**
- * Measure the minimum single-line terminal column width required to render a `CodexUiTree`
- * without wrapping in Codex CLI 0.173+ (mirroring `PreparedNode::from_node`, which drops
- * standalone ASCII-whitespace-only string children inside `row` containers before applying `gap`).
+ * Measure the minimum terminal column width required to render a `CodexUiTree` without
+ * horizontal wrapping in Codex CLI 0.173+ (mirroring `PreparedNode::from_node`, which drops
+ * standalone ASCII-whitespace-only string children inside `row` containers before applying `gap`,
+ * and takes the maximum child width across vertically stacked `col` items).
  */
 export function measureCodexUiTreeWidth(tree: CodexUiTree): number {
   if (tree === null) {
@@ -258,21 +272,75 @@ export function measureCodexUiTreeWidth(tree: CodexUiTree): number {
   if (typeof tree === 'string') {
     return displayWidth(tree);
   }
-  if (tree.type === 'row') {
-    let total = 0;
-    let nonEmptyChildren = 0;
+  if (tree.type === 'col') {
+    let maxChildWidth = 0;
+    let pendingStringWidth = 0;
+    const flushPendingStrings = (): void => {
+      if (pendingStringWidth > maxChildWidth) {
+        maxChildWidth = pendingStringWidth;
+      }
+      pendingStringWidth = 0;
+    };
     for (const child of tree.children) {
       if (child === null) {
         continue;
       }
-      if (typeof child === 'string' && CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(child)) {
+      if (typeof child === 'string') {
+        if (CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(child)) {
+          continue;
+        }
+        pendingStringWidth += displayWidth(child);
         continue;
+      }
+      flushPendingStrings();
+      const childWidth = measureCodexUiTreeWidth(child);
+      if (childWidth > maxChildWidth) {
+        maxChildWidth = childWidth;
+      }
+    }
+    flushPendingStrings();
+    return maxChildWidth;
+  }
+  if (tree.type === 'row') {
+    const groupAdjacentStrings = tree.props.justify !== undefined;
+    let total = 0;
+    let nonEmptyChildren = 0;
+    let pendingStringWidth = 0;
+    const flushPendingStrings = (): void => {
+      if (pendingStringWidth > 0) {
+        total += pendingStringWidth;
+        nonEmptyChildren += 1;
+        pendingStringWidth = 0;
+      }
+    };
+    for (const child of tree.children) {
+      if (child === null) {
+        continue;
+      }
+      if (typeof child === 'string') {
+        if (CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(child)) {
+          continue;
+        }
+        const childWidth = displayWidth(child);
+        if (groupAdjacentStrings) {
+          pendingStringWidth += childWidth;
+        } else if (childWidth > 0) {
+          total += childWidth;
+          nonEmptyChildren += 1;
+        }
+        continue;
+      }
+      if (groupAdjacentStrings) {
+        flushPendingStrings();
       }
       const childWidth = measureCodexUiTreeWidth(child);
       if (childWidth > 0) {
         total += childWidth;
         nonEmptyChildren += 1;
       }
+    }
+    if (groupAdjacentStrings) {
+      flushPendingStrings();
     }
     if (nonEmptyChildren > 1) {
       total += Math.max(0, Math.floor(tree.props.gap)) * (nonEmptyChildren - 1);
@@ -582,7 +650,7 @@ function buildGroupElements(
   } = options;
   const isCompact = config.codex?.compact === true;
   // Compact mode strips pill padding and implicit decorative separators so more widgets
-  // fit Codex's single-line footer with fewer UiTree nodes.
+  // fit Codex's footer with fewer UiTree nodes.
   const pad = isCompact ? '' : stripAnsiCodes(config.defaultPadding ?? ' ');
   const defaultSep = stripAnsiCodes(config.defaultSeparator ?? ' │ ').trim();
   const sepColor = toCodexColor('separator', theme, colorEnabled);
@@ -857,17 +925,23 @@ function buildGroupElements(
 interface BuildTreeOptions {
   suppressPowerlineGlyphs?: boolean;
   suppressParensDim?: boolean;
+  startPillIndex?: number;
 }
 
-function buildTreeFromSingleLine(
+function wrapBareStringsAsFlexItems(elements: CodexElement[]): CodexElement[] {
+  return elements.map((el) => (typeof el === 'string' ? { type: 'text', children: [el] } : el));
+}
+
+function buildTreeAndPillCountFromSingleLine(
   line: RenderedLine,
   config: ResolvedStatuslineConfig,
   theme: ThemePalette,
   options: BuildTreeOptions = {},
-): CodexUiTree {
+): { tree: CodexUiTree; nextPillIndex: number } {
+  const initialPillIndex = options.startPillIndex ?? 0;
   const normalized = normalizeRenderedLine(line);
   if (normalized.segments.length === 0) {
-    return null;
+    return { tree: null, nextPillIndex: initialPillIndex };
   }
 
   const colorEnabled = config.colorLevel !== 'none';
@@ -893,7 +967,7 @@ function buildTreeFromSingleLine(
       }
     }
 
-    let nextPillIndex = 0;
+    let nextPillIndex = initialPillIndex;
     let nextLinePillIndex = 0;
     const builtRuns: Array<{ runIdx: number; elements: CodexElement[] }> = [];
     for (let r = 0; r < rawRuns.length; r += 1) {
@@ -916,37 +990,51 @@ function buildTreeFromSingleLine(
     }
 
     if (builtRuns.length === 0) {
-      return null;
+      return { tree: null, nextPillIndex };
     }
 
     if (builtRuns.length === 1) {
       const only = builtRuns[0];
       const hasLeadingFlex = only.runIdx > 0;
       return {
-        type: 'row',
-        props: { gap: groupGap, wrap: 'nowrap', justify: hasLeadingFlex ? 'end' : 'start' },
-        children: only.elements,
+        tree: {
+          type: 'row',
+          // Omit `justify` for left-aligned rows so Codex preserves `gap` between authored bare
+          // strings natively; wrap bare strings in `text` whenever explicit `justify` is set.
+          props: hasLeadingFlex
+            ? { gap: groupGap, wrap: 'nowrap', justify: 'end' }
+            : { gap: groupGap, wrap: 'nowrap' },
+          children: hasLeadingFlex ? wrapBareStringsAsFlexItems(only.elements) : only.elements,
+        },
+        nextPillIndex,
       };
     }
 
-    const runElements: CodexElement[] = builtRuns.map((run) =>
-      run.elements.length === 1
-        ? run.elements[0]
-        : {
-            type: 'row',
-            props: { gap: groupGap, wrap: 'nowrap' },
-            children: run.elements,
-          },
-    );
+    const runElements: CodexElement[] = builtRuns.map((run) => {
+      if (run.elements.length === 1) {
+        const onlyEl = run.elements[0];
+        // Codex groups adjacent bare strings into a single flex item when `justify` is set;
+        // wrap bare strings in `text` so `justify: 'between'` positions each group independently.
+        return typeof onlyEl === 'string' ? { type: 'text', children: [onlyEl] } : onlyEl;
+      }
+      return {
+        type: 'row',
+        props: { gap: groupGap, wrap: 'nowrap' },
+        children: run.elements,
+      };
+    });
 
     return {
-      type: 'row',
-      props: {
-        gap: 1,
-        wrap: 'nowrap',
-        justify: 'between',
+      tree: {
+        type: 'row',
+        props: {
+          gap: 1,
+          wrap: 'nowrap',
+          justify: 'between',
+        },
+        children: runElements,
       },
-      children: runElements,
+      nextPillIndex,
     };
   }
 
@@ -955,84 +1043,145 @@ function buildTreeFromSingleLine(
     usePowerlinePills,
     usePowerlineGlyphs,
     isRightSide: false,
-    startPillIndex: 0,
+    startPillIndex: initialPillIndex,
     startLinePillIndex: 0,
     totalLinePills,
     globalGradientSpec,
     suppressParensDim: options.suppressParensDim,
   });
   if (built.elements.length === 0) {
-    return null;
+    return { tree: null, nextPillIndex: built.nextPillIndex };
   }
 
   return {
-    type: 'row',
-    props: {
-      gap: groupGap,
-      wrap: 'nowrap',
-      justify: 'start',
+    tree: {
+      type: 'row',
+      // Omit `justify` on left-aligned rows so Codex keeps `gap` between bare string children
+      // (per Codex `RowProps`: explicit `justify` merges adjacent bare strings into one item).
+      props: {
+        gap: groupGap,
+        wrap: 'nowrap',
+      },
+      children: built.elements,
     },
-    children: built.elements,
+    nextPillIndex: built.nextPillIndex,
   };
 }
 
-function flattenLinesForCodex(
+function selectLinesForCodex(
   lines: RenderedLine[],
   config: ResolvedStatuslineConfig,
-): RenderedLine {
+): RenderedLine[] {
   const normalized = normalizeRenderedLines(lines);
   if (normalized.length === 0) {
-    return { segments: [] };
+    return [];
   }
-
   const maxLines = config.maxLines;
-  const effectiveLines =
-    typeof maxLines === 'number' && maxLines > 0 ? normalized.slice(0, maxLines) : normalized;
-
-  if (effectiveLines.length === 1) {
-    return effectiveLines[0];
-  }
-
-  // Codex has no column/stack container; join multiple lines onto one horizontal row.
-  const joinSep = config.defaultSeparator ?? ' │ ';
-  const combined: RenderedSegment[] = [];
-  for (let i = 0; i < effectiveLines.length; i += 1) {
-    if (i > 0 && joinSep.length > 0) {
-      combined.push({
-        id: `codex-line-join-${i}`,
-        kind: 'separator',
-        widgetType: 'separator',
-        text: joinSep,
-        priority: 10,
-      });
-    }
-    combined.push(...effectiveLines[i].segments);
-  }
-  return normalizeRenderedLine({ segments: combined });
+  return typeof maxLines === 'number' && maxLines > 0 ? normalized.slice(0, maxLines) : normalized;
 }
 
-function applyMaxItemsLimit(line: RenderedLine, maxItems: number | undefined): RenderedLine {
-  if (maxItems === undefined || maxItems <= 0) {
-    return line;
+function filterLineWidgetsPreservingMergeBoundaries(
+  line: RenderedLine,
+  shouldKeepWidget: (segIdx: number) => boolean,
+): RenderedLine {
+  const filtered: RenderedSegment[] = [];
+  for (let segIdx = 0; segIdx < line.segments.length; segIdx += 1) {
+    const seg = line.segments[segIdx];
+    if (seg.kind !== 'widget') {
+      filtered.push(seg);
+      continue;
+    }
+    if (!shouldKeepWidget(segIdx)) {
+      continue;
+    }
+    // If this widget merged into the next widget and that partner was dropped,
+    // clear `mergeWithNext`/`mergeNoPad` so `normalizeRenderedLine` never silently
+    // merges it into an unrelated subsequent widget.
+    if (seg.mergeWithNext) {
+      let nextWidgetIdx = -1;
+      for (let k = segIdx + 1; k < line.segments.length; k += 1) {
+        if (line.segments[k].kind === 'flex') {
+          break;
+        }
+        if (line.segments[k].kind === 'widget') {
+          nextWidgetIdx = k;
+          break;
+        }
+      }
+      if (nextWidgetIdx !== -1 && !shouldKeepWidget(nextWidgetIdx)) {
+        filtered.push({ ...seg, mergeWithNext: false, mergeNoPad: false });
+        continue;
+      }
+    }
+    filtered.push(seg);
   }
-  const widgetIndices: number[] = [];
-  for (let i = 0; i < line.segments.length; i += 1) {
-    if (line.segments[i].kind === 'widget') {
-      widgetIndices.push(i);
+  return normalizeRenderedLine({ segments: filtered, align: line.align });
+}
+
+function applyMaxItemsLimitAcrossLines(
+  lines: RenderedLine[],
+  maxItems: number | undefined,
+): RenderedLine[] {
+  if (maxItems === undefined || maxItems <= 0) {
+    return lines;
+  }
+  const widgetRefs: Array<{ lineIdx: number; segIdx: number; priority: number }> = [];
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const segs = lines[lineIdx].segments;
+    for (let segIdx = 0; segIdx < segs.length; segIdx += 1) {
+      if (segs[segIdx].kind === 'widget') {
+        widgetRefs.push({ lineIdx, segIdx, priority: segs[segIdx].priority });
+      }
     }
   }
-  if (widgetIndices.length <= maxItems) {
-    return line;
+  if (widgetRefs.length <= maxItems) {
+    return lines;
   }
 
-  // Keep top `maxItems` by priority (ties keep leftmost), preserving original order.
-  const ranked = [...widgetIndices].sort((a, b) => {
-    const diff = line.segments[b].priority - line.segments[a].priority;
-    return diff !== 0 ? diff : a - b;
+  // Keep top `maxItems` by priority (ties keep earlier line, then leftmost widget),
+  // preserving original order within each line.
+  const ranked = [...widgetRefs].sort((a, b) => {
+    const diff = b.priority - a.priority;
+    if (diff !== 0) {
+      return diff;
+    }
+    if (a.lineIdx !== b.lineIdx) {
+      return a.lineIdx - b.lineIdx;
+    }
+    return a.segIdx - b.segIdx;
   });
-  const keepSet = new Set(ranked.slice(0, maxItems));
-  const filtered = line.segments.filter((seg, idx) => seg.kind !== 'widget' || keepSet.has(idx));
-  return normalizeRenderedLine({ segments: filtered, align: line.align });
+  const keepSet = new Set(ranked.slice(0, maxItems).map((r) => `${r.lineIdx}:${r.segIdx}`));
+
+  const nextLines: RenderedLine[] = [];
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+    const normalized = filterLineWidgetsPreservingMergeBoundaries(line, (segIdx) =>
+      keepSet.has(`${lineIdx}:${segIdx}`),
+    );
+    if (normalized.segments.length > 0) {
+      nextLines.push(normalized);
+    }
+  }
+  return nextLines;
+}
+
+function assembleCodexLinesTree(lineTrees: CodexElement[]): CodexUiTree {
+  if (lineTrees.length === 0) {
+    return null;
+  }
+  if (lineTrees.length === 1) {
+    return lineTrees[0];
+  }
+  // Codex `col` merges adjacent bare string children into one line; wrap bare string
+  // failsafes in `text` so every rendered line occupies its own vertical slot.
+  const children: CodexElement[] = lineTrees.map((child) =>
+    typeof child === 'string' ? { type: 'text', children: [child] } : child,
+  );
+  return {
+    type: 'col',
+    props: { gap: 0 },
+    children,
+  };
 }
 
 function truncateUtf8ToBytes(text: string, maxBytes: number): string {
@@ -1120,13 +1269,15 @@ function dropLowestPriorityPill(line: RenderedLine): RenderedLine | null {
 function truncateCodexTreeToWidth(
   initialLine: RenderedLine,
   initialTree: CodexUiTree,
+  initialNextPillIndex: number,
   config: ResolvedStatuslineConfig,
   theme: ThemePalette,
   maxAllowedWidth: number,
   options: BuildTreeOptions,
-): { line: RenderedLine; tree: CodexUiTree } {
+): { line: RenderedLine; tree: CodexUiTree; nextPillIndex: number } {
   let workingLine = initialLine;
   let tree = initialTree;
+  let nextPillIndex = initialNextPillIndex;
 
   while (tree !== null && measureCodexUiTreeWidth(tree) > maxAllowedWidth) {
     const currentWidth = measureCodexUiTreeWidth(tree);
@@ -1141,7 +1292,7 @@ function truncateCodexTreeToWidth(
       }
     }
     if (rightIdx === -1) {
-      return { line: workingLine, tree: null };
+      return { line: workingLine, tree: null, nextPillIndex: options.startPillIndex ?? 0 };
     }
 
     const seg = workingLine.segments[rightIdx];
@@ -1155,10 +1306,11 @@ function truncateCodexTreeToWidth(
         idx === rightIdx ? { ...s, text: truncated } : s,
       );
       const nextLine = normalizeRenderedLine({ segments: nextSegments, align: workingLine.align });
-      const nextTree = buildTreeFromSingleLine(nextLine, config, theme, options);
-      if (nextTree !== null && measureCodexUiTreeWidth(nextTree) < currentWidth) {
+      const builtNext = buildTreeAndPillCountFromSingleLine(nextLine, config, theme, options);
+      if (builtNext.tree !== null && measureCodexUiTreeWidth(builtNext.tree) < currentWidth) {
         workingLine = nextLine;
-        tree = nextTree;
+        tree = builtNext.tree;
+        nextPillIndex = builtNext.nextPillIndex;
         continue;
       }
     }
@@ -1166,7 +1318,9 @@ function truncateCodexTreeToWidth(
     if (widgetCount > 1) {
       const nextSegments = workingLine.segments.filter((_, idx) => idx !== rightIdx);
       workingLine = normalizeRenderedLine({ segments: nextSegments, align: workingLine.align });
-      tree = buildTreeFromSingleLine(workingLine, config, theme, options);
+      const builtNext = buildTreeAndPillCountFromSingleLine(workingLine, config, theme, options);
+      tree = builtNext.tree;
+      nextPillIndex = builtNext.nextPillIndex;
       continue;
     }
 
@@ -1180,17 +1334,101 @@ function truncateCodexTreeToWidth(
         segments: [{ ...seg, text: truncated }],
         align: workingLine.align,
       });
-      const nextTree = buildTreeFromSingleLine(nextLine, config, theme, options);
-      if (nextTree !== null && measureCodexUiTreeWidth(nextTree) <= maxAllowedWidth) {
-        return { line: nextLine, tree: nextTree };
+      const builtNext = buildTreeAndPillCountFromSingleLine(nextLine, config, theme, options);
+      if (builtNext.tree !== null && measureCodexUiTreeWidth(builtNext.tree) <= maxAllowedWidth) {
+        return { line: nextLine, tree: builtNext.tree, nextPillIndex: builtNext.nextPillIndex };
       }
     }
 
     const bare = truncateAnsi(cleanText, maxAllowedWidth);
-    return { line: workingLine, tree: bare.length > 0 ? bare : null };
+    const bareLine = normalizeRenderedLine({
+      segments: bare.length > 0 ? [{ ...seg, text: bare }] : [],
+      align: workingLine.align,
+    });
+    return {
+      line: bareLine,
+      tree: bare.length > 0 ? bare : null,
+      nextPillIndex: (options.startPillIndex ?? 0) + (bare.length > 0 ? 1 : 0),
+    };
   }
 
-  return { line: workingLine, tree };
+  return { line: workingLine, tree, nextPillIndex };
+}
+
+function fitSingleLineToWidth(
+  initialLine: RenderedLine,
+  config: ResolvedStatuslineConfig,
+  theme: ThemePalette,
+  maxAllowedWidth: number,
+  options: BuildTreeOptions,
+): { line: RenderedLine; tree: CodexUiTree; nextPillIndex: number } {
+  let workingLine = initialLine;
+  let built = buildTreeAndPillCountFromSingleLine(workingLine, config, theme, options);
+  if (built.tree === null) {
+    return { line: workingLine, tree: null, nextPillIndex: built.nextPillIndex };
+  }
+
+  // Enforce per-line terminal column width according to `truncateMode` so Codex's
+  // `UiTree` layout never squeezes rightmost pills and wraps them onto an extra line.
+  if (config.truncateMode !== 'none' && measureCodexUiTreeWidth(built.tree) > maxAllowedWidth) {
+    if (config.truncateMode === 'drop' || config.truncateMode === 'smart') {
+      while (measureCodexUiTreeWidth(built.tree) > maxAllowedWidth) {
+        const nextLine = dropLowestPriorityPill(workingLine);
+        if (!nextLine) {
+          break;
+        }
+        workingLine = nextLine;
+        built = buildTreeAndPillCountFromSingleLine(workingLine, config, theme, options);
+        if (built.tree === null) {
+          return { line: workingLine, tree: null, nextPillIndex: built.nextPillIndex };
+        }
+      }
+    }
+
+    if (measureCodexUiTreeWidth(built.tree) > maxAllowedWidth) {
+      return truncateCodexTreeToWidth(
+        workingLine,
+        built.tree,
+        built.nextPillIndex,
+        config,
+        theme,
+        maxAllowedWidth,
+        options,
+      );
+    }
+  }
+
+  return { line: workingLine, tree: built.tree, nextPillIndex: built.nextPillIndex };
+}
+
+function buildAndFitCodexLines(
+  initialLines: RenderedLine[],
+  config: ResolvedStatuslineConfig,
+  theme: ThemePalette,
+  maxAllowedWidth: number,
+  options: Omit<BuildTreeOptions, 'startPillIndex'>,
+): { lines: RenderedLine[]; tree: CodexUiTree } {
+  const nextLines: RenderedLine[] = [];
+  const lineTrees: CodexElement[] = [];
+  let runningPillIndex = 0;
+
+  for (const line of initialLines) {
+    const startPillIndex = config.powerline.continueThemeAcrossLines ? runningPillIndex : 0;
+    const fitted = fitSingleLineToWidth(line, config, theme, maxAllowedWidth, {
+      ...options,
+      startPillIndex,
+    });
+    if (fitted.tree !== null) {
+      nextLines.push(fitted.line);
+      lineTrees.push(fitted.tree);
+      runningPillIndex = fitted.nextPillIndex;
+    }
+  }
+
+  return {
+    lines: nextLines,
+    tree: assembleCodexLinesTree(lineTrees),
+  };
 }
 
 export interface RenderCodexUiTreeOptions {
@@ -1199,17 +1437,18 @@ export interface RenderCodexUiTreeOptions {
 }
 
 /**
- * Render canonical `RenderedLine[]` IR into a Codex 0.173.0 compliant `UiTree`,
+ * Render canonical `RenderedLine[]` IR into a Codex 0.173+ compliant `UiTree`,
  * strictly enforcing:
- * - Only verified Element variants (`string`, `row`, `text`, `link`, `bold`, `italic`, `underline`)
- * - Required non-negative `gap` on every `row`
- * - `background` ONLY on `row`, never on `text`
+ * - Only verified Element variants (`string`, `col`, `row`, `text`, `link`, `bold`, `italic`, `underline`)
+ * - Multi-line layouts stacked vertically in a root `col` (`gap: 0`) with each line as a full-width `row`
+ * - Required non-negative `gap` on every `col` and `row`
+ * - `background` ONLY on `row`, never on `text` or `col`
  * - `link.href` restricted to `http://` / `https://` without control chars (`<= 8 KiB`)
  * - Graceful `gradient:...` OKLab color sampling (per-widget stop + whole-line pill sweep)
  * - `dim: 'parens'` muted child splitting with automatic single-node fallback near budget
  * - `defaultPaddingSide` (`both` | `left` | `right`) with NBSP padding preservation
- * - Single-line terminal width budget (`truncateMode`: `'smart' | 'drop' | 'ellipsis'`) so Codex
- *   never squeezes rightmost pills and wraps them onto a second line
+ * - Per-line terminal width budget (`truncateMode`: `'smart' | 'drop' | 'ellipsis'`) so Codex
+ *   never squeezes rightmost pills and wraps them onto an unintended extra line
  * - Hard limits: <= 64 KiB JSON, <= 16 KiB leaf text, <= 256 non-null nodes, depth <= 16
  */
 export function renderCodexUiTree(
@@ -1220,57 +1459,26 @@ export function renderCodexUiTree(
 ): CodexUiTree {
   const theme = getTheme(config.theme);
   const linesWithWarnings = prependConfigWarningSegment(lines, options?.configWarnings);
-  let workingLine = applyMaxItemsLimit(
-    flattenLinesForCodex(linesWithWarnings, config),
+  let workingLines = applyMaxItemsLimitAcrossLines(
+    selectLinesForCodex(linesWithWarnings, config),
     config.codex?.maxItems,
   );
 
-  if (workingLine.segments.length === 0) {
+  if (workingLines.length === 0) {
     return null;
   }
 
+  const maxAllowedWidth = computeCodexMaxWidth(status, config);
   let suppressPowerlineGlyphs = false;
   let suppressParensDim = false;
-  let tree = buildTreeFromSingleLine(workingLine, config, theme, {
+  let built = buildAndFitCodexLines(workingLines, config, theme, maxAllowedWidth, {
     suppressPowerlineGlyphs,
     suppressParensDim,
   });
+  workingLines = built.lines;
+  let tree = built.tree;
   if (tree === null) {
     return null;
-  }
-
-  // Enforce single-line terminal column width according to `truncateMode` so Codex's
-  // `UiTree` layout never squeezes rightmost pills and word-wraps them onto a second line.
-  const maxAllowedWidth = computeCodexMaxWidth(status, config);
-  if (config.truncateMode !== 'none' && measureCodexUiTreeWidth(tree) > maxAllowedWidth) {
-    if (config.truncateMode === 'drop' || config.truncateMode === 'smart') {
-      while (measureCodexUiTreeWidth(tree) > maxAllowedWidth) {
-        const nextLine = dropLowestPriorityPill(workingLine);
-        if (!nextLine) {
-          break;
-        }
-        workingLine = nextLine;
-        tree = buildTreeFromSingleLine(workingLine, config, theme, {
-          suppressPowerlineGlyphs,
-          suppressParensDim,
-        });
-        if (tree === null) {
-          return null;
-        }
-      }
-    }
-
-    if (measureCodexUiTreeWidth(tree) > maxAllowedWidth) {
-      const fitted = truncateCodexTreeToWidth(workingLine, tree, config, theme, maxAllowedWidth, {
-        suppressPowerlineGlyphs,
-        suppressParensDim,
-      });
-      workingLine = fitted.line;
-      tree = fitted.tree;
-      if (tree === null) {
-        return null;
-      }
-    }
   }
 
   // First graceful step if nested `dim: 'parens'` text children push past Codex limits:
@@ -1278,13 +1486,15 @@ export function renderCodexUiTree(
   if (
     exceedsCodexLimits(measureCodexUiTree(tree)) &&
     !suppressParensDim &&
-    workingLine.segments.some((s) => s.dim === 'parens')
+    workingLines.some((line) => line.segments.some((s) => s.dim === 'parens'))
   ) {
     suppressParensDim = true;
-    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+    built = buildAndFitCodexLines(workingLines, config, theme, maxAllowedWidth, {
       suppressPowerlineGlyphs,
       suppressParensDim,
     });
+    workingLines = built.lines;
+    tree = built.tree;
     if (tree === null) {
       return null;
     }
@@ -1298,66 +1508,83 @@ export function renderCodexUiTree(
     config.powerline.style !== 'none'
   ) {
     suppressPowerlineGlyphs = true;
-    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+    built = buildAndFitCodexLines(workingLines, config, theme, maxAllowedWidth, {
       suppressPowerlineGlyphs,
       suppressParensDim,
     });
+    workingLines = built.lines;
+    tree = built.tree;
     if (tree === null) {
       return null;
     }
   }
 
-  // Enforce Codex hard limits by dropping lowest-priority widget segments next.
+  // Enforce Codex hard limits by dropping lowest-priority widget segments across lines next.
   while (exceedsCodexLimits(measureCodexUiTree(tree))) {
-    const widgetIndices: number[] = [];
-    for (let i = 0; i < workingLine.segments.length; i += 1) {
-      if (workingLine.segments[i].kind === 'widget') {
-        widgetIndices.push(i);
+    const widgetRefs: Array<{ lineIdx: number; segIdx: number; priority: number }> = [];
+    for (let lineIdx = 0; lineIdx < workingLines.length; lineIdx += 1) {
+      const segs = workingLines[lineIdx].segments;
+      for (let segIdx = 0; segIdx < segs.length; segIdx += 1) {
+        if (segs[segIdx].kind === 'widget') {
+          widgetRefs.push({ lineIdx, segIdx, priority: segs[segIdx].priority });
+        }
       }
     }
 
-    if (widgetIndices.length <= 1) {
+    if (widgetRefs.length <= 1) {
       // Single remaining widget exceeds byte limit -> truncate its leaf text.
-      const onlyIdx = widgetIndices[0];
-      if (onlyIdx === undefined) {
+      const only = widgetRefs[0];
+      if (!only) {
         return null;
       }
-      const seg = workingLine.segments[onlyIdx];
+      const seg = workingLines[only.lineIdx].segments[only.segIdx];
       const safeText = truncateUtf8ToBytes(
         stripAnsiCodes(seg.text),
         Math.min(CODEX_LIMITS.MAX_LEAF_TEXT_BYTES - 64, 4096),
       );
-      workingLine = normalizeRenderedLine({
-        segments: [{ ...seg, text: safeText }],
-      });
-      tree = buildTreeFromSingleLine(workingLine, config, theme, {
+      const singleSafeLines = [
+        normalizeRenderedLine({
+          segments: [{ ...seg, text: safeText }],
+        }),
+      ];
+      tree = buildAndFitCodexLines(singleSafeLines, config, theme, maxAllowedWidth, {
         suppressPowerlineGlyphs,
         suppressParensDim,
-      });
+      }).tree;
       if (tree === null || !exceedsCodexLimits(measureCodexUiTree(tree))) {
         break;
       }
       // Absolute failsafe: bare string leaf
-      return truncateUtf8ToBytes(safeText, 1024);
+      const failsafe = truncateUtf8ToBytes(safeText, 1024);
+      return config.truncateMode !== 'none' ? truncateAnsi(failsafe, maxAllowedWidth) : failsafe;
     }
 
-    // Find lowest-priority widget (tie-break: rightmost widget dropped first)
-    let dropIdx = widgetIndices[widgetIndices.length - 1];
-    let lowestPriority = workingLine.segments[dropIdx].priority;
-    for (let k = widgetIndices.length - 2; k >= 0; k -= 1) {
-      const idx = widgetIndices[k];
-      if (workingLine.segments[idx].priority < lowestPriority) {
-        lowestPriority = workingLine.segments[idx].priority;
-        dropIdx = idx;
+    // Find lowest-priority widget across all lines (tie-break: later line, then rightmost widget dropped first)
+    let dropRef = widgetRefs[widgetRefs.length - 1];
+    for (let k = widgetRefs.length - 2; k >= 0; k -= 1) {
+      if (widgetRefs[k].priority < dropRef.priority) {
+        dropRef = widgetRefs[k];
       }
     }
 
-    const nextSegments = workingLine.segments.filter((_, idx) => idx !== dropIdx);
-    workingLine = normalizeRenderedLine({ segments: nextSegments, align: workingLine.align });
-    tree = buildTreeFromSingleLine(workingLine, config, theme, {
+    const targetLine = workingLines[dropRef.lineIdx];
+    const nextLine = filterLineWidgetsPreservingMergeBoundaries(
+      targetLine,
+      (idx) => idx !== dropRef.segIdx,
+    );
+    workingLines = workingLines
+      .map((line, idx) => (idx === dropRef.lineIdx ? nextLine : line))
+      .filter((line) => line.segments.length > 0);
+    if (workingLines.length === 0) {
+      return null;
+    }
+
+    built = buildAndFitCodexLines(workingLines, config, theme, maxAllowedWidth, {
       suppressPowerlineGlyphs,
       suppressParensDim,
     });
+    workingLines = built.lines;
+    tree = built.tree;
     if (tree === null) {
       return null;
     }
@@ -1478,6 +1705,42 @@ function renderElementPreview(
     return `\u001B]8;;${node.props.href}\u0007${inner}\u001B]8;;\u0007`;
   }
 
+  if (node.type === 'col') {
+    const gapCount = Math.max(0, Math.floor(node.props.gap));
+    const renderedRows: string[] = [];
+    let pendingStringChunk = '';
+    const flushPendingStrings = (): void => {
+      if (pendingStringChunk.length > 0) {
+        renderedRows.push(pendingStringChunk);
+        pendingStringChunk = '';
+      }
+    };
+    for (const child of node.children) {
+      if (child === null) {
+        continue;
+      }
+      if (typeof child === 'string') {
+        if (CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(child)) {
+          continue;
+        }
+        pendingStringChunk += renderElementPreview(child, inherited, undefined, false);
+        continue;
+      }
+      flushPendingStrings();
+      // Direct children of a full-width column receive the available footer width so
+      // each row's `justify` (`between` / `end` / `center`) aligns across the full width.
+      const chunk = renderElementPreview(child, inherited, isRoot ? maxWidth : undefined, isRoot);
+      if (chunk.length > 0) {
+        renderedRows.push(chunk);
+      }
+    }
+    flushPendingStrings();
+    if (renderedRows.length === 0) {
+      return '';
+    }
+    return renderedRows.join('\n'.repeat(gapCount + 1));
+  }
+
   if (node.type !== 'row') {
     return '';
   }
@@ -1487,16 +1750,47 @@ function renderElementPreview(
     ? (parseHexToRgb(node.props.background) ?? inherited.bg)
     : inherited.bg;
   const rowStyle: PreviewStyleState = { ...inherited, bg: rowBg };
-  // Mirror Codex CLI 0.173+ `PreparedNode::from_node`: standalone ASCII-whitespace-only string
-  // children inside a `row` collapse to empty and are omitted before joining with `gap`.
-  const renderedChildren = node.children
-    .map((c) => {
-      if (typeof c === 'string' && CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(c)) {
-        return '';
+  // Mirror Codex CLI 0.173+ `PreparedNode::from_node` / `RowProps`: standalone
+  // ASCII-whitespace-only string children collapse to empty, and explicit `justify`
+  // groups adjacent bare strings into a single flex item without `gap` between them.
+  const groupAdjacentStrings = node.props.justify !== undefined;
+  const renderedChildren: string[] = [];
+  let pendingStringChunk = '';
+  const flushPendingStrings = (): void => {
+    if (pendingStringChunk.length > 0) {
+      renderedChildren.push(pendingStringChunk);
+      pendingStringChunk = '';
+    }
+  };
+  for (const c of node.children) {
+    if (c === null) {
+      continue;
+    }
+    if (typeof c === 'string') {
+      if (CODEX_ASCII_WHITESPACE_ONLY_REGEX.test(c)) {
+        continue;
       }
-      return renderElementPreview(c, rowStyle, undefined, false);
-    })
-    .filter((chunk) => chunk.length > 0);
+      const chunk = renderElementPreview(c, rowStyle, undefined, false);
+      if (chunk.length > 0) {
+        if (groupAdjacentStrings) {
+          pendingStringChunk += chunk;
+        } else {
+          renderedChildren.push(chunk);
+        }
+      }
+      continue;
+    }
+    if (groupAdjacentStrings) {
+      flushPendingStrings();
+    }
+    const chunk = renderElementPreview(c, rowStyle, undefined, false);
+    if (chunk.length > 0) {
+      renderedChildren.push(chunk);
+    }
+  }
+  if (groupAdjacentStrings) {
+    flushPendingStrings();
+  }
 
   if (renderedChildren.length === 0) {
     return '';
@@ -1568,7 +1862,10 @@ export function renderCodexTreePreviewAnsi(
   const raw = renderElementPreview(tree, baseStyle, maxWidth, true);
   const rendered = colorEnabled ? raw : stripAnsiCodes(raw);
   if (maxWidth && maxWidth > 0) {
-    return truncateAnsi(rendered, maxWidth);
+    return rendered
+      .split('\n')
+      .map((line) => truncateAnsi(line, maxWidth))
+      .join('\n');
   }
   return rendered;
 }
