@@ -14,14 +14,17 @@ import {
   recordClaudeHookEvent,
 } from '../src/enrichers/claude-hooks.js';
 import {
+  enrichClaudeSessionRegistryName,
   enrichClaudeSettings,
   getClaudeConfigDir,
   readClaudeLayeredSettings,
   readClaudeLocalAccountEmail,
+  readClaudeSessionRegistryName,
   resolveClaudeUsableContextRatio,
 } from '../src/enrichers/claude-settings.js';
 import {
   CLAUDE_STATUS_CACHE_TTL_MS,
+  CLAUDE_STATUS_ERROR_BACKOFF_MS,
   CLAUDE_STATUS_INCIDENTS_URL,
   CLAUDE_STATUS_STALE_TTL_MS,
   CLAUDE_STATUS_SUMMARY_URL,
@@ -708,6 +711,71 @@ describe('claude-settings enricher', () => {
         .autoCompactWindowByModel,
     ).toEqual({ 'claude-opus-4-6': 250_000 });
   });
+
+  it('resolves Claude derived session names from <claudeDir>/sessions/*.json without clobbering existing names', () => {
+    const root = createTempDir('xsl-claude-sessions-reg-');
+    const homeDir = path.join(root, 'home');
+    const sessionsDir = path.join(homeDir, '.claude', 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    writeJson(path.join(sessionsDir, '1001.json'), {
+      pid: 1001,
+      sessionId: 'sess-alpha',
+      name: 'xstatusline-old',
+      nameSource: 'derived',
+      startedAt: 1_700_000_000_000,
+    });
+    writeJson(path.join(sessionsDir, '1002.json'), {
+      pid: 1002,
+      sessionId: 'sess-alpha',
+      name: 'xstatusline-f2',
+      nameSource: 'derived',
+      startedAt: 1_700_000_100_000,
+    });
+    writeJson(path.join(sessionsDir, '1003.json'), {
+      pid: 1003,
+      sessionId: 'sess-beta',
+      name: 'haowang-8e',
+      nameSource: 'derived',
+      startedAt: 1_700_000_200_000,
+    });
+    fs.writeFileSync(path.join(sessionsDir, 'bad.json'), '{invalid-json', 'utf8');
+
+    expect(readClaudeSessionRegistryName('sess-alpha', { env: {}, homeDir })).toBe(
+      'xstatusline-f2',
+    );
+    expect(readClaudeSessionRegistryName('sess-beta', { env: {}, homeDir })).toBe('haowang-8e');
+    expect(readClaudeSessionRegistryName('sess-missing', { env: {}, homeDir })).toBeUndefined();
+
+    // Honors CLAUDE_CONFIG_DIR override
+    const customDir = path.join(root, 'custom-claude');
+    writeJson(path.join(customDir, 'sessions', '2001.json'), {
+      pid: 2001,
+      sessionId: 'sess-custom',
+      name: 'custom-profile-9a',
+      nameSource: 'derived',
+    });
+    const statusCustom = makeClaudeStatus({ session_id: 'sess-custom' });
+    expect(
+      enrichClaudeSessionRegistryName(statusCustom, {
+        env: { CLAUDE_CONFIG_DIR: customDir },
+        homeDir,
+      }).session.name,
+    ).toBe('custom-profile-9a');
+
+    // Never clobbers an already-set session.name
+    const statusNamed = makeClaudeStatus({
+      session_id: 'sess-alpha',
+      session_name: 'Existing Transcript Title',
+    });
+    expect(enrichClaudeSessionRegistryName(statusNamed, { env: {}, homeDir }).session.name).toBe(
+      'Existing Transcript Title',
+    );
+
+    // Non-Claude harness is returned unchanged
+    const agyStatus = getMockStatusContext('agy', { now: BASE_NOW });
+    expect(enrichClaudeSessionRegistryName(agyStatus, { env: {}, homeDir })).toBe(agyStatus);
+  });
 });
 
 // ============================================================================
@@ -940,6 +1008,84 @@ describe('claude-status enricher', () => {
       history: ['none', 'none', 'none', 'none', 'none', 'none', 'none', 'minor'],
       stale: false,
     });
+  });
+
+  it('persists lastAttemptAt on failed fetches and enforces a 60s failure backoff window', async () => {
+    const cacheDir = createTempDir('xsl-status-backoff-');
+    const baseStatus = makeClaudeStatus();
+    let shouldFail = true;
+
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (shouldFail) {
+        throw new Error('ENETUNREACH');
+      }
+      if (url === CLAUDE_STATUS_SUMMARY_URL) {
+        return new Response(
+          JSON.stringify({
+            status: { indicator: 'none', description: 'All Systems Operational' },
+            incidents: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ incidents: [] }), { status: 200 });
+    });
+
+    // 1. Cold failure -> writes lastAttemptAt, returns { indicator: '?' }
+    const fail1 = await enrichClaudeStatus(baseStatus, {
+      cacheDir,
+      now: BASE_NOW,
+      env: {},
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fail1.harness.serviceStatus).toEqual({ indicator: '?' });
+
+    // 2. Retry 5s later (within 60s backoff) -> skips fetch completely, returns '?' immediately
+    const fail2 = await enrichClaudeStatus(baseStatus, {
+      cacheDir,
+      now: BASE_NOW + 5_000,
+      env: {},
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fail2.harness.serviceStatus).toEqual({ indicator: '?' });
+
+    // 3. Retry at +60s (past backoff) -> retries live and recovers
+    shouldFail = false;
+    const recovered = await enrichClaudeStatus(baseStatus, {
+      cacheDir,
+      now: BASE_NOW + CLAUDE_STATUS_ERROR_BACKOFF_MS,
+      env: {},
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(recovered.harness.serviceStatus?.indicator).toBe('none');
+    expect(recovered.harness.serviceStatus?.stale).toBe(false);
+
+    // 4. Stale cache (<60m) with subsequent failure preserves fetchedAt/data + backs off 60s
+    const tStale = BASE_NOW + CLAUDE_STATUS_ERROR_BACKOFF_MS + CLAUDE_STATUS_CACHE_TTL_MS + 10_000;
+    shouldFail = true;
+    const staleFail = await enrichClaudeStatus(baseStatus, {
+      cacheDir,
+      now: tStale,
+      env: {},
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
+    expect(staleFail.harness.serviceStatus?.stale).toBe(true);
+    expect(staleFail.harness.serviceStatus?.indicator).toBe('none');
+
+    // 5s later: skips live fetch and still serves preserved stale cache immediately
+    const staleBackedOff = await enrichClaudeStatus(baseStatus, {
+      cacheDir,
+      now: tStale + 5_000,
+      env: {},
+      fetchImpl,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
+    expect(staleBackedOff.harness.serviceStatus?.stale).toBe(true);
+    expect(staleBackedOff.harness.serviceStatus?.indicator).toBe('none');
   });
 });
 

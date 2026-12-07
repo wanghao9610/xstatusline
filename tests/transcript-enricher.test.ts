@@ -10,7 +10,12 @@ import {
   getTokenCacheSemantics,
   setTokenCacheSemantics,
 } from '../src/adapters/shared.js';
-import { enrichTranscript } from '../src/enrichers/transcript.js';
+import {
+  enrichAgySessionClock,
+  enrichAgySessionName,
+  enrichTranscript,
+  parsePbtxtTitle,
+} from '../src/enrichers/transcript.js';
 
 const tempDirs: string[] = [];
 
@@ -3121,5 +3126,282 @@ describe('Claude context-scoped totals token speed', () => {
     });
     const enriched = await enrichTranscript(ctx, { needSessionTokens: true, now: t0 });
     expect(enriched.tokens).toMatchObject({ input: 2_000, output: 4_000, total: 6_000 });
+  });
+});
+
+describe('Live AGY session clock, bounded HOT cache turn, and auto-named session titles', () => {
+  it('advances derivedDurationMs live with options.now while keeping transcriptSpanMs for speed', async () => {
+    const dir = createTempDir('xsl-transcript-live-clock-');
+    const transcriptPath = path.join(dir, 'transcript.jsonl');
+    const t0 = Date.parse('2026-12-07T08:00:00.000Z');
+    writeJsonl(transcriptPath, [
+      { type: 'USER_INPUT', created_at: new Date(t0).toISOString(), text: 'hello' },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(t0 + 10_000).toISOString(),
+        usage: { input_tokens: 1_000, output_tokens: 500 },
+      },
+    ]);
+
+    const agyCtx = parseAgyPayload({
+      cwd: dir,
+      conversation_id: 'agy-live-clock-1',
+      transcript_path: transcriptPath,
+    });
+
+    // Without explicit now: static transcript span (10s)
+    const staticRes = await enrichTranscript(agyCtx);
+    expect(staticRes.session.durationMs).toBe(10_000);
+
+    // With explicit now (+75s after first record): duration ticks live to 75s while speed stays based on 10s span
+    const liveRes = await enrichTranscript(agyCtx, { needSpeed: true, now: t0 + 75_000 });
+    expect(liveRes.session.durationMs).toBe(75_000);
+    expect(liveRes.speed?.outputTokPerSec).toBe(50);
+  });
+
+  it('tracks AGY Turn-0 session clock in cache and yields once transcript durationMs exists', () => {
+    const cacheDir = createTempDir('xsl-agy-clock-cache-');
+    const t0 = Date.parse('2026-12-07T08:10:00.000Z');
+    const turn0 = parseAgyPayload({
+      cwd: '/tmp/repo',
+      conversation_id: 'agy-turn0-clock',
+    });
+
+    const first = enrichAgySessionClock(turn0, { cacheDir, now: t0 });
+    expect(first.session.durationMs).toBe(0);
+
+    const second = enrichAgySessionClock(turn0, { cacheDir, now: t0 + 12_000 });
+    expect(second.session.durationMs).toBe(12_000);
+
+    // Once transcript populates durationMs, enrichAgySessionClock yields automatically
+    const withTranscriptDuration = {
+      ...turn0,
+      session: { ...turn0.session, durationMs: 42_000 },
+    };
+    const yielded = enrichAgySessionClock(withTranscriptDuration, { cacheDir, now: t0 + 60_000 });
+    expect(yielded).toBe(withTranscriptDuration);
+    expect(yielded.session.durationMs).toBe(42_000);
+  });
+
+  it('expires aborted active turns past the HOT window so cache-timer/cache-rate never stick at HOT forever', async () => {
+    const dir = createTempDir('xsl-transcript-hot-bound-');
+    const transcriptPath = path.join(dir, 'aborted.jsonl');
+    const anchorMs = Date.parse('2026-12-07T09:00:00.000Z');
+
+    writeJsonl(transcriptPath, [
+      {
+        type: 'assistant',
+        timestamp: new Date(anchorMs).toISOString(),
+        message: {
+          id: 'msg-abort-1',
+          role: 'assistant',
+          usage: { input_tokens: 1_000, cache_read_input_tokens: 9_000, output_tokens: 100 },
+        },
+      },
+      {
+        type: 'user',
+        timestamp: new Date(anchorMs + 30_000).toISOString(),
+        message: { role: 'user', content: 'run long task that disconnects' },
+      },
+    ]);
+
+    const ctx = claudeAdapter.parse({ cwd: dir, transcript_path: transcriptPath });
+
+    // 15 minutes after user prompt (past 10m HOT cap and 5m TTL): no longer HOT and warm=false
+    const expiredAborted = await enrichTranscript(ctx, {
+      needCacheAnchor: true,
+      now: anchorMs + 16 * 60_000,
+    });
+    expect(expiredAborted.promptCache?.warm).toBe(false);
+    expect(expiredAborted.promptCache?.ttlLabel).toBeUndefined();
+  });
+
+  it('extracts Claude transcript titles with custom-title > ai-title > agent-name > summary priority without clobbering native name or polluting apiDurationMs', async () => {
+    const dir = createTempDir('xsl-transcript-titles-');
+    const t0 = Date.parse('2026-12-07T10:00:00.000Z');
+
+    // 1. Priority + last-wins within each tier + non-timing metadata exclusion
+    const transcriptPath = path.join(dir, 'titles.jsonl');
+    writeJsonl(transcriptPath, [
+      {
+        type: 'user',
+        timestamp: new Date(t0).toISOString(),
+        message: { role: 'user', content: 'Explain token speed' },
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 2_000).toISOString(),
+        message: {
+          id: 'm1',
+          role: 'assistant',
+          usage: { input_tokens: 100, output_tokens: 200 },
+        },
+      },
+      { type: 'summary', timestamp: new Date(t0 + 3_000).toISOString(), summary: 'Old Summary' },
+      {
+        type: 'agent-name',
+        timestamp: new Date(t0 + 4_000).toISOString(),
+        agentName: 'agent-alpha',
+      },
+      {
+        type: 'ai-title',
+        timestamp: new Date(t0 + 5_000).toISOString(),
+        aiTitle: 'First AI Title',
+      },
+      {
+        type: 'ai-title',
+        timestamp: new Date(t0 + 6_000).toISOString(),
+        aiTitle: 'Claude Code token 速度计算',
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 8_000).toISOString(),
+        message: {
+          id: 'm2',
+          role: 'assistant',
+          usage: { input_tokens: 100, output_tokens: 200 },
+        },
+      },
+    ]);
+
+    const baseCtx = claudeAdapter.parse({
+      cwd: dir,
+      transcript_path: transcriptPath,
+      cost: { total_duration_ms: 8_000 },
+      context_window: {
+        context_window_size: 200_000,
+        current_usage: { input_tokens: 200, output_tokens: 400 },
+      },
+    });
+    const aiRes = await enrichTranscript(baseCtx, {
+      needSessionName: true,
+      needSpeed: true,
+      now: t0 + 8_000,
+    });
+    expect(aiRes.session.name).toBe('Claude Code token 速度计算');
+    // m2 measures from m1 (t0 + 2s -> t0 + 8s = 6s), NOT from ai-title (t0 + 6s -> t0 + 8s = 2s)
+    expect(aiRes.session.apiDurationMs).toBe(8_000);
+
+    // 2. custom-title beats ai-title
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({ type: 'custom-title', customTitle: 'My Renamed Session' })}\n`,
+      'utf8',
+    );
+    const customRes = await enrichTranscript(baseCtx, {
+      needSessionName: true,
+      now: t0 + 9_000,
+    });
+    expect(customRes.session.name).toBe('My Renamed Session');
+
+    // 3. Never clobbers native stdin session_name
+    const nativeCtx = claudeAdapter.parse({
+      cwd: dir,
+      session_name: 'Native Stdin Name',
+      transcript_path: transcriptPath,
+    });
+    const nativeRes = await enrichTranscript(nativeCtx, {
+      needSessionName: true,
+      now: t0 + 9_000,
+    });
+    expect(nativeRes.session.name).toBe('Native Stdin Name');
+
+    // 4. agent-name beats summary when neither custom-title nor ai-title is present
+    const agentPath = path.join(dir, 'agent-only.jsonl');
+    writeJsonl(agentPath, [
+      { type: 'summary', summary: 'Summary Fallback' },
+      { type: 'agent-name', agentName: 'reviewer-bot' },
+    ]);
+    const agentRes = await enrichTranscript(
+      claudeAdapter.parse({ cwd: dir, transcript_path: agentPath }),
+      { needSessionName: true, now: t0 },
+    );
+    expect(agentRes.session.name).toBe('reviewer-bot');
+
+    // 5. Large transcript (> maxTailBytes) recovers earlier title via full-session scan
+    const largePath = path.join(dir, 'large-title.jsonl');
+    const cacheDir = createTempDir('xsl-transcript-large-title-cache-');
+    writeJsonl(largePath, [
+      { type: 'ai-title', aiTitle: 'Early Large Session Title' },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        type: 'assistant',
+        timestamp: new Date(t0 + idx * 1_000).toISOString(),
+        message: {
+          id: `pad-${idx}`,
+          role: 'assistant',
+          content: 'p'.repeat(1_200),
+          usage: { input_tokens: 10, output_tokens: 10 },
+        },
+      })),
+    ]);
+    const largeRes = await enrichTranscript(
+      claudeAdapter.parse({ cwd: dir, transcript_path: largePath }),
+      {
+        needSessionName: true,
+        maxTailBytes: 2_048,
+        maxSessionScanBytes: 1024 * 1024,
+        cacheDir,
+        now: t0 + 20_000,
+      },
+    );
+    expect(largeRes.session.name).toBe('Early Large Session Title');
+  });
+
+  it('parses AGY pbtxt titles (ASCII, CJK, escapes, octal UTF-8) and enriches AGY session names safely', () => {
+    expect(parsePbtxtTitle('title:"Casual Greeting"\n')).toBe('Casual Greeting');
+    expect(parsePbtxtTitle('title:"Agy Cli 会话自动命名功能"')).toBe('Agy Cli 会话自动命名功能');
+    expect(parsePbtxtTitle('title:"Fix \\"quotes\\" & \\\\slash\\nLine2"')).toBe(
+      'Fix "quotes" & \\slash Line2',
+    );
+    expect(
+      parsePbtxtTitle('title:"Unicode \\u4e2d\\u6587 & Octal \\344\\274\\232\\350\\257\\235"'),
+    ).toBe('Unicode 中文 & Octal 会话');
+    expect(parsePbtxtTitle('subtitle:"Ignore Me"\ntitle: "Part 1 " "Part 2"')).toBe(
+      'Part 1 Part 2',
+    );
+    expect(parsePbtxtTitle('other:"only"')).toBeUndefined();
+    expect(parsePbtxtTitle('title:"   "')).toBeUndefined();
+
+    const homeDir = createTempDir('xsl-agy-annotations-home-');
+    const cliAnnotations = path.join(homeDir, '.gemini', 'antigravity-cli', 'annotations');
+    const legacyAnnotations = path.join(homeDir, '.gemini', 'antigravity', 'annotations');
+    fs.mkdirSync(cliAnnotations, { recursive: true });
+    fs.mkdirSync(legacyAnnotations, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(cliAnnotations, 'conv-cli-1.pbtxt'),
+      'title:"Agy Cli \\344\\274\\232\\350\\257\\235"\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(legacyAnnotations, 'conv-legacy-2.pbtxt'),
+      'title:"Legacy Annotation Title"\n',
+      'utf8',
+    );
+
+    const cliStatus = parseAgyPayload({ cwd: '/tmp/repo', conversation_id: 'conv-cli-1' });
+    expect(enrichAgySessionName(cliStatus, { homeDir }).session.name).toBe('Agy Cli 会话');
+
+    // Fallback to ~/.gemini/antigravity/annotations/<id>.pbtxt
+    const legacyStatus = parseAgyPayload({ cwd: '/tmp/repo', conversation_id: 'conv-legacy-2' });
+    expect(enrichAgySessionName(legacyStatus, { homeDir }).session.name).toBe(
+      'Legacy Annotation Title',
+    );
+
+    // Never clobbers native conversation_title
+    const nativeStatus = parseAgyPayload({
+      cwd: '/tmp/repo',
+      conversation_id: 'conv-cli-1',
+      conversation_title: 'Native AGY Title',
+    });
+    expect(enrichAgySessionName(nativeStatus, { homeDir }).session.name).toBe('Native AGY Title');
+
+    // Rejects unsafe path-traversal IDs
+    const unsafeStatus = parseAgyPayload({ cwd: '/tmp/repo', conversation_id: '../conv-cli-1' });
+    expect(enrichAgySessionName(unsafeStatus, { homeDir }).session.name).toBeUndefined();
+
+    // Missing annotation file leaves name undefined
+    const missingStatus = parseAgyPayload({ cwd: '/tmp/repo', conversation_id: 'does-not-exist' });
+    expect(enrichAgySessionName(missingStatus, { homeDir }).session.name).toBeUndefined();
   });
 });

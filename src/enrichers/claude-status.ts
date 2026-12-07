@@ -17,6 +17,7 @@ export const CLAUDE_STATUS_SUMMARY_URL = 'https://status.claude.com/api/v2/summa
 export const CLAUDE_STATUS_INCIDENTS_URL = 'https://status.claude.com/api/v2/incidents.json';
 export const CLAUDE_STATUS_CACHE_TTL_MS = 5 * 60 * 1_000;
 export const CLAUDE_STATUS_STALE_TTL_MS = 60 * 60 * 1_000;
+export const CLAUDE_STATUS_ERROR_BACKOFF_MS = 60 * 1_000;
 export const CLAUDE_STATUS_TIMEOUT_MS = 5_000;
 export const CLAUDE_STATUS_HISTORY_BUCKETS = 8;
 export const CLAUDE_STATUS_BUCKET_MS = 6 * 3_600_000;
@@ -34,10 +35,23 @@ export interface ClaudeStatusEnrichOptions {
 }
 
 interface ClaudeStatusCacheEntry {
+  fetchedAt?: number;
+  lastAttemptAt?: number;
+  indicator?: string;
+  description?: string;
+  history?: ServiceStatusHistoryLevel[];
+}
+
+interface ClaudeStatusDataEntry {
   fetchedAt: number;
   indicator: string;
   description?: string;
   history: ServiceStatusHistoryLevel[];
+}
+
+interface ParsedClaudeStatusCache {
+  data?: ClaudeStatusDataEntry;
+  lastAttemptAt?: number;
 }
 
 const IMPACT_SEVERITY: Record<ServiceStatusHistoryLevel, number> = {
@@ -186,7 +200,7 @@ function resolveCacheDir(options?: ClaudeStatusEnrichOptions): string {
   return getDefaultCacheDir(options?.env ?? process.env);
 }
 
-function readStatusCache(cacheDir: string, now: number): ClaudeStatusCacheEntry | null {
+function readStatusCache(cacheDir: string, now: number): ParsedClaudeStatusCache | null {
   try {
     if (!isSecureCacheDir(cacheDir, { requirePrivateMode: false })) {
       return null;
@@ -201,27 +215,47 @@ function readStatusCache(cacheDir: string, now: number): ClaudeStatusCacheEntry 
     if (!isRecord(parsed)) {
       return null;
     }
+
+    const rawLastAttemptAt =
+      typeof parsed.lastAttemptAt === 'number' ? parsed.lastAttemptAt : Number.NaN;
+    const lastAttemptAt =
+      Number.isFinite(rawLastAttemptAt) &&
+      rawLastAttemptAt > 0 &&
+      rawLastAttemptAt <= now + MAX_FUTURE_SKEW_MS
+        ? rawLastAttemptAt
+        : undefined;
+
+    let data: ClaudeStatusDataEntry | undefined;
     const fetchedAt = typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : Number.NaN;
-    if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || fetchedAt > now + MAX_FUTURE_SKEW_MS) {
-      return null;
-    }
     const indicator = asTrimmedString(parsed.indicator);
-    if (!indicator) {
+    if (
+      Number.isFinite(fetchedAt) &&
+      fetchedAt > 0 &&
+      fetchedAt <= now + MAX_FUTURE_SKEW_MS &&
+      indicator
+    ) {
+      const description = asTrimmedString(parsed.description);
+      const history =
+        Array.isArray(parsed.history) &&
+        parsed.history.length === CLAUDE_STATUS_HISTORY_BUCKETS &&
+        parsed.history.every(isHistoryLevel)
+          ? parsed.history
+          : new Array<ServiceStatusHistoryLevel>(CLAUDE_STATUS_HISTORY_BUCKETS).fill('none');
+      data = {
+        fetchedAt,
+        indicator,
+        ...(description ? { description } : {}),
+        history,
+      };
+    }
+
+    if (!data && lastAttemptAt === undefined) {
       return null;
     }
-    const description = asTrimmedString(parsed.description);
-    const history =
-      Array.isArray(parsed.history) &&
-      parsed.history.length === CLAUDE_STATUS_HISTORY_BUCKETS &&
-      parsed.history.every(isHistoryLevel)
-        ? parsed.history
-        : new Array<ServiceStatusHistoryLevel>(CLAUDE_STATUS_HISTORY_BUCKETS).fill('none');
 
     return {
-      fetchedAt,
-      indicator,
-      ...(description ? { description } : {}),
-      history,
+      ...(data ? { data } : {}),
+      ...(lastAttemptAt !== undefined ? { lastAttemptAt } : {}),
     };
   } catch {
     return null;
@@ -313,7 +347,7 @@ function mergeIncidentLists(primary: unknown, fallback: unknown): unknown[] {
 async function fetchLiveClaudeStatus(
   now: number,
   options?: ClaudeStatusEnrichOptions,
-): Promise<ClaudeStatusCacheEntry | null> {
+): Promise<ClaudeStatusDataEntry | null> {
   const timeoutMs = Math.max(100, Math.floor(options?.timeoutMs ?? CLAUDE_STATUS_TIMEOUT_MS));
 
   const [summaryRes, incidentsRes] = await Promise.allSettled([
@@ -348,7 +382,7 @@ async function fetchLiveClaudeStatus(
   };
 }
 
-function toServiceStatusInfo(entry: ClaudeStatusCacheEntry, stale: boolean): ServiceStatusInfo {
+function toServiceStatusInfo(entry: ClaudeStatusDataEntry, stale: boolean): ServiceStatusInfo {
   return {
     indicator: entry.indicator,
     ...(entry.description ? { description: entry.description } : {}),
@@ -373,24 +407,38 @@ export async function enrichClaudeStatus(
     const now = options?.now ?? Date.now();
     const cacheDir = resolveCacheDir(options);
     const cached = readStatusCache(cacheDir, now);
-    const cacheAgeMs = cached ? now - cached.fetchedAt : Number.POSITIVE_INFINITY;
+    const cachedData = cached?.data;
+    const cacheAgeMs = cachedData ? now - cachedData.fetchedAt : Number.POSITIVE_INFINITY;
+    const isWithinErrorBackoff =
+      cached?.lastAttemptAt !== undefined &&
+      now - cached.lastAttemptAt < CLAUDE_STATUS_ERROR_BACKOFF_MS;
 
     let serviceStatus: ServiceStatusInfo;
 
-    if (cached && cacheAgeMs < CLAUDE_STATUS_CACHE_TTL_MS) {
-      serviceStatus = toServiceStatusInfo(cached, false);
-    } else if (isNetworkAllowed(options)) {
+    if (cachedData && cacheAgeMs < CLAUDE_STATUS_CACHE_TTL_MS) {
+      serviceStatus = toServiceStatusInfo(cachedData, false);
+    } else if (isNetworkAllowed(options) && !isWithinErrorBackoff) {
       const live = await fetchLiveClaudeStatus(now, options);
       if (live) {
         writeStatusCacheAtomic(cacheDir, live);
         serviceStatus = toServiceStatusInfo(live, false);
-      } else if (cached && cacheAgeMs < CLAUDE_STATUS_STALE_TTL_MS) {
-        serviceStatus = toServiceStatusInfo(cached, true);
       } else {
-        serviceStatus = { indicator: '?' };
+        // Persist `lastAttemptAt` while preserving any valid cached data so rapid host
+        // refreshes (e.g. Claude `refreshInterval: 5`) do not block 5s on every tick.
+        const preservedData =
+          cachedData && cacheAgeMs < CLAUDE_STATUS_STALE_TTL_MS ? cachedData : undefined;
+        writeStatusCacheAtomic(cacheDir, {
+          ...(preservedData ? preservedData : {}),
+          lastAttemptAt: now,
+        });
+        if (preservedData) {
+          serviceStatus = toServiceStatusInfo(preservedData, true);
+        } else {
+          serviceStatus = { indicator: '?' };
+        }
       }
-    } else if (cached && cacheAgeMs < CLAUDE_STATUS_STALE_TTL_MS) {
-      serviceStatus = toServiceStatusInfo(cached, true);
+    } else if (cachedData && cacheAgeMs < CLAUDE_STATUS_STALE_TTL_MS) {
+      serviceStatus = toServiceStatusInfo(cachedData, true);
     } else {
       serviceStatus = { indicator: '?' };
     }

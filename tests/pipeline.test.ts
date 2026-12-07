@@ -2691,4 +2691,92 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     expect(res.plain).toContain('509k');
     expect(res.plain).not.toContain('50.5k');
   });
+
+  it('renders auto-named session-name end-to-end for Claude (transcript + sessions registry) and AGY (annotations .pbtxt)', async () => {
+    const tmpRoot = createTempDir('xsl-pipeline-session-name-');
+    const cacheDir = createTempDir('xsl-pipeline-session-name-cache-');
+    const claudeDir = path.join(tmpRoot, '.claude');
+    const sessionsDir = path.join(claudeDir, 'sessions');
+    const agyAnnotationsDir = path.join(tmpRoot, '.gemini', 'antigravity-cli', 'annotations');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.mkdirSync(agyAnnotationsDir, { recursive: true });
+
+    const cfg = createDefaultConfig();
+    cfg.lines = [[{ id: '1', type: 'session-name', maxLength: 40 }]];
+    cfg.overrides = {};
+    const env: NodeJS.ProcessEnv = {
+      HOME: tmpRoot,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Claude: transcript ai-title beats sessions/<pid>.json derived name
+    const transcriptWithTitle = path.join(tmpRoot, 'claude-ai-title.jsonl');
+    fs.writeFileSync(
+      transcriptWithTitle,
+      `${JSON.stringify({ type: 'ai-title', aiTitle: 'Fix Quota Auto-Refresh' })}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(sessionsDir, '4242.json'),
+      JSON.stringify({
+        pid: 4242,
+        sessionId: 'cc-named-1',
+        name: 'xstatusline-f2',
+        nameSource: 'derived',
+      }),
+      'utf8',
+    );
+    const claudeAiRes = await runPipeline(
+      {
+        session_id: 'cc-named-1',
+        cwd: tmpRoot,
+        transcript_path: transcriptWithTitle,
+      },
+      { harness: 'claude', config: cfg, cacheDir, env, terminalWidth: 120 },
+    );
+    expect(claudeAiRes.status.session.name).toBe('Fix Quota Auto-Refresh');
+    expect(claudeAiRes.plain).toContain('Fix Quota Auto-Refresh');
+
+    // 2. Claude: falls back to ~/.claude/sessions/<pid>.json derived name when transcript has no title
+    const claudeDerivedRes = await runPipeline(
+      {
+        session_id: 'cc-named-1',
+        cwd: tmpRoot,
+      },
+      { harness: 'claude', config: cfg, cacheDir, env, terminalWidth: 120 },
+    );
+    expect(claudeDerivedRes.status.session.name).toBe('xstatusline-f2');
+    expect(claudeDerivedRes.plain).toContain('xstatusline-f2');
+
+    // 3. Claude: native stdin session_name always wins over both
+    const claudeNativeRes = await runPipeline(
+      {
+        session_id: 'cc-named-1',
+        session_name: 'Native Override',
+        cwd: tmpRoot,
+        transcript_path: transcriptWithTitle,
+      },
+      { harness: 'claude', config: cfg, cacheDir, env, terminalWidth: 120 },
+    );
+    expect(claudeNativeRes.status.session.name).toBe('Native Override');
+    expect(claudeNativeRes.plain).toContain('Native Override');
+
+    // 4. AGY: falls back to annotations/<id>.pbtxt when stdin omits conversation_title
+    fs.writeFileSync(
+      path.join(agyAnnotationsDir, 'agy-conv-77.pbtxt'),
+      'title:"Agy Cli \\344\\274\\232\\350\\257\\235"\n',
+      'utf8',
+    );
+    const agyRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        conversation_id: 'agy-conv-77',
+        cwd: tmpRoot,
+      },
+      { harness: 'agy', config: cfg, cacheDir, env, terminalWidth: 120 },
+    );
+    expect(agyRes.status.session.name).toBe('Agy Cli 会话');
+    expect(agyRes.plain).toContain('Agy Cli 会话');
+  });
 });

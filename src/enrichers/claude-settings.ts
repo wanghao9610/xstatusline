@@ -941,3 +941,106 @@ export function enrichClaudeSettings(
     return status;
   }
 }
+
+const MAX_SESSION_REGISTRY_FILE_BYTES = 64 * 1024;
+const MAX_SESSION_REGISTRY_FILES = 256;
+
+/**
+ * Scan `<claudeConfigDir>/sessions/*.json` to resolve a Claude Code session's registered/derived
+ * name (`entry.name`) matching `entry.sessionId === sessionId`. Never throws.
+ */
+export function readClaudeSessionRegistryName(
+  sessionId: string | undefined,
+  options?: ClaudeSettingsOptions,
+): string | undefined {
+  const targetId = asTrimmedString(sessionId);
+  if (!targetId) {
+    return undefined;
+  }
+
+  try {
+    const claudeDir = resolveEffectiveClaudeConfigDir(options);
+    const sessionsDir = path.join(claudeDir, 'sessions');
+    const entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+    let bestName: string | undefined;
+    let bestSortKey = Number.NEGATIVE_INFINITY;
+    let scanned = 0;
+
+    for (const dirent of entries) {
+      if (scanned >= MAX_SESSION_REGISTRY_FILES) {
+        break;
+      }
+      if (!dirent.name.endsWith('.json') || dirent.isDirectory() || dirent.isSymbolicLink()) {
+        continue;
+      }
+      scanned += 1;
+      const filePath = path.join(sessionsDir, dirent.name);
+      try {
+        const stat = fs.lstatSync(filePath);
+        if (
+          !stat.isFile() ||
+          stat.isSymbolicLink() ||
+          stat.size <= 0 ||
+          stat.size > MAX_SESSION_REGISTRY_FILE_BYTES
+        ) {
+          continue;
+        }
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const parsed: unknown = JSON.parse(raw);
+        if (!isRecord(parsed)) {
+          continue;
+        }
+        if (asTrimmedString(parsed.sessionId) !== targetId) {
+          continue;
+        }
+        const name = asTrimmedString(parsed.name);
+        if (!name) {
+          continue;
+        }
+        const startedAt =
+          typeof parsed.startedAt === 'number' && Number.isFinite(parsed.startedAt)
+            ? parsed.startedAt
+            : Number.isFinite(stat.mtimeMs)
+              ? stat.mtimeMs
+              : 0;
+        if (bestName === undefined || startedAt >= bestSortKey) {
+          bestName = name;
+          bestSortKey = startedAt;
+        }
+      } catch {
+        // Ignore unreadable or malformed session registry file
+      }
+    }
+
+    return bestName;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Enrich a Claude `NormalizedStatusContext` with the session name from
+ * `<claudeConfigDir>/sessions/*.json` as a fallback after native stdin `session_name` and
+ * transcript title records. Never clobbers an existing `status.session.name` and never throws.
+ */
+export function enrichClaudeSessionRegistryName(
+  status: NormalizedStatusContext,
+  options?: ClaudeSettingsOptions,
+): NormalizedStatusContext {
+  if (status.harness.id !== 'claude' || status.session.name?.trim()) {
+    return status;
+  }
+
+  const registryName = readClaudeSessionRegistryName(status.session.id, options);
+  if (!registryName) {
+    return status;
+  }
+
+  return {
+    ...status,
+    session: {
+      ...status.session,
+      name: registryName,
+    },
+  };
+}

@@ -48,10 +48,14 @@ export interface TranscriptEnrichOptions {
   needSessionTokens?: boolean;
   /** Derive prompt-cache anchor/warm state from transcript when native expiresAt/warm is absent. */
   needCacheAnchor?: boolean;
+  /** Force reading transcript for session title records (`custom-title`/`ai-title`/`agent-name`/`summary`) when `session.name` is unset. */
+  needSessionName?: boolean;
   /** Fallback prompt-cache TTL in seconds (default `300`, e.g. `3600` for 1h). */
   fallbackCacheTtlSeconds?: number;
   /** Deterministic reference timestamp (epoch ms) for rolling speed window and cache anchor checks. */
   now?: number;
+  /** Optional environment map override (used for `HOME` resolution in tests). */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface ResolveTranscriptPathOptions {
@@ -75,9 +79,15 @@ const TOKEN_UPPER_NEEDLE = Buffer.from('Token');
 const COMPACT_LOWER_NEEDLE = Buffer.from('compact');
 const COMPACT_UPPER_NEEDLE = Buffer.from('COMPACT');
 const COMPACT_CAP_NEEDLE = Buffer.from('Compact');
+const TITLE_LOWER_NEEDLE = Buffer.from('title');
+const TITLE_UPPER_NEEDLE = Buffer.from('Title');
+const AGENT_NAME_CAMEL_NEEDLE = Buffer.from('agentName');
+const AGENT_NAME_SNAKE_NEEDLE = Buffer.from('agent_name');
+const SUMMARY_NEEDLE = Buffer.from('summary');
 const UNICODE_ESCAPE_NEEDLE = Buffer.from('\\u');
 const HEAD_PEEK_BYTES = 8 * 1024;
-const MAX_ACTIVE_TURN_MS = 5 * 60 * 1000; // 5 minutes max active turn window
+const MAX_ACTIVE_TURN_MS = 5 * 60 * 1000; // 5 minutes max active turn window for speed measurement
+const MAX_CACHE_ACTIVE_TURN_MS = 10 * 60 * 1000; // 10 minutes max HOT active-turn window so aborted turns never stick at (HOT) forever while allowing >5m turns past TTL
 const MIN_SPEED_DURATION_MS = 500;
 const MAX_SPEED_WINDOW_SECONDS = 3600;
 const DEFAULT_FALLBACK_CACHE_TTL_SECONDS = 300;
@@ -114,6 +124,10 @@ const NON_TIMING_META_TYPES = new Set([
   'SUMMARY',
   'CUSTOM-TITLE',
   'CUSTOM_TITLE',
+  'AI-TITLE',
+  'AI_TITLE',
+  'AGENT-NAME',
+  'AGENT_NAME',
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -523,11 +537,22 @@ interface FullSessionScanCacheEntry {
   observedCacheTtlSeconds?: number;
   lastCacheAnchorMs?: number;
   latestContextTokens?: number;
+  customTitle?: string;
+  aiTitle?: string;
+  agentName?: string;
+  summaryTitle?: string;
   recentAllKeys: Array<[string, SerializedKeyedUsage]>;
   recentMainKeys: Array<[string, SerializedKeyedUsage]>;
 }
 
-interface FullSessionScanAccumulator {
+interface ExtractedSessionTitles {
+  customTitle?: string;
+  aiTitle?: string;
+  agentName?: string;
+  summaryTitle?: string;
+}
+
+interface FullSessionScanAccumulator extends ExtractedSessionTitles {
   sawUsage: boolean;
   sawPerStepUsage: boolean;
   sawMainCacheTokens: boolean;
@@ -545,6 +570,39 @@ interface FullSessionScanAccumulator {
   recentMainKeys: Map<string, ExtractedUsage>;
 }
 
+function applyTranscriptTitleRecord(
+  record: Record<string, unknown>,
+  rawType: string,
+  titles: ExtractedSessionTitles,
+): void {
+  if (rawType === 'CUSTOM-TITLE' || rawType === 'CUSTOM_TITLE') {
+    const title =
+      asString(record.customTitle) ?? asString(record.custom_title) ?? asString(record.title);
+    if (title) {
+      titles.customTitle = title;
+    }
+  } else if (rawType === 'AI-TITLE' || rawType === 'AI_TITLE') {
+    const title = asString(record.aiTitle) ?? asString(record.ai_title) ?? asString(record.title);
+    if (title) {
+      titles.aiTitle = title;
+    }
+  } else if (rawType === 'AGENT-NAME' || rawType === 'AGENT_NAME') {
+    const name = asString(record.agentName) ?? asString(record.agent_name) ?? asString(record.name);
+    if (name) {
+      titles.agentName = name;
+    }
+  } else if (rawType === 'SUMMARY') {
+    const summary = asString(record.summary);
+    if (summary) {
+      titles.summaryTitle = summary;
+    }
+  }
+}
+
+function pickBestTranscriptTitle(titles: ExtractedSessionTitles): string | undefined {
+  return titles.customTitle ?? titles.aiTitle ?? titles.agentName ?? titles.summaryTitle;
+}
+
 function lineMayContainUsage(lineBuf: Buffer): boolean {
   return (
     lineBuf.includes(TOKEN_LOWER_NEEDLE) ||
@@ -552,6 +610,11 @@ function lineMayContainUsage(lineBuf: Buffer): boolean {
     lineBuf.includes(COMPACT_LOWER_NEEDLE) ||
     lineBuf.includes(COMPACT_UPPER_NEEDLE) ||
     lineBuf.includes(COMPACT_CAP_NEEDLE) ||
+    lineBuf.includes(TITLE_LOWER_NEEDLE) ||
+    lineBuf.includes(TITLE_UPPER_NEEDLE) ||
+    lineBuf.includes(AGENT_NAME_CAMEL_NEEDLE) ||
+    lineBuf.includes(AGENT_NAME_SNAKE_NEEDLE) ||
+    lineBuf.includes(SUMMARY_NEEDLE) ||
     lineBuf.includes(UNICODE_ESCAPE_NEEDLE)
   );
 }
@@ -747,6 +810,9 @@ function processFullSessionLine(
   const rawType = (asString(parsed.type) ?? '').toUpperCase();
   const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
   const isSidechain = isSidechainRecord(parsed);
+  if (!isSidechain) {
+    applyTranscriptTitleRecord(parsed, rawType, state);
+  }
   const compactMeta =
     (isRecord(parsed.compactMetadata) ? parsed.compactMetadata : undefined) ??
     (isRecord(parsed.compact_metadata) ? parsed.compact_metadata : undefined);
@@ -957,6 +1023,16 @@ async function tryResumeFullSessionCache(
       ...(asNonNegNumber(cached.latestContextTokens) !== undefined
         ? { latestContextTokens: asNonNegNumber(cached.latestContextTokens) }
         : {}),
+      ...(asString(cached.customTitle) !== undefined
+        ? { customTitle: asString(cached.customTitle) }
+        : {}),
+      ...(asString(cached.aiTitle) !== undefined ? { aiTitle: asString(cached.aiTitle) } : {}),
+      ...(asString(cached.agentName) !== undefined
+        ? { agentName: asString(cached.agentName) }
+        : {}),
+      ...(asString(cached.summaryTitle) !== undefined
+        ? { summaryTitle: asString(cached.summaryTitle) }
+        : {}),
       recentAllKeys,
       recentMainKeys,
     },
@@ -1063,6 +1139,10 @@ async function scanFullSessionCache(
           ...(state.latestContextTokens !== undefined
             ? { latestContextTokens: state.latestContextTokens }
             : {}),
+          ...(state.customTitle !== undefined ? { customTitle: state.customTitle } : {}),
+          ...(state.aiTitle !== undefined ? { aiTitle: state.aiTitle } : {}),
+          ...(state.agentName !== undefined ? { agentName: state.agentName } : {}),
+          ...(state.summaryTitle !== undefined ? { summaryTitle: state.summaryTitle } : {}),
           recentAllKeys: serializeKeyMap(state.recentAllKeys),
           recentMainKeys: serializeKeyMap(state.recentMainKeys),
         };
@@ -1347,6 +1427,7 @@ function needsTranscriptEnrichment(
     Boolean(options?.needCacheAnchor) &&
     status.promptCache?.expiresAt === undefined &&
     status.promptCache?.warm === undefined;
+  const wantSessionName = Boolean(options?.needSessionName) && !status.session.name;
 
   return (
     missingDuration ||
@@ -1359,6 +1440,7 @@ function needsTranscriptEnrichment(
     wantWindowedSpeed ||
     wantSessionCache ||
     wantCacheAnchor ||
+    wantSessionName ||
     wantsSessionTokenTotals(status, options)
   );
 }
@@ -1382,10 +1464,11 @@ export async function enrichTranscript(
   }
 
   const conversationId = extractConversationId(status);
+  const effectiveHomeDir = options?.homeDir ?? options?.env?.HOME?.trim() ?? undefined;
   const resolvedPath = resolveTranscriptPath(status.session.transcriptPath, {
     conversationId: status.harness.id === 'agy' ? conversationId : undefined,
     sessionId: status.harness.id === 'agy' ? status.session.id : undefined,
-    homeDir: options?.homeDir,
+    homeDir: effectiveHomeDir,
     agyConfigDir: options?.agyConfigDir,
   });
 
@@ -1471,6 +1554,7 @@ export async function enrichTranscript(
     let observedCacheTtlSeconds: number | undefined;
     let lastRealUserMs: number | undefined;
     let lastTurnEndMs: number | undefined;
+    const tailTitles: ExtractedSessionTitles = {};
 
     let activeDurationMs = 0;
     let measuredInputTokens = 0;
@@ -1508,6 +1592,10 @@ export async function enrichTranscript(
       const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
       const msgRole = extractMessageRole(parsed);
       const isNonTimingMeta = NON_TIMING_META_TYPES.has(rawType);
+
+      if (!isSidechain) {
+        applyTranscriptTitleRecord(parsed, rawType, tailTitles);
+      }
 
       const isUserRecord =
         rawType === 'USER_INPUT' ||
@@ -1904,11 +1992,21 @@ export async function enrichTranscript(
       !hasExactContextTokens(status) &&
       !latestContextFromCompaction &&
       (latestContextTokens === undefined || latestContextTokens < maxGlitchTokens);
+    const wantFullSessionTitle =
+      Boolean(options?.needSessionName) &&
+      !status.session.name &&
+      pickBestTranscriptTitle(tailTitles) === undefined;
+
+    let fullTitles: ExtractedSessionTitles | undefined;
 
     if (
       tailOffset > 0 &&
       stat.size <= maxSessionScanBytes &&
-      (wantFullSessionCache || wantFullSessionTtl || wantFullSessionContext || wantClaudeApiSpeed)
+      (wantFullSessionCache ||
+        wantFullSessionTtl ||
+        wantFullSessionContext ||
+        wantClaudeApiSpeed ||
+        wantFullSessionTitle)
     ) {
       const fullTotals = await scanFullSessionCache(handle, resolvedPath, stat, status.harness.id, {
         cacheDir: options?.cacheDir,
@@ -1925,6 +2023,12 @@ export async function enrichTranscript(
         mainSumCacheWrite = fullTotals.mainSumCacheWrite;
         mainRecordCount = fullTotals.mainRecordCount;
         mainInclusiveCount = fullTotals.mainInclusiveCount;
+        fullTitles = {
+          customTitle: fullTotals.customTitle,
+          aiTitle: fullTotals.aiTitle,
+          agentName: fullTotals.agentName,
+          summaryTitle: fullTotals.summaryTitle,
+        };
         if (fullTotals.observedCacheTtlSeconds !== undefined) {
           observedCacheTtlSeconds = fullTotals.observedCacheTtlSeconds;
         }
@@ -1942,9 +2046,16 @@ export async function enrichTranscript(
 
     const allMainInclusive = mainRecordCount > 0 && mainInclusiveCount === mainRecordCount;
 
-    const derivedDurationMs =
+    const transcriptSpanMs =
       firstTimestampMs !== undefined && lastTimestampMs !== undefined
         ? Math.max(0, lastTimestampMs - firstTimestampMs)
+        : undefined;
+
+    const derivedDurationMs =
+      firstTimestampMs !== undefined
+        ? explicitNow !== undefined
+          ? Math.max(transcriptSpanMs ?? 0, Math.max(0, explicitNow - firstTimestampMs))
+          : transcriptSpanMs
         : undefined;
 
     const nextDurationMs = status.session.durationMs ?? derivedDurationMs;
@@ -1954,8 +2065,8 @@ export async function enrichTranscript(
     let speedInputTokens = measuredInputTokens;
     let speedOutputTokens = measuredOutputTokens;
 
-    if (effectiveDurationMs <= 0 && derivedDurationMs !== undefined && derivedDurationMs > 0) {
-      effectiveDurationMs = derivedDurationMs;
+    if (effectiveDurationMs <= 0 && transcriptSpanMs !== undefined && transcriptSpanMs > 0) {
+      effectiveDurationMs = transcriptSpanMs;
       speedInputTokens = sumInput;
       speedOutputTokens = sumOutput;
     } else if (
@@ -2152,7 +2263,8 @@ export async function enrichTranscript(
       const expiresAt = lastCacheAnchorMs + fallbackTtlMs;
       const isActiveTurn =
         lastRealUserMs !== undefined &&
-        (lastTurnEndMs === undefined || lastRealUserMs > lastTurnEndMs);
+        (lastTurnEndMs === undefined || lastRealUserMs > lastTurnEndMs) &&
+        cacheNow - lastRealUserMs <= MAX_CACHE_ACTIVE_TURN_MS;
       const warm = isActiveTurn || expiresAt > cacheNow;
 
       nextPromptCache = {
@@ -2211,10 +2323,19 @@ export async function enrichTranscript(
           }
         : undefined);
 
+    const effectiveTitles: ExtractedSessionTitles = {
+      customTitle: tailTitles.customTitle ?? fullTitles?.customTitle,
+      aiTitle: tailTitles.aiTitle ?? fullTitles?.aiTitle,
+      agentName: tailTitles.agentName ?? fullTitles?.agentName,
+      summaryTitle: tailTitles.summaryTitle ?? fullTitles?.summaryTitle,
+    };
+    const nextSessionName = status.session.name ?? pickBestTranscriptTitle(effectiveTitles);
+
     return {
       ...status,
       session: {
         ...status.session,
+        ...(nextSessionName !== undefined ? { name: nextSessionName } : {}),
         durationMs: nextDurationMs,
         ...(nextApiDurationMs !== undefined ? { apiDurationMs: nextApiDurationMs } : {}),
         ...(nextTurnCount !== undefined ? { turnCount: nextTurnCount } : {}),
@@ -2239,4 +2360,362 @@ export async function enrichTranscript(
       }
     }
   }
+}
+
+export const AGY_CLOCK_CACHE_NAMESPACE = 'agy-clock';
+const AGY_CLOCK_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+const AGY_CLOCK_HEARTBEAT_MS = 5 * 60 * 1_000;
+const AGY_CLOCK_CACHE_VERSION = 1;
+
+export interface AgyClockEnrichOptions {
+  now?: number;
+  cacheDir?: string;
+}
+
+interface AgyClockCacheEntry {
+  v: 1;
+  startedAtMs: number;
+  writtenAtMs: number;
+}
+
+/**
+ * Fallback session clock for Antigravity CLI (`agy`) before a transcript file exists or
+ * receives its first timestamped record (Turn 0). Anchors `startedAtMs` in cache per
+ * `session.id` / `conversation_id` so subsequent Turn-0 statusline refreshes advance live
+ * without disk writes on every call, and yields automatically once `enrichTranscript`
+ * populates `session.durationMs`.
+ */
+export function enrichAgySessionClock(
+  status: NormalizedStatusContext,
+  options?: AgyClockEnrichOptions,
+): NormalizedStatusContext {
+  if (status.harness.id !== 'agy' || status.session.durationMs !== undefined) {
+    return status;
+  }
+
+  const sessionId = status.session.id?.trim();
+  if (!sessionId) {
+    return status;
+  }
+
+  const now = options?.now ?? Date.now();
+  if (!Number.isFinite(now)) {
+    return status;
+  }
+
+  const cacheOpts = options?.cacheDir ? { cacheDir: options.cacheDir, now } : { now };
+
+  try {
+    const rawPrev = readCache<AgyClockCacheEntry>(
+      AGY_CLOCK_CACHE_NAMESPACE,
+      sessionId,
+      AGY_CLOCK_CACHE_TTL_MS,
+      cacheOpts,
+    );
+    const prev =
+      rawPrev &&
+      rawPrev.v === AGY_CLOCK_CACHE_VERSION &&
+      typeof rawPrev.startedAtMs === 'number' &&
+      Number.isFinite(rawPrev.startedAtMs)
+        ? rawPrev
+        : null;
+
+    if (!prev) {
+      writeCache<AgyClockCacheEntry>(
+        AGY_CLOCK_CACHE_NAMESPACE,
+        sessionId,
+        { v: AGY_CLOCK_CACHE_VERSION, startedAtMs: now, writtenAtMs: now },
+        AGY_CLOCK_CACHE_TTL_MS,
+        cacheOpts,
+      );
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          durationMs: 0,
+        },
+      };
+    }
+
+    const writtenAtMs =
+      typeof prev.writtenAtMs === 'number' && Number.isFinite(prev.writtenAtMs)
+        ? prev.writtenAtMs
+        : prev.startedAtMs;
+    if (now - writtenAtMs >= AGY_CLOCK_HEARTBEAT_MS) {
+      writeCache<AgyClockCacheEntry>(
+        AGY_CLOCK_CACHE_NAMESPACE,
+        sessionId,
+        { ...prev, writtenAtMs: now },
+        AGY_CLOCK_CACHE_TTL_MS,
+        cacheOpts,
+      );
+    }
+
+    const durationMs = Math.max(0, Math.round(now - prev.startedAtMs));
+    return {
+      ...status,
+      session: {
+        ...status.session,
+        durationMs,
+      },
+    };
+  } catch {
+    return status;
+  }
+}
+
+export interface AgySessionNameEnrichOptions {
+  homeDir?: string;
+  agyConfigDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+const MAX_AGY_ANNOTATION_BYTES = 64 * 1024;
+const PBTXT_TITLE_FIELD_RE = /(?:^|[\s;,{])title\s*:\s*/g;
+
+function decodePbtxtQuotedLiteral(
+  input: string,
+  startIdx: number,
+): { value: string; nextIdx: number } | null {
+  const quote = input[startIdx];
+  if (quote !== '"' && quote !== "'") {
+    return null;
+  }
+
+  let out = '';
+  const rawBytes: number[] = [];
+  const flushBytes = (): void => {
+    if (rawBytes.length > 0) {
+      out += Buffer.from(rawBytes).toString('utf8');
+      rawBytes.length = 0;
+    }
+  };
+
+  let i = startIdx + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === quote) {
+      flushBytes();
+      return { value: out, nextIdx: i + 1 };
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      const next = input[i + 1]!;
+      // Octal UTF-8 byte escape: \OOO (1-3 octal digits)
+      if (next >= '0' && next <= '7') {
+        let oct = next;
+        let consumed = 2;
+        if (i + 2 < input.length && input[i + 2]! >= '0' && input[i + 2]! <= '7') {
+          oct += input[i + 2]!;
+          consumed = 3;
+          if (i + 3 < input.length && input[i + 3]! >= '0' && input[i + 3]! <= '7') {
+            oct += input[i + 3]!;
+            consumed = 4;
+          }
+        }
+        rawBytes.push(Number.parseInt(oct, 8) & 0xff);
+        i += consumed;
+        continue;
+      }
+      // Hex byte escape: \xHH (1-2 hex digits)
+      if ((next === 'x' || next === 'X') && i + 2 < input.length) {
+        const hexMatch = /^[0-9a-fA-F]{1,2}/.exec(input.slice(i + 2));
+        if (hexMatch?.[0]) {
+          rawBytes.push(Number.parseInt(hexMatch[0], 16) & 0xff);
+          i += 2 + hexMatch[0].length;
+          continue;
+        }
+      }
+      // Unicode \uXXXX escape
+      if (next === 'u' && i + 5 < input.length) {
+        const hex = input.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          flushBytes();
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 6;
+          continue;
+        }
+      }
+      // Unicode \UXXXXXXXX escape
+      if (next === 'U' && i + 9 < input.length) {
+        const hex = input.slice(i + 2, i + 10);
+        if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+          const cp = Number.parseInt(hex, 16);
+          if (cp <= 0x10ffff) {
+            flushBytes();
+            out += String.fromCodePoint(cp);
+            i += 10;
+            continue;
+          }
+        }
+      }
+
+      flushBytes();
+      switch (next) {
+        case 'n':
+          out += '\n';
+          break;
+        case 'r':
+          out += '\r';
+          break;
+        case 't':
+          out += '\t';
+          break;
+        case '"':
+          out += '"';
+          break;
+        case "'":
+          out += "'";
+          break;
+        case '\\':
+          out += '\\';
+          break;
+        case 'b':
+          out += '\b';
+          break;
+        case 'f':
+          out += '\f';
+          break;
+        case 'v':
+          out += '\v';
+          break;
+        case 'a':
+          out += '\x07';
+          break;
+        default:
+          out += next;
+          break;
+      }
+      i += 2;
+      continue;
+    }
+
+    flushBytes();
+    out += ch;
+    i += 1;
+  }
+
+  return null;
+}
+
+/**
+ * Parse the protobuf-text `title:"..."` field from an Antigravity CLI annotation `.pbtxt` file.
+ * Supports adjacent quoted literals, `\"`, `\\`, `\n`, `\uXXXX`, `\UXXXXXXXX`, `\xHH`, and
+ * multi-byte UTF-8 octal escapes (`\344\270\255`). Normalizes embedded newlines to spaces.
+ */
+export function parsePbtxtTitle(content: string): string | undefined {
+  if (!content) {
+    return undefined;
+  }
+
+  let lastTitle: string | undefined;
+  PBTXT_TITLE_FIELD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PBTXT_TITLE_FIELD_RE.exec(content)) !== null) {
+    let cursor = match.index + match[0].length;
+    let combined = '';
+    let matchedAny = false;
+
+    while (cursor < content.length) {
+      while (cursor < content.length && /\s/.test(content[cursor]!)) {
+        cursor += 1;
+      }
+      const literal = decodePbtxtQuotedLiteral(content, cursor);
+      if (!literal) {
+        break;
+      }
+      combined += literal.value;
+      matchedAny = true;
+      cursor = literal.nextIdx;
+    }
+
+    if (matchedAny) {
+      const normalized = combined.replace(/[\r\n]+/g, ' ').trim();
+      if (normalized.length > 0) {
+        lastTitle = normalized;
+      }
+      PBTXT_TITLE_FIELD_RE.lastIndex = cursor;
+    }
+  }
+
+  return lastTitle;
+}
+
+/**
+ * Enrich an Antigravity CLI (`agy`) `NormalizedStatusContext` with the asynchronously generated
+ * conversation title stored in `<agyConfigDir>/annotations/<id>.pbtxt` (falling back to
+ * `~/.gemini/antigravity/annotations/<id>.pbtxt`). Never clobbers an existing `session.name`
+ * and never throws.
+ */
+export function enrichAgySessionName(
+  status: NormalizedStatusContext,
+  options?: AgySessionNameEnrichOptions,
+): NormalizedStatusContext {
+  if (status.harness.id !== 'agy' || status.session.name?.trim()) {
+    return status;
+  }
+
+  const candidateIds: string[] = [];
+  const pushId = (raw: string | null | undefined): void => {
+    if (isSafeSessionId(raw)) {
+      const trimmed = raw.trim();
+      if (!candidateIds.includes(trimmed)) {
+        candidateIds.push(trimmed);
+      }
+    }
+  };
+
+  pushId(extractConversationId(status));
+  pushId(status.session.id);
+  if (status.session.transcriptPath) {
+    const brainMatch = BRAIN_ID_RE.exec(status.session.transcriptPath);
+    if (brainMatch?.[1]) {
+      pushId(brainMatch[1]);
+    }
+  }
+
+  if (candidateIds.length === 0) {
+    return status;
+  }
+
+  const homeDir = path.resolve(
+    options?.homeDir?.trim() || options?.env?.HOME?.trim() || os.homedir(),
+  );
+  const agyConfigDir = options?.agyConfigDir?.trim()
+    ? path.resolve(expandHome(options.agyConfigDir.trim(), homeDir))
+    : path.join(homeDir, '.gemini', 'antigravity-cli');
+  const legacyAgyDir = path.join(homeDir, '.gemini', 'antigravity');
+  const candidateDirs =
+    agyConfigDir === legacyAgyDir ? [agyConfigDir] : [agyConfigDir, legacyAgyDir];
+
+  for (const id of candidateIds) {
+    for (const dir of candidateDirs) {
+      const filePath = path.join(dir, 'annotations', `${id}.pbtxt`);
+      try {
+        const stat = fsSync.lstatSync(filePath);
+        if (
+          !stat.isFile() ||
+          stat.isSymbolicLink() ||
+          stat.size <= 0 ||
+          stat.size > MAX_AGY_ANNOTATION_BYTES
+        ) {
+          continue;
+        }
+        const raw = fsSync.readFileSync(filePath, 'utf8');
+        const title = parsePbtxtTitle(raw);
+        if (title) {
+          return {
+            ...status,
+            session: {
+              ...status.session,
+              name: title,
+            },
+          };
+        }
+      } catch {
+        // Missing or unreadable annotation file — try next candidate
+      }
+    }
+  }
+
+  return status;
 }

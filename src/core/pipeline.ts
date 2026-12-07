@@ -10,14 +10,26 @@ import { parsePayload } from '../adapters/registry.js';
 import { getContextWindowMeta } from '../adapters/shared.js';
 import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
-import { enrichClaudeSettings, readClaudeLocalGlobalConfig } from '../enrichers/claude-settings.js';
+import {
+  enrichClaudeSessionRegistryName,
+  enrichClaudeSettings,
+  readClaudeLocalGlobalConfig,
+} from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
-import { enrichGrokSpeed, enrichGrokUsage } from '../enrichers/grok-usage.js';
+import {
+  enrichGrokSessionClock,
+  enrichGrokSpeed,
+  enrichGrokUsage,
+} from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
 import { enrichReview } from '../enrichers/review.js';
 import { enrichStartupCache } from '../enrichers/startup-cache.js';
-import { enrichTranscript } from '../enrichers/transcript.js';
+import {
+  enrichAgySessionClock,
+  enrichAgySessionName,
+  enrichTranscript,
+} from '../enrichers/transcript.js';
 import {
   getUsageHistoryProfileHash,
   recordAndForecastFiveHourBlock,
@@ -375,6 +387,7 @@ export async function runPipeline(
       activeWidgets.has('tokens-total');
     const needCacheAnchor =
       status.harness.id === 'claude' && (activeWidgets.has('cache-timer') || hasCacheRateWithTtl);
+    const needSessionName = activeWidgets.has('session-name') && !status.session.name;
     const fallbackCacheTtlSeconds = resolveFallbackCacheTtlSeconds(resolvedConfig);
     const needGrokUsage =
       status.harness.id === 'grok' &&
@@ -423,8 +436,10 @@ export async function runPipeline(
           needSessionCacheVolumes,
           needSessionTokens,
           needCacheAnchor,
+          needSessionName,
           ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
           ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+          ...(options?.env ? { env: options.env } : {}),
           now,
         }),
         needGrokUsage
@@ -467,6 +482,14 @@ export async function runPipeline(
       };
     }
 
+    if (activeWidgets.has('session-name') && !status.session.name) {
+      if (status.harness.id === 'agy') {
+        status = enrichAgySessionName(status, options?.env ? { env: options.env } : undefined);
+      } else if (status.harness.id === 'claude') {
+        status = enrichClaudeSessionRegistryName(status, claudeSettingsOpts);
+      }
+    }
+
     if (grokOutcome.status === 'fulfilled') {
       const grokVal = grokOutcome.value;
       if (grokVal.quotas || grokVal.harness.planTier !== status.harness.planTier) {
@@ -503,6 +526,18 @@ export async function runPipeline(
 
     if (status.harness.id === 'grok' && !status.speed && activeWidgets.has('token-speed')) {
       status = enrichGrokSpeed(status, { now, cacheDir: effectiveCacheDir });
+    }
+
+    const needSessionDuration =
+      activeWidgets.has('session-clock') ||
+      activeWidgets.has('api-duration') ||
+      activeWidgets.has('cost-rate');
+    if (needSessionDuration) {
+      if (status.harness.id === 'grok') {
+        status = enrichGrokSessionClock(status, { now, cacheDir: effectiveCacheDir });
+      } else if (status.harness.id === 'agy' && status.session.durationMs === undefined) {
+        status = enrichAgySessionClock(status, { now, cacheDir: effectiveCacheDir });
+      }
     }
 
     status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });

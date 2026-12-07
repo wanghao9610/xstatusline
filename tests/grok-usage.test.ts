@@ -11,6 +11,9 @@ import { renderPreviewForHarness, runPipeline } from '../src/core/pipeline.js';
 import type { WidgetContext } from '../src/core/types.js';
 import {
   GROK_ERROR_RETRY_BACKOFF_S,
+  GROK_INFLIGHT_LOCK_TTL_S,
+  GROK_USAGE_CACHE_TTL_S,
+  enrichGrokSessionClock,
   enrichGrokSpeed,
   enrichGrokUsage,
   parseGrokCliUsageResponse,
@@ -300,15 +303,25 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       expect(saved.error).toBe('TypeError');
       expect(saved.attempted_at).toBeCloseTo(NOW / 1000, 3);
 
-      // 2. CLI exits non-zero -> preserves cached 41%, records CLI_EXIT_1, never falls back to HTTP
+      // 2. Within 60s error backoff, refresh_interval does NOT spam failing CLI subprocesses
       const nonZeroCli = vi.fn<GrokCliRunner>().mockResolvedValue({
         exitCode: 1,
         stdout: '',
         stderr: "Error: `grok usage` can't show your plan's usage here yet.",
       });
-      const resExit = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      const resBackoff = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
         grokHomeDir,
         now: NOW + 1_000,
+        allowNetwork: true,
+        cliRunner: nonZeroCli,
+      });
+      expect(nonZeroCli).not.toHaveBeenCalled();
+      expect(resBackoff.quotas?.weekly?.usedPercent).toBe(41);
+
+      // 3. Past 60s backoff, CLI exits non-zero -> preserves cached 41%, records CLI_EXIT_1, never falls back to HTTP
+      const resExit = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+        grokHomeDir,
+        now: NOW + GROK_ERROR_RETRY_BACKOFF_S * 1_000,
         allowNetwork: true,
         cliRunner: nonZeroCli,
       });
@@ -449,7 +462,7 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     expect(fromMs?.cycle_end).toBe(new Date(NOW + 3_600_000).toISOString());
   });
 
-  it('retries error-only cache on trigger === state only after backoff expires and always on refresh_interval', async () => {
+  it('retries error-only cache on both state and refresh_interval only after backoff expires', async () => {
     const grokHomeDir = createTempDir('xsl-grok-retry-');
     fs.writeFileSync(
       path.join(grokHomeDir, '.usage-cache.json'),
@@ -472,7 +485,7 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
       }),
     });
 
-    // Within backoff window on state trigger -> fast path, does NOT retry
+    // Within backoff window on state or refresh_interval -> fast path, does NOT retry
     const suppressed = await enrichGrokUsage(makeGrokStatus({ trigger: 'state' }), {
       grokHomeDir,
       now: NOW,
@@ -481,6 +494,18 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     });
     expect(cliRunner).not.toHaveBeenCalled();
     expect(suppressed.quotas).toBeUndefined();
+
+    const suppressedRefresh = await enrichGrokUsage(
+      makeGrokStatus({ trigger: 'refresh_interval' }),
+      {
+        grokHomeDir,
+        now: NOW,
+        allowNetwork: true,
+        cliRunner,
+      },
+    );
+    expect(cliRunner).not.toHaveBeenCalled();
+    expect(suppressedRefresh.quotas).toBeUndefined();
 
     // Past backoff window on state trigger -> self-heals inline!
     const afterBackoffMs = NOW + GROK_ERROR_RETRY_BACKOFF_S * 1_000;
@@ -492,6 +517,201 @@ describe('Grok usage cache & quota enricher (enrichGrokUsage)', () => {
     });
     expect(cliRunner).toHaveBeenCalledTimes(1);
     expect(healed.quotas?.weekly?.usedPercent).toBe(21);
+  });
+
+  it('uses 60s TTL, invalidates immediately on cycle_end <= now without tight-looping, deduplicates in-flight fetches, and preserves expired bucket classification', async () => {
+    expect(GROK_USAGE_CACHE_TTL_S).toBe(60);
+
+    // 1. Expired cycle_end invalidates fresh cache immediately (even when dataAgeSec = 10 < 55)
+    const grokHomeDir = createTempDir('xsl-grok-cycle-expiry-');
+    const expiredCycleEndIso = new Date(NOW - 5_000).toISOString();
+    const nextCycleEndIso = new Date(NOW + 4 * 3_600_000).toISOString();
+    fs.writeFileSync(
+      path.join(grokHomeDir, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: NOW / 1000 - 30, // fetched BEFORE cycle_end passed
+        attempted_at: NOW / 1000 - 30,
+        used_pct: 92,
+        cycle_end: expiredCycleEndIso,
+      }),
+      'utf8',
+    );
+
+    // Even before refresh (allowNetwork: false), expired short-cycle bucket without `period`
+    // stays classified under `fiveHour` using `fetched_at` rather than flipping to `weekly`.
+    const offlineExpired = await enrichGrokUsage(makeGrokStatus({ trigger: 'state' }), {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: false,
+    });
+    expect(offlineExpired.quotas?.fiveHour?.usedPercent).toBe(92);
+    expect(offlineExpired.quotas?.weekly).toBeUndefined();
+
+    // On refresh_interval, expired cycle_end forces an immediate refresh even within 60s TTL
+    const refreshCli = vi.fn<GrokCliRunner>().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ok',
+        period: '5h',
+        usedPercent: 3,
+        resetsAt: nextCycleEndIso,
+      }),
+    });
+    const refreshed = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir,
+      now: NOW,
+      allowNetwork: true,
+      cliRunner: refreshCli,
+    });
+    expect(refreshCli).toHaveBeenCalledTimes(1);
+    expect(refreshed.quotas?.fiveHour?.usedPercent).toBe(3);
+
+    // 2. If server still returns a past cycle_end after refresh, do NOT tight-loop every 5s
+    const lagDir = createTempDir('xsl-grok-cycle-lag-');
+    const staleServerCycleIso = new Date(NOW - 2_000).toISOString();
+    fs.writeFileSync(
+      path.join(lagDir, '.usage-cache.json'),
+      JSON.stringify({
+        fetched_at: NOW / 1000 - 30,
+        attempted_at: NOW / 1000 - 30,
+        used_pct: 80,
+        period: '5h',
+        cycle_end: staleServerCycleIso,
+      }),
+      'utf8',
+    );
+    const laggingCli = vi.fn<GrokCliRunner>().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ok',
+        period: '5h',
+        usedPercent: 80,
+        resetsAt: staleServerCycleIso,
+      }),
+    });
+    await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir: lagDir,
+      now: NOW,
+      allowNetwork: true,
+      cliRunner: laggingCli,
+    });
+    expect(laggingCli).toHaveBeenCalledTimes(1);
+
+    // 5s later: already fetched after cycle_end -> waits for normal TTL instead of tight-looping
+    await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir: lagDir,
+      now: NOW + 5_000,
+      allowNetwork: true,
+      cliRunner: laggingCli,
+    });
+    expect(laggingCli).toHaveBeenCalledTimes(1);
+
+    // 3. In-flight lock deduplicates concurrent multi-pane fetches and reclaims stale locks (>=15s)
+    const lockDir = createTempDir('xsl-grok-lock-');
+    let releaseFirstFetch!: () => void;
+    const firstFetchGate = new Promise<void>((resolve) => {
+      releaseFirstFetch = resolve;
+    });
+    const slowCli = vi.fn<GrokCliRunner>(async () => {
+      await firstFetchGate;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          status: 'ok',
+          period: 'weekly',
+          usedPercent: 44,
+          resetsAt: new Date(NOW + 5 * 86_400_000).toISOString(),
+        }),
+      };
+    });
+
+    const p1 = enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir: lockDir,
+      now: NOW,
+      allowNetwork: true,
+      cliRunner: slowCli,
+    });
+    const p2 = enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir: lockDir,
+      now: NOW + 1_000,
+      allowNetwork: true,
+      cliRunner: slowCli,
+    });
+    releaseFirstFetch();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(slowCli).toHaveBeenCalledTimes(1);
+    expect(r1.quotas?.weekly?.usedPercent).toBe(44);
+    expect(r2.quotas).toBeUndefined();
+
+    // Pre-seeded stale lock (>= GROK_INFLIGHT_LOCK_TTL_S) is reclaimed automatically
+    const staleLockDir = createTempDir('xsl-grok-stale-lock-');
+    fs.writeFileSync(
+      path.join(staleLockDir, '.usage-fetch.lock'),
+      JSON.stringify({ pid: 999999, started_at: NOW / 1000 - GROK_INFLIGHT_LOCK_TTL_S - 1 }),
+      'utf8',
+    );
+    const reclaimCli = vi.fn<GrokCliRunner>().mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ok',
+        period: 'weekly',
+        usedPercent: 12,
+        resetsAt: new Date(NOW + 5 * 86_400_000).toISOString(),
+      }),
+    });
+    const reclaimed = await enrichGrokUsage(makeGrokStatus({ trigger: 'refresh_interval' }), {
+      grokHomeDir: staleLockDir,
+      now: NOW,
+      allowNetwork: true,
+      cliRunner: reclaimCli,
+    });
+    expect(reclaimCli).toHaveBeenCalledTimes(1);
+    expect(reclaimed.quotas?.weekly?.usedPercent).toBe(12);
+  });
+});
+
+describe('Grok session clock enricher (enrichGrokSessionClock)', () => {
+  it('anchors attachedAtMs on state payloads, extrapolates live durationMs on unchanged refresh_interval replays, and re-anchors on state advances', () => {
+    const cacheDir = createTempDir('xsl-grok-clock-');
+
+    // 1. State payload with total_duration_ms = 60_000 anchors attachedAtMs = NOW - 60_000
+    const s1 = makeGrokStatus({ trigger: 'state', cost: { total_duration_ms: 60_000 } }, NOW);
+    const e1 = enrichGrokSessionClock(s1, { cacheDir, now: NOW });
+    expect(e1.session.durationMs).toBe(60_000);
+
+    // 2. Unchanged refresh_interval replay +5s -> advances live to 65_000 without rewriting every tick
+    const writeSpy = vi.spyOn(fs, 'writeFileSync');
+    try {
+      const s2 = makeGrokStatus(
+        { trigger: 'refresh_interval', cost: { total_duration_ms: 60_000 } },
+        NOW + 5_000,
+      );
+      const e2 = enrichGrokSessionClock(s2, { cacheDir, now: NOW + 5_000 });
+      expect(e2.session.durationMs).toBe(65_000);
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      // 3. +15s replay -> 75_000
+      const e3 = enrichGrokSessionClock(s2, { cacheDir, now: NOW + 15_000 });
+      expect(e3.session.durationMs).toBe(75_000);
+      expect(writeSpy).not.toHaveBeenCalled();
+
+      // 4. Backwards clock skew -> returns original duration safely
+      const eSkew = enrichGrokSessionClock(s2, { cacheDir, now: NOW - 5_000 });
+      expect(eSkew.session.durationMs).toBe(60_000);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    // 5. Riding state change on refresh_interval (raw duration jumped to 120_000) re-anchors cleanly
+    const s4 = makeGrokStatus(
+      { trigger: 'refresh_interval', cost: { total_duration_ms: 120_000 } },
+      NOW + 60_000,
+    );
+    const e4 = enrichGrokSessionClock(s4, { cacheDir, now: NOW + 60_000 });
+    expect(e4.session.durationMs).toBe(120_000);
+
+    const e5 = enrichGrokSessionClock(s4, { cacheDir, now: NOW + 65_000 });
+    expect(e5.session.durationMs).toBe(125_000);
   });
 });
 

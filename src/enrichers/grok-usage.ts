@@ -10,14 +10,22 @@ import { readCache, writeCache } from './cache.js';
 
 const execFileAsync = promisify(execFile);
 
-export const GROK_USAGE_CACHE_TTL_S = 300;
+export const GROK_USAGE_CACHE_TTL_S = 60;
 export const GROK_ERROR_RETRY_BACKOFF_S = 60;
+export const GROK_INFLIGHT_LOCK_TTL_S = 15;
 export const GROK_SHORT_CYCLE_THRESHOLD_MS = 6 * 3_600_000;
 export const GROK_DEFAULT_FETCH_TIMEOUT_MS = 8_500;
 const GROK_CLI_SUBPROCESS_GUARD_ENV = 'XSTATUSLINE_GROK_USAGE_SUBPROCESS';
+const GROK_INFLIGHT_LOCK_FILENAME = '.usage-fetch.lock';
+const GROK_LOCK_MAX_FUTURE_SKEW_S = 60;
 
 export const GROK_SPEED_CACHE_NAMESPACE = 'grok-speed';
 export const GROK_SPEED_CACHE_TTL_MS = 10 * 60 * 1_000;
+export const GROK_CLOCK_CACHE_NAMESPACE = 'grok-clock';
+export const GROK_CLOCK_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+const GROK_CLOCK_HEARTBEAT_MS = 5 * 60 * 1_000;
+const GROK_CLOCK_DRIFT_REWRITE_MS = 500;
+const GROK_CLOCK_CACHE_VERSION = 1;
 const GROK_SPEED_CACHE_VERSION = 2;
 const GROK_SPEED_EMA_ALPHA = 0.4;
 const GROK_SPEED_MIN_DELTA_MS = 500;
@@ -479,6 +487,89 @@ function buildErrorCachePayload(
   };
 }
 
+interface GrokFetchLockHandle {
+  lockPath: string;
+  token: string;
+}
+
+function acquireGrokFetchLock(
+  grokHomeDir: string,
+  nowMs: number,
+): GrokFetchLockHandle | 'busy' | null {
+  const lockPath = path.join(grokHomeDir, GROK_INFLIGHT_LOCK_FILENAME);
+  const nowSec = nowMs / 1_000;
+  const token = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const payload = JSON.stringify({ pid: process.pid, started_at: nowSec, token });
+
+  const tryCreate = (): 'acquired' | 'exists' | 'error' => {
+    try {
+      fs.mkdirSync(grokHomeDir, { recursive: true });
+      fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      return 'acquired';
+    } catch (error) {
+      if (isRecord(error) && error.code === 'EEXIST') {
+        return 'exists';
+      }
+      return 'error';
+    }
+  };
+
+  const first = tryCreate();
+  if (first === 'acquired') {
+    return { lockPath, token };
+  }
+  if (first === 'error') {
+    return null;
+  }
+
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed)) {
+      const startedAt = asNumber(parsed.started_at);
+      if (
+        startedAt !== undefined &&
+        nowSec - startedAt >= -GROK_LOCK_MAX_FUTURE_SKEW_S &&
+        nowSec - startedAt < GROK_INFLIGHT_LOCK_TTL_S
+      ) {
+        return 'busy';
+      }
+    }
+  } catch {
+    // Malformed or vanished lockfile — reclaim below.
+  }
+
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // Another process may have already removed/replaced it.
+  }
+
+  const retry = tryCreate();
+  if (retry === 'acquired') {
+    return { lockPath, token };
+  }
+  if (retry === 'exists') {
+    return 'busy';
+  }
+  return null;
+}
+
+function releaseGrokFetchLock(handle: GrokFetchLockHandle | null): void {
+  if (!handle) {
+    return;
+  }
+  try {
+    const raw = fs.readFileSync(handle.lockPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (isRecord(parsed) && parsed.token === handle.token) {
+      fs.unlinkSync(handle.lockPath);
+    }
+  } catch {
+    // Already removed or replaced.
+  }
+}
+
 async function fetchAndUpdateGrokUsageCache(
   grokHomeDir: string,
   cachePath: string,
@@ -500,6 +591,10 @@ async function fetchAndUpdateGrokUsageCache(
   if (shouldTryCli) {
     const grokBin = options?.cliRunner ? 'grok' : resolveGrokBinary(grokHomeDir, options);
     if (grokBin) {
+      const lock = acquireGrokFetchLock(grokHomeDir, nowMs);
+      if (lock === 'busy') {
+        return prevCache;
+      }
       cliAttempted = true;
       const runner = options?.cliRunner ?? defaultGrokCliRunner;
 
@@ -524,6 +619,8 @@ async function fetchAndUpdateGrokUsageCache(
         }
       } catch (error) {
         cliErrorCode = sanitizeErrorCode(error);
+      } finally {
+        releaseGrokFetchLock(lock);
       }
     }
   }
@@ -535,6 +632,15 @@ async function fetchAndUpdateGrokUsageCache(
   }
 
   return prevCache;
+}
+
+function parseCycleEndMs(cycleEnd: string | undefined): number | undefined {
+  const trimmed = asTrimmedString(cycleEnd);
+  if (!trimmed) {
+    return undefined;
+  }
+  const parsedMs = Date.parse(trimmed);
+  return Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : undefined;
 }
 
 function isShortCyclePeriod(period: string | undefined): boolean | undefined {
@@ -567,14 +673,7 @@ function buildGrokQuotasFromCache(
   }
 
   const usedPct = asNumber(cache.used_pct);
-  const cycleEndRaw = asTrimmedString(cache.cycle_end);
-  let resetsAt: number | undefined;
-  if (cycleEndRaw) {
-    const parsedMs = Date.parse(cycleEndRaw);
-    if (Number.isFinite(parsedMs) && parsedMs > 0) {
-      resetsAt = parsedMs;
-    }
-  }
+  const resetsAt = parseCycleEndMs(cache.cycle_end);
 
   let fiveHour: QuotaBucket | undefined = existingQuotas?.fiveHour;
   let weekly: QuotaBucket | undefined = existingQuotas?.weekly;
@@ -592,12 +691,21 @@ function buildGrokQuotasFromCache(
 
     const explicitShort = isShortCyclePeriod(cache.period);
     const remainingMs = resetsAt !== undefined ? resetsAt - nowMs : undefined;
+    const fetchRemainingMs =
+      resetsAt !== undefined && cache.fetched_at !== undefined
+        ? resetsAt - cache.fetched_at * 1_000
+        : undefined;
+    const effectiveRemainingMs =
+      remainingMs !== undefined && remainingMs >= 0
+        ? remainingMs
+        : fetchRemainingMs !== undefined && fetchRemainingMs >= 0
+          ? fetchRemainingMs
+          : undefined;
     const isShortCycle =
       explicitShort !== undefined
         ? explicitShort
-        : remainingMs !== undefined &&
-          remainingMs >= 0 &&
-          remainingMs <= GROK_SHORT_CYCLE_THRESHOLD_MS;
+        : effectiveRemainingMs !== undefined &&
+          effectiveRemainingMs <= GROK_SHORT_CYCLE_THRESHOLD_MS;
 
     if (isShortCycle) {
       if (!fiveHour) {
@@ -670,7 +778,8 @@ function buildGrokQuotasFromCache(
  * - Fast path (~0.1ms): reads local `.usage-cache.json` only on `trigger === 'state'`
  *   whenever usable quota data (`used_pct`) is already cached.
  * - Inline refresh (max 8.5s total budget, swallowing all errors cleanly) ONLY when
- *   network is allowed AND either:
+ *   network is allowed, not within `GROK_ERROR_RETRY_BACKOFF_S` (60s) of a failed attempt,
+ *   AND either:
  *   - `trigger === 'refresh_interval'` (skipping redundant multi-window refreshes if fresh
  *     usable data was fetched within `GROK_USAGE_CACHE_TTL_S - 5` seconds),
  *   - the cache file is missing, or
@@ -696,12 +805,26 @@ export async function enrichGrokUsage(
 
     const trigger = extractGrokTrigger(status.rawPayload);
     const hasUsableData = readResult.cache?.used_pct !== undefined;
+    const parsedCycleEndMs = parseCycleEndMs(readResult.cache?.cycle_end);
+    const fetchedAtMs =
+      readResult.cache?.fetched_at !== undefined ? readResult.cache.fetched_at * 1_000 : undefined;
+    const isCycleExpiredUnrefreshed =
+      parsedCycleEndMs !== undefined &&
+      parsedCycleEndMs <= nowMs &&
+      (fetchedAtMs === undefined || fetchedAtMs < parsedCycleEndMs);
     const isFreshUsableCache =
-      hasUsableData && readResult.dataAgeSec < Math.max(0, GROK_USAGE_CACHE_TTL_S - 5);
+      hasUsableData &&
+      !isCycleExpiredUnrefreshed &&
+      readResult.dataAgeSec < Math.max(0, GROK_USAGE_CACHE_TTL_S - 5);
+    const isWithinErrorBackoff =
+      readResult.exists &&
+      Boolean(readResult.cache?.error) &&
+      readResult.attemptAgeSec < GROK_ERROR_RETRY_BACKOFF_S;
     const shouldRetryErrorOnlyCache =
       readResult.exists && !hasUsableData && readResult.attemptAgeSec >= GROK_ERROR_RETRY_BACKOFF_S;
     const shouldRefreshInline =
       isNetworkAllowed(options) &&
+      !isWithinErrorBackoff &&
       ((trigger === 'refresh_interval' && !isFreshUsableCache) ||
         !readResult.exists ||
         shouldRetryErrorOnlyCache);
@@ -1337,6 +1460,138 @@ export function enrichGrokSpeed(
       cacheOpts,
     );
     return priorSpeed ? { ...status, speed: priorSpeed } : status;
+  } catch {
+    return status;
+  }
+}
+
+export interface GrokClockEnrichOptions {
+  now?: number;
+  cacheDir?: string;
+}
+
+interface GrokClockCacheEntry {
+  v: 1;
+  attachedAtMs: number;
+  lastRawDurationMs: number;
+  lastStateTs: number;
+  writtenAtMs: number;
+}
+
+/**
+ * Advance Grok's `session.durationMs` on idle `trigger === 'refresh_interval'` timer runs.
+ *
+ * Grok CLI replays the last state-change JSON payload verbatim on `refresh_interval` fires,
+ * so `cost.total_duration_ms` stays frozen at the last state change while idle. By anchoring
+ * `attachedAtMs = now - total_duration_ms` on fresh state runs (and any `refresh_interval`
+ * run carrying a riding state change where `total_duration_ms` changed), unchanged timer
+ * replays smoothly advance `session-clock` with wall-clock time without disk writes on every
+ * tick.
+ */
+export function enrichGrokSessionClock(
+  status: NormalizedStatusContext,
+  options?: GrokClockEnrichOptions,
+): NormalizedStatusContext {
+  if (status.harness.id !== 'grok') {
+    return status;
+  }
+
+  const sessionId = status.session.id?.trim();
+  const rawDurationMs = status.session.durationMs;
+  if (
+    !sessionId ||
+    rawDurationMs === undefined ||
+    !Number.isFinite(rawDurationMs) ||
+    rawDurationMs < 0
+  ) {
+    return status;
+  }
+
+  const now = options?.now ?? Date.now();
+  if (!Number.isFinite(now)) {
+    return status;
+  }
+
+  const trigger = extractGrokTrigger(status.rawPayload);
+  const cacheOpts = options?.cacheDir ? { cacheDir: options.cacheDir, now } : { now };
+
+  try {
+    const rawPrev = readCache<GrokClockCacheEntry>(
+      GROK_CLOCK_CACHE_NAMESPACE,
+      sessionId,
+      GROK_CLOCK_CACHE_TTL_MS,
+      cacheOpts,
+    );
+    const prev =
+      rawPrev &&
+      rawPrev.v === GROK_CLOCK_CACHE_VERSION &&
+      typeof rawPrev.attachedAtMs === 'number' &&
+      Number.isFinite(rawPrev.attachedAtMs) &&
+      typeof rawPrev.lastRawDurationMs === 'number' &&
+      Number.isFinite(rawPrev.lastRawDurationMs) &&
+      typeof rawPrev.lastStateTs === 'number' &&
+      Number.isFinite(rawPrev.lastStateTs)
+        ? rawPrev
+        : null;
+
+    if (trigger === 'refresh_interval' && prev && prev.lastRawDurationMs === rawDurationMs) {
+      if (now < prev.lastStateTs) {
+        return status;
+      }
+      const liveDurationMs = Math.max(rawDurationMs, Math.round(now - prev.attachedAtMs));
+      const writtenAtMs =
+        typeof prev.writtenAtMs === 'number' && Number.isFinite(prev.writtenAtMs)
+          ? prev.writtenAtMs
+          : prev.lastStateTs;
+      if (now - writtenAtMs >= GROK_CLOCK_HEARTBEAT_MS) {
+        writeCache<GrokClockCacheEntry>(
+          GROK_CLOCK_CACHE_NAMESPACE,
+          sessionId,
+          { ...prev, writtenAtMs: now },
+          GROK_CLOCK_CACHE_TTL_MS,
+          cacheOpts,
+        );
+      }
+      if (liveDurationMs === rawDurationMs) {
+        return status;
+      }
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          durationMs: liveDurationMs,
+        },
+      };
+    }
+
+    const attachedAtMs = now - rawDurationMs;
+    const prevWrittenAtMs =
+      prev && typeof prev.writtenAtMs === 'number' && Number.isFinite(prev.writtenAtMs)
+        ? prev.writtenAtMs
+        : 0;
+    const shouldWrite =
+      !prev ||
+      prev.lastRawDurationMs !== rawDurationMs ||
+      Math.abs(attachedAtMs - prev.attachedAtMs) > GROK_CLOCK_DRIFT_REWRITE_MS ||
+      now - prevWrittenAtMs >= GROK_CLOCK_HEARTBEAT_MS;
+
+    if (shouldWrite) {
+      writeCache<GrokClockCacheEntry>(
+        GROK_CLOCK_CACHE_NAMESPACE,
+        sessionId,
+        {
+          v: GROK_CLOCK_CACHE_VERSION,
+          attachedAtMs,
+          lastRawDurationMs: rawDurationMs,
+          lastStateTs: now,
+          writtenAtMs: now,
+        },
+        GROK_CLOCK_CACHE_TTL_MS,
+        cacheOpts,
+      );
+    }
+
+    return status;
   } catch {
     return status;
   }
