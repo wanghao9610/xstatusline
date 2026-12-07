@@ -770,18 +770,21 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
     return undefined;
   };
 
+  const resolveEnvColumnsFallback = (): number | undefined => {
+    const colsEnv = env.COLUMNS?.trim();
+    if (colsEnv && /^\d+$/.test(colsEnv)) {
+      const parsed = Number.parseInt(colsEnv, 10);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 10000) {
+        return parsed;
+      }
+    }
+    return undefined;
+  };
+
   return {
     async resolveWidth(rawState: unknown): Promise<number | undefined> {
-      const colsEnv = env.COLUMNS?.trim();
-      if (colsEnv && /^\d+$/.test(colsEnv)) {
-        const parsed = Number.parseInt(colsEnv, 10);
-        if (Number.isFinite(parsed) && parsed > 0 && parsed <= 10000) {
-          return parsed;
-        }
-      }
-
       if (platform === 'win32') {
-        return undefined;
+        return resolveEnvColumnsFallback();
       }
 
       const now = getNow();
@@ -811,11 +814,11 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
         if (ttyBudget <= 0) {
           // Warm TTY width cache in background without exceeding this poll's budget.
           void readAllWidths();
-          return undefined;
+          return resolveEnvColumnsFallback();
         }
         const ttyOutcome = await runWithTimeout(readAllWidths, ttyBudget);
         if (ttyOutcome.timedOut) {
-          return undefined;
+          return resolveEnvColumnsFallback();
         }
         const widths = ttyOutcome.value.filter((w): w is number => w !== undefined);
 
@@ -832,10 +835,15 @@ export function createCodexWidthTracker(options?: CodexWidthTrackerOptions): Cod
       const tmuxBudget = remainingBudgetMs();
       if (tmuxBudget <= 0) {
         void resolveEnvTmuxWidth(now);
-        return undefined;
+        return resolveEnvColumnsFallback();
       }
       const tmuxOutcome = await runWithTimeout(() => resolveEnvTmuxWidth(now), tmuxBudget);
-      return tmuxOutcome.timedOut ? undefined : tmuxOutcome.value;
+      if (!tmuxOutcome.timedOut && tmuxOutcome.value !== undefined) {
+        return tmuxOutcome.value;
+      }
+
+      // Fall back to inherited `COLUMNS` only when live TTY and `tmux` probing both fail.
+      return resolveEnvColumnsFallback();
     },
 
     clear(): void {
@@ -914,13 +922,10 @@ async function runWithTimeout<T>(
   }
 }
 
-/**
- * Create a zero-dependency JSON-RPC 2.0 request handler implementing the
- * Codex CLI 0.173.0 MCP Statusline Provider protocol.
- */
-export function createCodexMcpHandler(
+function createCodexMcpHandlerInternal(
   renderFn: CodexRenderFn,
   options?: CodexMcpHandlerOptions,
+  onGoodTree?: (tree: CodexUiTree) => void,
 ): (message: unknown) => Promise<JsonRpcResponse | null> {
   const serverName = options?.name ?? DEFAULT_SERVER_NAME;
   const serverVersion = options?.version ?? DEFAULT_SERVER_VERSION;
@@ -1091,20 +1096,55 @@ export function createCodexMcpHandler(
       const rawState = meta?.[CODEX_STATE_META_KEY];
       const readSeq = ++latestReadSeq;
 
-      let uiTree: CodexUiTree = lastGoodTree;
+      const commitGoodTree = (value: CodexUiTree | undefined): CodexUiTree => {
+        const nextTree: CodexUiTree = value ?? null;
+        // Only update `lastGoodTree` if no newer poll has already committed a fresher tree.
+        if (readSeq >= lastGoodSeq) {
+          lastGoodTree = nextTree;
+          lastGoodSeq = readSeq;
+          onGoodTree?.(nextTree);
+        }
+        return nextTree;
+      };
+
+      let uiTree: CodexUiTree;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const result = await runWithTimeout(() => renderFn(rawState), renderTimeoutMs);
+        const renderPromise = Promise.resolve().then(() => renderFn(rawState));
+        // Avoid unhandled rejection if the timeout fires before `renderPromise` rejects.
+        renderPromise.catch(() => {});
+
+        const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), renderTimeoutMs);
+          timer.unref?.();
+        });
+
+        const result = await Promise.race([
+          renderPromise.then((value) => ({ timedOut: false as const, value })),
+          timeoutPromise,
+        ]);
+
         if (!result.timedOut) {
-          uiTree = result.value ?? null;
-          // Only update `lastGoodTree` if no newer poll has already committed a fresher tree.
-          if (readSeq >= lastGoodSeq) {
-            lastGoodTree = uiTree;
-            lastGoodSeq = readSeq;
-          }
+          uiTree = commitGoodTree(result.value);
+        } else {
+          // Attach a post-timeout continuation so a 700-999ms render still updates
+          // `lastGoodTree` (guarded by `readSeq >= lastGoodSeq`) and `lastGoodReadText`
+          // when it finishes, preventing permanently blank/frozen footers.
+          void renderPromise.then(
+            (lateValue) => {
+              commitGoodTree(lateValue);
+            },
+            () => {},
+          );
+          uiTree = lastGoodTree;
         }
       } catch {
         // Keep Codex polling alive on transient render errors by returning last-good tree or null.
         uiTree = lastGoodTree;
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
       }
 
       return {
@@ -1137,12 +1177,15 @@ export function createCodexMcpHandler(
   };
 }
 
-function extractReadResponseText(response: JsonRpcResponse): string | undefined {
-  if (!isRecord(response.result) || !Array.isArray(response.result.contents)) {
-    return undefined;
-  }
-  const first = response.result.contents[0];
-  return isRecord(first) && typeof first.text === 'string' ? first.text : undefined;
+/**
+ * Create a zero-dependency JSON-RPC 2.0 request handler implementing the
+ * Codex CLI 0.173.0 MCP Statusline Provider protocol.
+ */
+export function createCodexMcpHandler(
+  renderFn: CodexRenderFn,
+  options?: CodexMcpHandlerOptions,
+): (message: unknown) => Promise<JsonRpcResponse | null> {
+  return createCodexMcpHandlerInternal(renderFn, options);
 }
 
 /**
@@ -1157,7 +1200,14 @@ export function startCodexMcpServer(
   const input = opts?.input ?? process.stdin;
   const output = opts?.output ?? process.stdout;
   const maxLineBytes = Math.max(256, opts?.maxLineBytes ?? MAX_JSONRPC_LINE_BYTES);
-  const handler = createCodexMcpHandler(renderFn, opts);
+  let lastGoodReadText = 'null';
+  const handler = createCodexMcpHandlerInternal(renderFn, opts, (tree) => {
+    try {
+      lastGoodReadText = JSON.stringify(tree);
+    } catch {
+      // ignore serialization failure
+    }
+  });
 
   const inFlight = new Set<Promise<void>>();
   let stopped = false;
@@ -1168,7 +1218,6 @@ export function startCodexMcpServer(
     requestId: string | number | null;
     isNotification: boolean;
   } | null = null;
-  let lastGoodReadText = 'null';
 
   let lineChunks: Buffer[] = [];
   let lineBytes = 0;
@@ -1209,10 +1258,6 @@ export function startCodexMcpServer(
         try {
           const response = await handler(current.parsed);
           if (response !== null) {
-            const text = extractReadResponseText(response);
-            if (text !== undefined) {
-              lastGoodReadText = text;
-            }
             writeResponse(response);
           }
         } catch {

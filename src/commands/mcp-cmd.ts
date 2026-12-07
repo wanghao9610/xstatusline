@@ -105,6 +105,11 @@ export function createCodexMcpRenderFn(
   };
 
   return async (rawState: unknown) => {
+    const renderStartMs = performance.now();
+    const now = getNow();
+    const speed = speedTracker.record(rawState, now);
+    const codexSessionState = sessionTracker.record(rawState, now);
+
     // Prevent overlapping pipeline / custom-command executions if an earlier poll timed out
     // in the MCP handler while a slow subprocess is still finishing.
     if (inFlightRender !== null) {
@@ -124,10 +129,6 @@ export function createCodexMcpRenderFn(
     }
 
     const run = (async (): Promise<CodexUiTree> => {
-      const renderStartMs = performance.now();
-      const now = getNow();
-      const speed = speedTracker.record(rawState, now);
-      const codexSessionState = sessionTracker.record(rawState, now);
       const { config, configWarnings } = getCurrentConfig();
       let rawWidth: number | undefined;
       if (widthTracker) {

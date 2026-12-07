@@ -738,15 +738,40 @@ describe('createCodexWidthTracker & parsers', () => {
     expect(cwds.get(39283)).toBe('/Users/dev/projects/xstatusline');
   });
 
-  it('matches interactive Codex TTYs by cwd, caches widths with TTL resize refresh, and respects COLUMNS/TMUX fallbacks', async () => {
-    // 1. Explicit COLUMNS env takes immediate priority
-    const envTracker = createCodexWidthTracker({
+  it('matches interactive Codex TTYs by cwd, caches widths with TTL resize refresh, and prefers live stty/tmux over inherited COLUMNS fallback', async () => {
+    // 1a. Live stty width takes priority over inherited launch-time COLUMNS and tracks resizes
+    let liveColsWithEnv = 110;
+    let liveClock = 1_000;
+    const liveOverEnvTracker = createCodexWidthTracker({
       env: { COLUMNS: '142' },
-      discoverCodexProcesses: async () => {
-        throw new Error('should not run when COLUMNS is set');
-      },
+      platform: 'darwin',
+      widthTtlMs: 1_500,
+      now: () => liveClock,
+      discoverCodexProcesses: async () => [{ pid: 9001, tty: 'ttys010' }],
+      readTtyWidth: async () => liveColsWithEnv,
     });
-    expect(await envTracker.resolveWidth({})).toBe(142);
+    expect(await liveOverEnvTracker.resolveWidth({})).toBe(110);
+    liveClock += 2_000;
+    liveColsWithEnv = 164;
+    expect(await liveOverEnvTracker.resolveWidth({})).toBe(164);
+
+    // 1b. Live tmux pane width takes priority over inherited COLUMNS when no Codex TTY is found
+    const tmuxOverEnvTracker = createCodexWidthTracker({
+      env: { COLUMNS: '142', TMUX: '/tmp/tmux-501/default,1,0', TMUX_PANE: '%9' },
+      platform: 'darwin',
+      discoverCodexProcesses: async () => [],
+      probeTmuxPane: async () => 126,
+    });
+    expect(await tmuxOverEnvTracker.resolveWidth({})).toBe(126);
+
+    // 1c. Falls back to COLUMNS only when both TTY and tmux probing fail/return nothing
+    const envFallbackTracker = createCodexWidthTracker({
+      env: { COLUMNS: '142' },
+      platform: 'darwin',
+      discoverCodexProcesses: async () => [],
+      probeTmuxPane: async () => undefined,
+    });
+    expect(await envFallbackTracker.resolveWidth({})).toBe(142);
 
     // 2. Single interactive Codex TUI skips cwd lookup and picks up resize after widthTtlMs
     let clock = 10_000;
@@ -833,9 +858,11 @@ describe('createCodexWidthTracker & parsers', () => {
     });
     expect(await tmuxTracker.resolveWidth({})).toBe(118);
 
-    // 5. Windows returns undefined gracefully
+    // 5. Windows returns undefined gracefully without COLUMNS and falls back to COLUMNS when set
     const winTracker = createCodexWidthTracker({ env: {}, platform: 'win32' });
     expect(await winTracker.resolveWidth({})).toBeUndefined();
+    const winEnvTracker = createCodexWidthTracker({ env: { COLUMNS: '132' }, platform: 'win32' });
+    expect(await winEnvTracker.resolveWidth({})).toBe(132);
   });
 
   it('applies live widthTracker + Codex chrome margin inside createCodexMcpRenderFn so pills fit on one line', async () => {
@@ -1677,6 +1704,217 @@ describe('createCodexWidthTracker & parsers', () => {
       } else {
         process.env.XSTATUSLINE_NO_NETWORK = prevNoNet;
       }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('commits slow post-timeout renders to lastGoodTree/lastGoodReadText without clobbering newer renders, and records speed/session trackers during overlapping polls', async () => {
+    // 1. Post-timeout `.then()` commits a slow render (e.g. 700-999ms) to lastGoodTree
+    let releaseSlow1!: () => void;
+    const slowGate1 = new Promise<void>((resolve) => {
+      releaseSlow1 = resolve;
+    });
+    let callCount = 0;
+    const handler = createCodexMcpHandler(
+      async (rawState) => {
+        callCount += 1;
+        const tag = (rawState as { tag?: string } | undefined)?.tag ?? 'x';
+        if (callCount === 1) {
+          await slowGate1;
+          return `LATE-${tag}`;
+        }
+        // Poll #2 also times out (simulating repeated 800ms renders on 1s cadence)
+        if (callCount === 2) {
+          await new Promise((r) => setTimeout(r, 150));
+          return `SECOND-${tag}`;
+        }
+        return `FAST-${tag}`;
+      },
+      { renderTimeoutMs: 50 },
+    );
+
+    const makeReadReq = (id: number, tag: string) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'resources/read',
+      params: { uri: CODEX_RESOURCE_URI, _meta: { [CODEX_STATE_META_KEY]: { tag } } },
+    });
+
+    // Poll #1 times out at 50ms -> returns null initially
+    const res1 = await handler(makeReadReq(1, 'P1'));
+    expect((res1?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe('null');
+
+    // Poll #1 finishes after timeout -> updates lastGoodTree in background!
+    releaseSlow1();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Poll #2 times out too -> MUST serve `LATE-P1` instead of staying permanently blank!
+    const res2 = await handler(makeReadReq(2, 'P2'));
+    expect((res2?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe(
+      JSON.stringify('LATE-P1'),
+    );
+
+    // 2. Stale late completion (readSeq < lastGoodSeq) must NOT overwrite a newer committed tree
+    let releaseVerySlow!: () => void;
+    const verySlowGate = new Promise<void>((resolve) => {
+      releaseVerySlow = resolve;
+    });
+    let seqCalls = 0;
+    const seqHandler = createCodexMcpHandler(
+      async () => {
+        seqCalls += 1;
+        if (seqCalls === 1) {
+          await verySlowGate;
+          return 'STALE-LATE-1';
+        }
+        if (seqCalls === 2) {
+          return 'FRESH-2';
+        }
+        throw new Error('force fallback');
+      },
+      { renderTimeoutMs: 50 },
+    );
+
+    const s1 = await seqHandler(makeReadReq(10, 'S1'));
+    expect((s1?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe('null');
+    const s2 = await seqHandler(makeReadReq(11, 'S2'));
+    expect((s2?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe(
+      JSON.stringify('FRESH-2'),
+    );
+    releaseVerySlow();
+    await new Promise((r) => setTimeout(r, 20));
+    const s3 = await seqHandler(makeReadReq(12, 'S3'));
+    expect((s3?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe(
+      JSON.stringify('FRESH-2'),
+    );
+
+    // 3. startCodexMcpServer updates `lastGoodReadText` when a late post-timeout render finishes
+    let releaseServerSlow!: () => void;
+    const serverSlowGate = new Promise<void>((resolve) => {
+      releaseServerSlow = resolve;
+    });
+    let releaseServerSecond!: () => void;
+    const serverSecondGate = new Promise<void>((resolve) => {
+      releaseServerSecond = resolve;
+    });
+    let serverCalls = 0;
+    const srvIn = new PassThrough();
+    const srvOut = new PassThrough();
+    let srvRaw = '';
+    srvOut.setEncoding('utf8');
+    srvOut.on('data', (chunk: string) => {
+      srvRaw += chunk;
+    });
+    const srv = startCodexMcpServer(
+      async () => {
+        serverCalls += 1;
+        if (serverCalls === 1) {
+          await serverSlowGate;
+          return 'LATE-SERVER-TREE';
+        }
+        await serverSecondGate;
+        return 'SECOND-SERVER-TREE';
+      },
+      { input: srvIn, output: srvOut, renderTimeoutMs: 50 },
+    );
+
+    srvIn.write(`${JSON.stringify(makeReadReq(1, 'A'))}\n`);
+    // Wait for Poll #1 to time out (50ms), then complete late
+    await new Promise((r) => setTimeout(r, 80));
+    releaseServerSlow();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Burst 3 overlapping polls so #3 is coalesced and answered immediately with `lastGoodReadText`
+    srvIn.write(`${JSON.stringify(makeReadReq(2, 'B'))}\n`);
+    srvIn.write(`${JSON.stringify(makeReadReq(3, 'C'))}\n`);
+    srvIn.write(`${JSON.stringify(makeReadReq(4, 'D'))}\n`);
+    await new Promise((r) => setTimeout(r, 20));
+    releaseServerSecond();
+    srvIn.end();
+    await srv.closed;
+
+    const srvResponses = srvRaw
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as JsonRpcResponse);
+    const byId = new Map(srvResponses.map((r) => [r.id, r]));
+    // Coalesced poll #3 received the late-committed `LATE-SERVER-TREE`, NOT `'null'`!
+    expect((byId.get(3)?.result as { contents: Array<{ text: string }> }).contents[0].text).toBe(
+      JSON.stringify('LATE-SERVER-TREE'),
+    );
+
+    // 4. createCodexMcpRenderFn records speedTracker & sessionTracker BEFORE inFlightRender early return
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-overlap-trackers-'));
+    const cfgPath = path.join(tmpDir, 'settings.json');
+    try {
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [
+          [
+            { id: '1', type: 'turn-count' },
+            { id: '2', type: 'token-speed', style: 'compact', hideWhenZero: false },
+          ],
+        ],
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+      let releaseOverlapWidth!: () => void;
+      const overlapWidthGate = new Promise<void>((resolve) => {
+        releaseOverlapWidth = resolve;
+      });
+      let widthCalls = 0;
+      let clock = 100_000;
+      const overlapRenderFn = createCodexMcpRenderFn({
+        configPath: cfgPath,
+        skipEnrichers: true,
+        now: () => clock,
+        widthTracker: {
+          resolveWidth: async () => {
+            widthCalls += 1;
+            if (widthCalls === 1) {
+              await overlapWidthGate;
+            }
+            return 120;
+          },
+          clear: () => {},
+        },
+      });
+
+      const makeUsageState = (agentState: string, outTok: number) => ({
+        app: { cli_version: '0.173.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_overlap',
+          agent: { state: agentState },
+          model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+          workspace: { cwd: tmpDir },
+          usage: {
+            total: { output_tokens: outTok, total_input_tokens: 1_000 },
+          },
+        },
+      });
+
+      // Poll #1 starts thinking (Turn 1) and stays in flight on slow width probe
+      const p1 = overlapRenderFn(makeUsageState('thinking', 100));
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Poll #2 arrives while Poll #1 is still in flight -> transitions to `idle` and flushes +200 tokens over 2s
+      clock += 2_000;
+      const overlapRes = await overlapRenderFn(makeUsageState('idle', 300));
+      expect(overlapRes).toBeNull(); // early return from inFlightRender
+
+      // Poll #1 completes
+      releaseOverlapWidth();
+      await p1;
+
+      // Poll #3 starts a new `thinking` turn -> MUST observe Turn 2 (proving `idle` in Poll #2 was NOT dropped)
+      // and carry the recorded speed EMA (100 tok/s from Poll #2)!
+      clock += 1_000;
+      const p3Tree = JSON.stringify(await overlapRenderFn(makeUsageState('thinking', 300)));
+      expect(p3Tree).toContain('2 turns');
+      expect(p3Tree).toContain('100');
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
