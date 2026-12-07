@@ -594,6 +594,7 @@ async function executeHarnessAction(
   const needsConfig =
     action === 'install' &&
     (targets.includes('claude') ||
+      targets.includes('grok') ||
       parsed.syncHooks ||
       (targets.includes('codex') && parsed.codexMode === 'legacy'));
   const loadedConfig = needsConfig ? loadConfigForInstall(parsed, io) : undefined;
@@ -619,7 +620,7 @@ async function executeHarnessAction(
             ...baseActionOptions,
             hostParams: buildHostParamsForHarness(harnessId, parsed),
             config:
-              harnessId === 'claude'
+              harnessId === 'claude' || harnessId === 'grok'
                 ? loadedConfig?.config
                 : harnessId === 'codex' &&
                     parsed.codexMode === 'legacy' &&

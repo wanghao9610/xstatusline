@@ -37,6 +37,13 @@ const CODEX_MCP_TOOL_NAME = 'statusline';
 export const XSTATUSLINE_HOOK_TAG = 'xstatusline-managed';
 export const CLAUDE_REFRESH_INTERVAL_MIN = 1;
 export const CLAUDE_REFRESH_INTERVAL_MAX = 60;
+/**
+ * Default periodic refresh interval (seconds) auto-applied for Claude Code and Grok CLI
+ * during installation when the resolved widget layout includes live ticking time/countdown
+ * widgets (e.g. `session-clock`, `cache-rate` TTL, `cache-timer`, `quota-timer`,
+ * `rate-limit-*` reset countdowns) and no explicit interval was previously configured.
+ */
+export const DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS = 5;
 
 export const DEFAULT_CODEX_LEGACY_ITEMS = [
   'model-with-reasoning',
@@ -340,6 +347,55 @@ export function configUsesSkillsWidget(config: StatuslineConfig): boolean {
         if (String(widget.type) === 'skills') {
           return true;
         }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Check whether the resolved widget layout for a harness includes any live ticking clock or
+ * countdown widget whose display becomes stale while idle unless periodic host refresh is
+ * enabled.
+ */
+export function configUsesLiveTimeWidget(
+  config: StatuslineConfig,
+  harnessId: PrimaryHarnessId,
+): boolean {
+  const resolved = resolveConfigForHarness(config, harnessId);
+  for (const line of resolved.lines) {
+    for (const widget of line) {
+      switch (widget.type) {
+        case 'session-clock':
+        case 'turn-timer':
+        case 'cache-timer':
+        case 'quota-timer':
+        case 'last-cache-miss':
+          return true;
+        case 'cache-rate':
+          if (widget.showTtl !== false) return true;
+          break;
+        case 'rate-limit-5h':
+        case 'rate-limit-weekly':
+          if (harnessId === 'grok' || widget.showReset !== false) return true;
+          break;
+        case 'model-quota':
+          if (widget.showReset !== false) return true;
+          break;
+        case 'spend-limit':
+          if (harnessId === 'grok' || widget.showReset === true) return true;
+          break;
+        case 'account':
+          if (harnessId === 'grok') return true;
+          break;
+        case 'banked-resets':
+          if (widget.showExpiry === true) return true;
+          break;
+        case 'cost-rate':
+          if (widget.basis !== 'api') return true;
+          break;
+        default:
+          break;
       }
     }
   }
@@ -1474,6 +1530,12 @@ function installClaude(
         delete nextStatusLine.refreshInterval;
       } else if (typeof hostParams?.claudeRefreshInterval === 'number') {
         nextStatusLine.refreshInterval = hostParams.claudeRefreshInterval;
+      } else if (
+        nextStatusLine.refreshInterval === undefined &&
+        config &&
+        configUsesLiveTimeWidget(config, 'claude')
+      ) {
+        nextStatusLine.refreshInterval = DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS;
       }
       if (typeof hostParams?.claudeHideVimModeIndicator === 'boolean') {
         nextStatusLine.hideVimModeIndicator = hostParams.claudeHideVimModeIndicator;
@@ -1581,6 +1643,7 @@ function installGrok(
   spec: CommandSpec,
   dryRun: boolean,
   hostParams?: HostStatuslineParams,
+  config?: StatuslineConfig,
 ): InstallActionResult {
   const validationError = validateHostParamsForHarness('grok', hostParams);
   if (validationError) {
@@ -1613,14 +1676,24 @@ function installGrok(
         );
       }
 
+      const legacyDefaultRefreshInterval = 300;
+      const usesLiveWidget = Boolean(config && configUsesLiveTimeWidget(config, 'grok'));
+      const existingRefresh =
+        typeof existing?.refresh_interval === 'number' &&
+        Number.isFinite(existing.refresh_interval) &&
+        existing.refresh_interval > 0
+          ? existing.refresh_interval
+          : undefined;
+      const shouldUpgradeLegacyDefault =
+        usesLiveWidget && existingRefresh === legacyDefaultRefreshInterval;
       const refreshInterval =
         typeof hostParams?.grokRefreshInterval === 'number'
           ? hostParams.grokRefreshInterval
-          : typeof existing?.refresh_interval === 'number' &&
-              Number.isFinite(existing.refresh_interval) &&
-              existing.refresh_interval > 0
-            ? existing.refresh_interval
-            : 300;
+          : existingRefresh !== undefined && !shouldUpgradeLegacyDefault
+            ? existingRefresh
+            : usesLiveWidget
+              ? DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS
+              : legacyDefaultRefreshInterval;
 
       return upsertTomlTableKeys(raw, ['ui', 'status_line'], {
         type: 'command',
@@ -2109,7 +2182,7 @@ export async function applyInstall(
       case 'agy':
         return installAgy(configPath, spec, dryRun, options.hostParams);
       case 'grok':
-        return installGrok(configPath, spec, dryRun, options.hostParams);
+        return installGrok(configPath, spec, dryRun, options.hostParams, options.config);
       case 'codex':
         return installCodex(configPath, spec, codexMode, dryRun, options.config);
     }

@@ -12,9 +12,11 @@ import {
 } from '../src/installers/json-editor.js';
 import {
   DEFAULT_CODEX_LEGACY_ITEMS,
+  DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS,
   XSTATUSLINE_HOOK_TAG,
   applyInstall,
   applyUninstall,
+  configUsesLiveTimeWidget,
   configUsesSkillsWidget,
   deriveCodexLegacyItems,
   detectAllHarnesses,
@@ -1828,5 +1830,146 @@ describe('doctor Phase 4 diagnostics', () => {
     });
     expect(syncedReport.claudeSkillsHooks.warning).toBeUndefined();
     expect(formatDoctorReport(syncedReport, false)).toContain('Skills hooks (Claude): ✅ synced');
+  });
+});
+
+describe('Live time/quota widget detection & auto refreshInterval installation', () => {
+  it('detects live widgets accurately across Claude and Grok including model-quota default, spend-limit, last-cache-miss, and Grok usage widgets', () => {
+    const makeCfg = (widgets: StatuslineConfig['lines'][number]): StatuslineConfig => {
+      const cfg = createDefaultConfig();
+      cfg.lines = [widgets];
+      cfg.overrides = {};
+      return cfg;
+    };
+
+    // Static-only layout returns false on both harnesses
+    const staticCfg = makeCfg([
+      { id: '1', type: 'model' },
+      { id: '2', type: 'cwd' },
+    ]);
+    expect(configUsesLiveTimeWidget(staticCfg, 'claude')).toBe(false);
+    expect(configUsesLiveTimeWidget(staticCfg, 'grok')).toBe(false);
+
+    // model-quota defaults to showReset: true
+    expect(configUsesLiveTimeWidget(makeCfg([{ id: '1', type: 'model-quota' }]), 'claude')).toBe(
+      true,
+    );
+    expect(
+      configUsesLiveTimeWidget(
+        makeCfg([{ id: '1', type: 'model-quota', showReset: false }]),
+        'claude',
+      ),
+    ).toBe(false);
+
+    // spend-limit requires showReset: true on Claude, always true on Grok
+    expect(configUsesLiveTimeWidget(makeCfg([{ id: '1', type: 'spend-limit' }]), 'claude')).toBe(
+      false,
+    );
+    expect(
+      configUsesLiveTimeWidget(
+        makeCfg([{ id: '1', type: 'spend-limit', showReset: true }]),
+        'claude',
+      ),
+    ).toBe(true);
+    expect(
+      configUsesLiveTimeWidget(
+        makeCfg([{ id: '1', type: 'spend-limit', showReset: false }]),
+        'grok',
+      ),
+    ).toBe(true);
+
+    // last-cache-miss renders live ticking relative age
+    expect(
+      configUsesLiveTimeWidget(makeCfg([{ id: '1', type: 'last-cache-miss' }]), 'claude'),
+    ).toBe(true);
+
+    // Grok usage-backed widgets require refresh_interval even when showReset is false
+    expect(
+      configUsesLiveTimeWidget(
+        makeCfg([{ id: '1', type: 'rate-limit-weekly', showReset: false }]),
+        'grok',
+      ),
+    ).toBe(true);
+    expect(
+      configUsesLiveTimeWidget(
+        makeCfg([{ id: '1', type: 'rate-limit-weekly', showReset: false }]),
+        'claude',
+      ),
+    ).toBe(false);
+    expect(configUsesLiveTimeWidget(makeCfg([{ id: '1', type: 'account' }]), 'grok')).toBe(true);
+    expect(configUsesLiveTimeWidget(makeCfg([{ id: '1', type: 'account' }]), 'claude')).toBe(false);
+  });
+
+  it('auto-sets refreshInterval=5 on Claude when unset and auto-upgrades legacy 300->5 on Grok while preserving custom intervals & explicit overrides', async () => {
+    const liveCfg = createDefaultConfig();
+    liveCfg.lines = [
+      [
+        { id: '1', type: 'session-clock' },
+        { id: '2', type: 'rate-limit-weekly' },
+      ],
+    ];
+    liveCfg.overrides = {};
+
+    // 1. Claude: unset refreshInterval auto-sets to 5 when live widgets are active
+    const claudePath = getHarnessConfigPath('claude', { homeDir });
+    await applyInstall('claude', { homeDir, config: liveCfg });
+    const claudeParsed = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as {
+      statusLine?: { refreshInterval?: number };
+    };
+    expect(claudeParsed.statusLine?.refreshInterval).toBe(DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS);
+
+    // Re-install preserves existing custom Claude refreshInterval (e.g. 15)
+    await applyInstall('claude', {
+      homeDir,
+      config: liveCfg,
+      hostParams: { claudeRefreshInterval: 15 },
+    });
+    await applyInstall('claude', { homeDir, config: liveCfg });
+    const claudePreserved = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as {
+      statusLine?: { refreshInterval?: number };
+    };
+    expect(claudePreserved.statusLine?.refreshInterval).toBe(15);
+
+    // 2. Grok: fresh install with live config sets refresh_interval = 5
+    const grokPath = getHarnessConfigPath('grok', { homeDir });
+    await applyInstall('grok', { homeDir, config: liveCfg });
+    expect(inspectHostParams('grok', { homeDir })).toEqual({
+      grokRefreshInterval: DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS,
+    });
+
+    // 3. Grok: legacy default refresh_interval = 300 auto-upgrades to 5 when live widgets are active
+    fs.writeFileSync(
+      grokPath,
+      [
+        '[ui.status_line]',
+        'type = "command"',
+        'command = "xstatusline --harness grok"',
+        'padding = 0',
+        'refresh_interval = 300',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await applyInstall('grok', { homeDir, config: liveCfg });
+    expect(inspectHostParams('grok', { homeDir })).toEqual({
+      grokRefreshInterval: DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS,
+    });
+
+    // 4. Grok: non-300 custom user interval (e.g. 60) is preserved
+    await applyInstall('grok', {
+      homeDir,
+      config: liveCfg,
+      hostParams: { grokRefreshInterval: 60 },
+    });
+    await applyInstall('grok', { homeDir, config: liveCfg });
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 60 });
+
+    // 5. Grok: explicit --refresh-interval 300 override is respected even with live widgets
+    await applyInstall('grok', {
+      homeDir,
+      config: liveCfg,
+      hostParams: { grokRefreshInterval: 300 },
+    });
+    expect(inspectHostParams('grok', { homeDir })).toEqual({ grokRefreshInterval: 300 });
   });
 });
