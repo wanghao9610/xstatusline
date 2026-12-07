@@ -615,6 +615,11 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
+### v0.3.1
+
+- **Claude Code 2.1.x 上下文口径 Token 统计修正**：Claude Code 2.1.x 的 `context_window.total_*_tokens` 只反映最后一次 API 调用而非整个会话。`token-speed` 不再长期低于 ~10 tok/s（改为全会话 transcript 输出 ÷ 累计 API 时间），`tokens-input` / `tokens-output` / `tokens-total` 改为显示全会话 transcript 汇总值而非当前上下文。
+- **`full-until-compact` 适配 1M 上下文**：为 auto-compact 提示预留宽度改为在剩余 `<= 60k` token 时触发（不再固定 `70%`），1M 上下文会话在约 94% 前保持全宽，5h/7d 额度组件不再被挤掉。
+
 ### v0.3.0
 
 - **账号安全加固（彻底移除 OAuth 凭证复用）**：完全移除 Claude OAuth Usage API 增强器（`claude-usage.ts`）、Grok 直读 `auth.json` / 账单 HTTP 回退路径、纯 OAuth 组件 `extra-usage`（`76 → 75` 个组件）及 `fable` 配额选项，杜绝第三方复用 OAuth Token 调用私有接口触发风控/封号的风险；额度数据全面回归官方宿主 `stdin`/MCP 下发、官方 `grok usage --json` 与纯本地缓存（`startup-cache`、`usage-history`）。

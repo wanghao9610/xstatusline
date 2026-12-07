@@ -615,6 +615,11 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
+### v0.3.1
+
+- **Claude Code 2.1.x Context-Scoped Token Totals**: Claude Code 2.1.x reports `context_window.total_*_tokens` for the last API call rather than the session. `token-speed` no longer collapses below ~10 tok/s (full-session transcript output ÷ cumulative API time), and `tokens-input` / `tokens-output` / `tokens-total` now show full-session transcript sums instead of the current context.
+- **`full-until-compact` on 1M-Context Models**: The auto-compact notice reservation now triggers on `<= 60k` tokens of headroom instead of a fixed `70%`, so 1M-context sessions keep full width (and the 5h/7d quota widgets) until ~94%.
+
 ### v0.3.0
 
 - **Account-Safety Hardening (Zero OAuth Token Harvesting)**: Removed the Claude OAuth Usage API enricher (`claude-usage.ts`), Grok's direct `auth.json` / billing HTTP API fallback, the OAuth-only `extra-usage` widget (`76 → 75` widgets), and `fable` quota options so `xstatusline` never extracts provider OAuth tokens or calls private quota/billing endpoints directly. Quota telemetry now relies strictly on official host `stdin`/MCP payloads, official `grok usage --json`, and purely local caches (`startup-cache` & `usage-history`).
