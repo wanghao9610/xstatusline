@@ -14,6 +14,8 @@ export interface GitMtimeFingerprint {
   headMtimeMs: number | null;
   indexMtimeMs: number | null;
   refMtimeMs?: number | null;
+  fetchHeadMtimeMs?: number | null;
+  upstreamRefMtimeMs?: number | null;
 }
 
 export interface GitEnrichOptions {
@@ -134,6 +136,7 @@ interface CachedGitProbe {
   isRepo: boolean;
   fingerprint?: GitMtimeFingerprint | null;
   data?: GitProbeResult;
+  degraded?: boolean;
 }
 
 export const DEFAULT_GIT_TIMEOUT_MS = 1_500;
@@ -149,6 +152,7 @@ const STALE_FALLBACK_TTL_MS = 10 * 60 * 1000;
 const MTIME_ONLY_CACHE_TTL_MS = 1000 * 365 * 24 * 60 * 60 * 1000;
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const MAX_GITDIR_FILE_BYTES = 8192;
+const MAX_GIT_CONFIG_BYTES = 256 * 1024;
 const MAX_PACKED_REFS_BYTES = 2 * 1024 * 1024;
 const MAX_WALK_UP_DEPTH = 64;
 const MAX_SOFT_CACHE_ENTRIES = 64;
@@ -161,6 +165,7 @@ interface ResolvedGitLocation {
 interface InternalProbeOutcome {
   result: GitProbeResult | null;
   wroteDiskCache: boolean;
+  degraded: boolean;
 }
 
 interface PartialLiveGitData {
@@ -181,6 +186,7 @@ interface InFlightGitProbe {
 interface DaemonFallbackEntry {
   fingerprint: GitMtimeFingerprint | null;
   data: GitProbeResult;
+  degraded: boolean;
   createdAt: number;
   expiresAt: number;
 }
@@ -423,7 +429,7 @@ export function readGitHeadFallback(gitDir: string): { branch?: string; sha?: st
   }
 }
 
-function readSymbolicRefMtimeMs(gitDir: string): number | null {
+function readHeadSymbolicRefName(gitDir: string): string | null {
   try {
     const headPath = path.join(gitDir, 'HEAD');
     const headStat = fs.statSync(headPath);
@@ -435,40 +441,152 @@ function readSymbolicRefMtimeMs(gitDir: string): number | null {
       return null;
     }
     const refName = headContent.slice('ref:'.length).trim();
-    if (!refName || refName.includes('..') || path.isAbsolute(refName)) {
+    if (!refName || refName.includes('..') || path.isAbsolute(refName) || refName.includes('\0')) {
       return null;
     }
-
-    const directMtime = statMtimeMs(path.join(gitDir, refName));
-    if (directMtime !== null) {
-      return directMtime;
-    }
-
-    const commonDir = resolveCommonGitDir(gitDir);
-    if (commonDir) {
-      const commonRefMtime = statMtimeMs(path.join(commonDir, refName));
-      if (commonRefMtime !== null) {
-        return commonRefMtime;
-      }
-    }
-    return statMtimeMs(path.join(commonDir ?? gitDir, 'packed-refs'));
+    return refName;
   } catch {
     return null;
   }
 }
 
+function readRefMtimeMs(
+  gitDir: string,
+  commonDir: string | null,
+  refName: string,
+  allowPackedFallback: boolean,
+): number | null {
+  const directMtime = statMtimeMs(path.join(gitDir, refName));
+  if (directMtime !== null) {
+    return directMtime;
+  }
+  if (commonDir) {
+    const commonRefMtime = statMtimeMs(path.join(commonDir, refName));
+    if (commonRefMtime !== null) {
+      return commonRefMtime;
+    }
+  }
+  if (!allowPackedFallback) {
+    return null;
+  }
+  return statMtimeMs(path.join(commonDir ?? gitDir, 'packed-refs'));
+}
+
+function resolveBranchUpstreamTrackingRef(configDir: string, branchName: string): string | null {
+  try {
+    const configPath = path.join(configDir, 'config');
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_GIT_CONFIG_BYTES) {
+      return null;
+    }
+    const content = fs.readFileSync(configPath, 'utf8');
+    let inTargetBranch = false;
+    let remote: string | undefined;
+    let merge: string | undefined;
+
+    for (const rawLine of content.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+        continue;
+      }
+      if (trimmed.startsWith('[')) {
+        if (inTargetBranch) {
+          break;
+        }
+        const sectionMatch = /^\[branch\s+"((?:\\.|[^"\\])+)"\]$/i.exec(trimmed);
+        if (sectionMatch) {
+          const parsedName = sectionMatch[1].replace(/\\(.)/g, '$1');
+          inTargetBranch = parsedName === branchName;
+        } else {
+          inTargetBranch = false;
+        }
+        continue;
+      }
+      if (!inTargetBranch) {
+        continue;
+      }
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) {
+        continue;
+      }
+      const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+      const val = trimmed
+        .slice(eqIdx + 1)
+        .replace(/\s+[#;].*$/, '')
+        .trim()
+        .replace(/^"(.*)"$/, '$1');
+      if (key === 'remote' && val) {
+        remote = val;
+      } else if (key === 'merge' && val) {
+        merge = val;
+      }
+    }
+
+    if (!remote || !merge || remote === '.' || remote.includes('..') || remote.includes('\0')) {
+      return null;
+    }
+    if (merge.includes('..') || merge.includes('\0') || path.isAbsolute(merge)) {
+      return null;
+    }
+    if (merge.startsWith('refs/heads/')) {
+      const targetBranch = merge.slice('refs/heads/'.length);
+      return targetBranch ? `refs/remotes/${remote}/${targetBranch}` : null;
+    }
+    if (merge.startsWith('refs/remotes/')) {
+      return merge;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readFetchHeadMtimeMs(gitDir: string, commonDir: string | null): number | null {
+  const direct = statMtimeMs(path.join(gitDir, 'FETCH_HEAD'));
+  const common = commonDir ? statMtimeMs(path.join(commonDir, 'FETCH_HEAD')) : null;
+  if (direct !== null && common !== null) {
+    return Math.max(direct, common);
+  }
+  return direct ?? common;
+}
+
+function readUpstreamRefMtimeMs(
+  gitDir: string,
+  commonDir: string | null,
+  refName: string | null,
+): number | null {
+  if (!refName || !refName.startsWith('refs/heads/')) {
+    return null;
+  }
+  const branchName = refName.slice('refs/heads/'.length);
+  if (!branchName) {
+    return null;
+  }
+  const configuredRef = resolveBranchUpstreamTrackingRef(commonDir ?? gitDir, branchName);
+  if (configuredRef) {
+    return readRefMtimeMs(gitDir, commonDir, configuredRef, true);
+  }
+  // Fallback: check loose `refs/remotes/origin/<branch>` if present without reading packed-refs.
+  return readRefMtimeMs(gitDir, commonDir, `refs/remotes/origin/${branchName}`, false);
+}
+
 function buildFingerprintFromGitDir(gitDir: string): GitMtimeFingerprint {
+  const commonDir = resolveCommonGitDir(gitDir);
+  const symbolicRefName = readHeadSymbolicRefName(gitDir);
   return {
     gitDir,
     headMtimeMs: statMtimeMs(path.join(gitDir, 'HEAD')),
     indexMtimeMs: statMtimeMs(path.join(gitDir, 'index')),
-    refMtimeMs: readSymbolicRefMtimeMs(gitDir),
+    refMtimeMs: symbolicRefName ? readRefMtimeMs(gitDir, commonDir, symbolicRefName, true) : null,
+    fetchHeadMtimeMs: readFetchHeadMtimeMs(gitDir, commonDir),
+    upstreamRefMtimeMs: readUpstreamRefMtimeMs(gitDir, commonDir, symbolicRefName),
   };
 }
 
 /**
- * Snapshot the filesystem mtimes of `.git/HEAD`, `.git/index`, and (when symbolic) the
- * active branch ref file (or `packed-refs`) for zero-subprocess git cache invalidation.
+ * Snapshot the filesystem mtimes of `.git/HEAD`, `.git/index`, (when symbolic) the active
+ * branch ref file (or `packed-refs`), `FETCH_HEAD`, and the upstream remote-tracking ref
+ * for zero-subprocess git cache invalidation.
  */
 export function readGitMtimeFingerprint(cwd: string): GitMtimeFingerprint | null {
   const gitDir = resolveGitDir(cwd);
@@ -495,7 +613,9 @@ function fingerprintsMatch(
     cached.gitDir === current.gitDir &&
     cached.headMtimeMs === current.headMtimeMs &&
     cached.indexMtimeMs === current.indexMtimeMs &&
-    (cached.refMtimeMs ?? null) === (current.refMtimeMs ?? null)
+    (cached.refMtimeMs ?? null) === (current.refMtimeMs ?? null) &&
+    (cached.fetchHeadMtimeMs ?? null) === (current.fetchHeadMtimeMs ?? null) &&
+    (cached.upstreamRefMtimeMs ?? null) === (current.upstreamRefMtimeMs ?? null)
   );
 }
 
@@ -1154,9 +1274,9 @@ async function executeGitProbe(
             now: options?.now,
           },
         );
-        return { result: null, wroteDiskCache };
+        return { result: null, wroteDiskCache, degraded: false };
       }
-      return { result: null, wroteDiskCache: false };
+      return { result: null, wroteDiskCache: false, degraded: true };
     }
 
     // Tier-2 fallback: when full `git status` times out or hits buffer limits on a large/dirty
@@ -1194,7 +1314,7 @@ async function executeGitProbe(
         worktreeRes.status !== 'fulfilled' &&
         diffRes.status !== 'fulfilled'
       ) {
-        return { result: null, wroteDiskCache: false };
+        return { result: null, wroteDiskCache: false, degraded: true };
       }
 
       const liveDiff = diffRes.status === 'fulfilled' ? parseNumstat(diffRes.value) : undefined;
@@ -1222,6 +1342,7 @@ async function executeGitProbe(
               isFork,
             }),
             wroteDiskCache: false,
+            degraded: true,
           };
         }
       }
@@ -1234,7 +1355,7 @@ async function executeGitProbe(
       const deletions = liveDiff?.deletions;
 
       if (!finalBranch && !finalSha && !worktree && !repoRoot && !liveDiff) {
-        return { result: null, wroteDiskCache: false };
+        return { result: null, wroteDiskCache: false, degraded: true };
       }
 
       return {
@@ -1259,6 +1380,7 @@ async function executeGitProbe(
           ...(isFork !== undefined ? { isFork } : {}),
         },
         wroteDiskCache: false,
+        degraded: true,
       };
     }
   }
@@ -1362,7 +1484,12 @@ async function executeGitProbe(
     wroteDiskCache = writeCache<CachedGitProbe>(
       'git',
       cacheKey,
-      { isRepo: true, fingerprint: currentFingerprint, data: result },
+      {
+        isRepo: true,
+        fingerprint: currentFingerprint,
+        data: result,
+        ...(usedDegradedStatus ? { degraded: true } : {}),
+      },
       writeTtlMs,
       {
         cacheDir: options?.cacheDir,
@@ -1371,28 +1498,16 @@ async function executeGitProbe(
     );
   }
 
-  return { result, wroteDiskCache };
+  return { result, wroteDiskCache, degraded: usedDegradedStatus };
 }
 
-/**
- * Probe git repository metadata for `cwd` with `.git` mtime-fingerprinted disk caching and
- * optional non-blocking soft timeouts for long-lived daemons (e.g. Codex MCP).
- *
- * Checks the mtime-validated disk cache first (self-healing stale negative entries whenever
- * `.git` exists). Without `softTimeoutMs`, awaits `executeGitProbe` directly. With
- * `softTimeoutMs`, checks `daemonFallbackCache`, deduplicates concurrent cacheable probes in
- * `inFlightGitProbes` under a monotonic `latestSoftProbeSeq` sequence guard (so older probes
- * cannot overwrite newer cache state), and races the probe against `softTimeoutMs`: if the
- * soft budget expires first, returns an immediate zero-subprocess fallback (enriched with any
- * settled `partialLive` fields) while the background probe finishes and warms the cache.
- */
-export async function probeGitStatus(
+async function probeGitStatusInternal(
   cwd: string,
   options?: GitEnrichOptions,
-): Promise<GitProbeResult | null> {
+): Promise<{ result: GitProbeResult | null; degraded: boolean }> {
   const normalizedCwd = typeof cwd === 'string' ? cwd.trim() : '';
   if (!normalizedCwd) {
-    return null;
+    return { result: null, degraded: false };
   }
 
   const { effectiveTtlMs, bypassCache } = resolveGitCacheStrategy(options);
@@ -1408,11 +1523,11 @@ export async function probeGitStatus(
     });
     if (cached && fingerprintsMatch(cached.fingerprint, currentFingerprint)) {
       if (cached.isRepo) {
-        return cached.data ?? null;
+        return { result: cached.data ?? null, degraded: cached.degraded === true };
       }
       // Self-heal poisoned negative cache entries whenever `.git` actually exists on disk.
       if (currentFingerprint === null) {
-        return null;
+        return { result: null, degraded: false };
       }
     }
   }
@@ -1439,7 +1554,7 @@ export async function probeGitStatus(
       runner,
       options,
     );
-    return outcome.result;
+    return { result: outcome.result, degraded: outcome.degraded };
   }
 
   // Non-blocking background probes under `softTimeoutMs` never stall renders, so give large
@@ -1461,7 +1576,7 @@ export async function probeGitStatus(
       now <= memEntry.expiresAt &&
       fingerprintsMatch(memEntry.fingerprint, currentFingerprint)
     ) {
-      return memEntry.data;
+      return { result: memEntry.data, degraded: memEntry.degraded };
     }
   }
 
@@ -1521,7 +1636,7 @@ export async function probeGitStatus(
         partialLive,
       });
       void probePromise.then(
-        ({ result, wroteDiskCache }) => {
+        ({ result, wroteDiskCache, degraded }) => {
           if (inFlightGitProbes.get(softKey)?.promise === probePromise) {
             inFlightGitProbes.delete(softKey);
           }
@@ -1536,6 +1651,7 @@ export async function probeGitStatus(
             setBoundedMapEntry(daemonFallbackCache, softKey, {
               fingerprint: currentFingerprint,
               data: result,
+              degraded,
               createdAt: doneNow,
               expiresAt: doneNow + ttl,
             });
@@ -1557,11 +1673,15 @@ export async function probeGitStatus(
       timer.unref?.();
     });
     const outcome = await Promise.race([
-      probePromise.then((res) => ({ timedOut: false as const, value: res.result })),
+      probePromise.then((res) => ({
+        timedOut: false as const,
+        value: res.result,
+        degraded: res.degraded,
+      })),
       timeoutOutcome,
     ]);
     if (!outcome.timedOut) {
-      return outcome.value;
+      return { result: outcome.value, degraded: outcome.degraded };
     }
   } finally {
     if (timer !== undefined) {
@@ -1569,21 +1689,66 @@ export async function probeGitStatus(
     }
   }
 
-  return buildZeroSubprocessFallback(
-    cacheKey,
-    softKey,
-    gitLocation,
-    currentFingerprint,
-    bypassCache,
-    options,
-    partialLive,
+  return {
+    result: buildZeroSubprocessFallback(
+      cacheKey,
+      softKey,
+      gitLocation,
+      currentFingerprint,
+      bypassCache,
+      options,
+      partialLive,
+    ),
+    degraded: true,
+  };
+}
+
+/**
+ * Probe git repository metadata for `cwd` with `.git` mtime-fingerprinted disk caching and
+ * optional non-blocking soft timeouts for long-lived daemons (e.g. Codex MCP).
+ *
+ * Checks the mtime-validated disk cache first (self-healing stale negative entries whenever
+ * `.git` exists). Without `softTimeoutMs`, awaits `executeGitProbe` directly. With
+ * `softTimeoutMs`, checks `daemonFallbackCache`, deduplicates concurrent cacheable probes in
+ * `inFlightGitProbes` under a monotonic `latestSoftProbeSeq` sequence guard (so older probes
+ * cannot overwrite newer cache state), and races the probe against `softTimeoutMs`: if the
+ * soft budget expires first, returns an immediate zero-subprocess fallback (enriched with any
+ * settled `partialLive` fields) while the background probe finishes and warms the cache.
+ */
+export async function probeGitStatus(
+  cwd: string,
+  options?: GitEnrichOptions,
+): Promise<GitProbeResult | null> {
+  const outcome = await probeGitStatusInternal(cwd, options);
+  return outcome.result;
+}
+
+/**
+ * Determine whether freshly probed, non-degraded VCS `branch` and `dirty` fields should
+ * supersede host payload fields. AGY caches `vcs.branch`/`vcs.dirty` across commands and
+ * Grok replays its last state payload verbatim on `trigger === 'refresh_interval'`.
+ */
+export function shouldPreferProbedVcs(status: NormalizedStatusContext, degraded: boolean): boolean {
+  if (degraded) {
+    return false;
+  }
+  if (status.harness.id === 'agy' || status.harness.id === 'grok') {
+    return true;
+  }
+  const raw = status.rawPayload;
+  return (
+    typeof raw === 'object' &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    (raw as Record<string, unknown>).trigger === 'refresh_interval'
   );
 }
 
 /**
  * Enrich a `NormalizedStatusContext` with live/cached Git repository metadata from its workspace
- * directory. Skips Jujutsu (`vcs.type === 'jj'`) repositories, merges probed fields without
- * clobbering host-provided `vcs` or `workspace.repoRoot` values, and never throws.
+ * directory. Skips Jujutsu (`vcs.type === 'jj'`) repositories, prefers fresh non-degraded probed
+ * `branch`/`dirty` over stale AGY/Grok host payload snapshots while preserving `workspace.repoRoot`,
+ * and never throws.
  */
 export async function enrichGit(
   status: NormalizedStatusContext,
@@ -1595,13 +1760,14 @@ export async function enrichGit(
       return status;
     }
 
-    const probed = await probeGitStatus(cwd, options);
+    const { result: probed, degraded } = await probeGitStatusInternal(cwd, options);
     if (!probed) {
       return status;
     }
 
     const existing = status.vcs;
     const existingBranch = existing?.branch?.trim() ? existing.branch : undefined;
+    const preferProbed = shouldPreferProbedVcs(status, degraded);
     return {
       ...status,
       workspace:
@@ -1611,10 +1777,12 @@ export async function enrichGit(
       vcs: {
         ...existing,
         type: existing?.type ?? 'git',
-        branch: existingBranch ?? probed.branch,
+        branch: preferProbed
+          ? (probed.branch ?? existingBranch)
+          : (existingBranch ?? probed.branch),
         sha: existing?.sha ?? probed.sha,
         worktree: existing?.worktree ?? probed.worktree,
-        dirty: existing?.dirty ?? probed.dirty,
+        dirty: preferProbed ? probed.dirty : (existing?.dirty ?? probed.dirty),
         staged: existing?.staged ?? probed.staged,
         unstaged: existing?.unstaged ?? probed.unstaged,
         untracked: existing?.untracked ?? probed.untracked,

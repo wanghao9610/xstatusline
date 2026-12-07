@@ -15,11 +15,18 @@ const execFileAsync = promisify(execFile);
 
 export type ReviewProvider = 'github' | 'gitlab' | 'unknown';
 
+export interface ReviewCommandResult {
+  ok: boolean;
+  stdout: string;
+  stderr?: string;
+  transientError?: boolean;
+}
+
 export type ReviewCommandExecutor = (
   command: string,
   args: string[],
   options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
-) => Promise<{ ok: boolean; stdout: string }>;
+) => Promise<ReviewCommandResult>;
 
 export interface ReviewEnrichOptions {
   /** Positive cache TTL in ms (default: 60_000). */
@@ -60,10 +67,14 @@ export interface ReviewEnrichOptions {
 
 interface CachedReviewLookup {
   pr: PullRequestInfo | null;
+  sha?: string;
+  positiveFetchedAt?: number;
 }
 
 const DEFAULT_POSITIVE_TTL_MS = 60_000;
+const DEFAULT_PENDING_CI_TTL_MS = 15_000;
 const DEFAULT_NEGATIVE_TTL_MS = 15_000;
+const DEFAULT_TRANSIENT_BACKOFF_MS = 5_000;
 const DEFAULT_TIMEOUT_MS = 1_500;
 const STALE_REVIEW_FALLBACK_MAX_AGE_MS = 10 * 60_000;
 const MAX_IN_FLIGHT_REVIEW_PROBES = 64;
@@ -529,11 +540,65 @@ export function parseGitLabMrJson(rawJson: string): PullRequestInfo | null {
   };
 }
 
+function isTransientReviewError(err: unknown, stderr: string): boolean {
+  const rec =
+    err && typeof err === 'object'
+      ? (err as {
+          killed?: unknown;
+          signal?: unknown;
+          code?: unknown;
+          name?: unknown;
+          message?: unknown;
+        })
+      : undefined;
+
+  if (rec) {
+    if (rec.killed === true) {
+      return true;
+    }
+    if (rec.signal === 'SIGTERM' || rec.signal === 'SIGKILL') {
+      return true;
+    }
+    if (
+      rec.code === 'ETIMEDOUT' ||
+      rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+      rec.code === 'ECONNRESET' ||
+      rec.code === 'ECONNREFUSED' ||
+      rec.code === 'ENOTFOUND' ||
+      rec.code === 'EAI_AGAIN' ||
+      rec.code === 'ENETUNREACH' ||
+      rec.code === 'EHOSTUNREACH' ||
+      rec.code === 'EPIPE' ||
+      rec.code === 'EAGAIN' ||
+      rec.code === 'EMFILE' ||
+      rec.code === 'ENFILE' ||
+      rec.code === 'ENOMEM'
+    ) {
+      return true;
+    }
+    if (rec.name === 'TimeoutError' || rec.name === 'AbortError') {
+      return true;
+    }
+  }
+
+  const text = `${stderr} ${typeof rec?.message === 'string' ? rec.message : ''}`;
+  if (
+    /no pull requests? found|no open merge requests?|could not find pull request|no merge requests? (?:found|available)/i.test(
+      text,
+    )
+  ) {
+    return false;
+  }
+  return /timed?\s*out|maxBuffer|connection (?:reset|refused|closed|timed out)|could not resolve host|temporary failure|dial tcp|network is unreachable|unexpected EOF|TLS handshake|HTTP 5\d\d|\b50[234]\b|bad gateway|service unavailable|rate limit/i.test(
+    text,
+  );
+}
+
 async function defaultExecCommand(
   command: string,
   args: string[],
   options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
-): Promise<{ ok: boolean; stdout: string }> {
+): Promise<ReviewCommandResult> {
   try {
     const { stdout } = await execFileAsync(command, args, {
       cwd: options.cwd,
@@ -543,8 +608,18 @@ async function defaultExecCommand(
       env: options.env,
     });
     return { ok: true, stdout: typeof stdout === 'string' ? stdout : '' };
-  } catch {
-    return { ok: false, stdout: '' };
+  } catch (err) {
+    const stderr =
+      err && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
+        ? (err as { stderr: string }).stderr
+        : '';
+    const transientError = isTransientReviewError(err, stderr);
+    return {
+      ok: false,
+      stdout: '',
+      ...(stderr ? { stderr } : {}),
+      ...(transientError ? { transientError: true } : {}),
+    };
   }
 }
 
@@ -577,6 +652,47 @@ function mergePrInfo(
   };
 }
 
+function readStalePositiveReviewEntry(
+  cacheKey: string,
+  options?: { cacheDir?: string; now?: number },
+): { pr: PullRequestInfo; sha?: string; positiveFetchedAt: number } | null {
+  const now = options?.now ?? Date.now();
+  const stale = readCacheEntry<CachedReviewLookup>(
+    'review',
+    cacheKey,
+    STALE_REVIEW_FALLBACK_MAX_AGE_MS,
+    {
+      cacheDir: options?.cacheDir,
+      now,
+      allowExpired: true,
+    },
+  );
+  if (!stale?.value.pr) {
+    return null;
+  }
+  const positiveFetchedAt = stale.value.positiveFetchedAt ?? stale.createdAt;
+  if (now - positiveFetchedAt > STALE_REVIEW_FALLBACK_MAX_AGE_MS) {
+    return null;
+  }
+  return {
+    pr: stale.value.pr,
+    sha: stale.value.sha,
+    positiveFetchedAt,
+  };
+}
+
+function readStalePositiveReviewCache(
+  cacheKey: string,
+  options?: ReviewEnrichOptions,
+): PullRequestInfo | null {
+  return (
+    readStalePositiveReviewEntry(cacheKey, {
+      cacheDir: options?.cacheDir,
+      now: options?.now,
+    })?.pr ?? null
+  );
+}
+
 async function executeReviewLookup(params: {
   provider: 'github' | 'gitlab';
   canonicalHost: string;
@@ -585,71 +701,127 @@ async function executeReviewLookup(params: {
   baseEnv: NodeJS.ProcessEnv;
   exec: ReviewCommandExecutor;
   cacheKey: string;
+  sha?: string;
   positiveTtlMs: number;
   negativeTtlMs: number;
   cacheDir?: string;
   now?: number;
 }): Promise<PullRequestInfo | null> {
-  let pr: PullRequestInfo | null = null;
-
-  if (params.provider === 'github') {
-    const env =
-      params.canonicalHost.toLowerCase() !== 'github.com'
-        ? { ...params.baseEnv, GH_HOST: params.canonicalHost }
-        : params.baseEnv;
-    const res = await params.exec(
-      'gh',
-      ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup'],
-      { cwd: params.cwd, timeoutMs: params.timeoutMs, env },
-    );
-    if (res.ok && res.stdout) {
-      pr = parseGitHubPrJson(res.stdout);
+  const now = params.now ?? Date.now();
+  let res: ReviewCommandResult;
+  try {
+    if (params.provider === 'github') {
+      const env =
+        params.canonicalHost.toLowerCase() !== 'github.com'
+          ? { ...params.baseEnv, GH_HOST: params.canonicalHost }
+          : params.baseEnv;
+      res = await params.exec(
+        'gh',
+        ['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup'],
+        { cwd: params.cwd, timeoutMs: params.timeoutMs, env },
+      );
+    } else {
+      const env =
+        params.canonicalHost.toLowerCase() !== 'gitlab.com'
+          ? { ...params.baseEnv, GITLAB_HOST: params.canonicalHost }
+          : params.baseEnv;
+      res = await params.exec('glab', ['mr', 'view', '--output', 'json'], {
+        cwd: params.cwd,
+        timeoutMs: params.timeoutMs,
+        env,
+      });
     }
-  } else {
-    const env =
-      params.canonicalHost.toLowerCase() !== 'gitlab.com'
-        ? { ...params.baseEnv, GITLAB_HOST: params.canonicalHost }
-        : params.baseEnv;
-    const res = await params.exec('glab', ['mr', 'view', '--output', 'json'], {
-      cwd: params.cwd,
-      timeoutMs: params.timeoutMs,
-      env,
+  } catch (err) {
+    // Preserve any existing valid cached PR on unexpected executor exceptions without poisoning disk cache.
+    const stalePositive = readStalePositiveReviewEntry(params.cacheKey, {
+      cacheDir: params.cacheDir,
+      now,
     });
-    if (res.ok && res.stdout) {
+    if (stalePositive) {
+      return stalePositive.pr;
+    }
+    throw err;
+  }
+
+  const isTransient =
+    !res.ok && (res.transientError === true || isTransientReviewError(undefined, res.stderr ?? ''));
+  if (isTransient) {
+    const backoffTtlMs = Math.min(DEFAULT_TRANSIENT_BACKOFF_MS, params.negativeTtlMs);
+    const stalePositive = readStalePositiveReviewEntry(params.cacheKey, {
+      cacheDir: params.cacheDir,
+      now,
+    });
+    if (stalePositive) {
+      // Do not overwrite a valid cached PR with `{ pr: null }` on timeout/network failure;
+      // retain the stale positive PR with a short retry backoff.
+      if (backoffTtlMs > 0) {
+        writeCache<CachedReviewLookup>(
+          'review',
+          params.cacheKey,
+          {
+            pr: stalePositive.pr,
+            ...(params.sha || stalePositive.sha ? { sha: params.sha ?? stalePositive.sha } : {}),
+            positiveFetchedAt: stalePositive.positiveFetchedAt,
+          },
+          backoffTtlMs,
+          {
+            cacheDir: params.cacheDir,
+            now,
+          },
+        );
+      }
+      return stalePositive.pr;
+    }
+
+    if (backoffTtlMs > 0) {
+      writeCache<CachedReviewLookup>(
+        'review',
+        params.cacheKey,
+        {
+          pr: null,
+          ...(params.sha ? { sha: params.sha } : {}),
+        },
+        backoffTtlMs,
+        {
+          cacheDir: params.cacheDir,
+          now,
+        },
+      );
+    }
+    return null;
+  }
+
+  let pr: PullRequestInfo | null = null;
+  if (res.ok && res.stdout) {
+    if (params.provider === 'github') {
+      pr = parseGitHubPrJson(res.stdout);
+    } else {
       const parsedMr = parseGitLabMrJson(res.stdout);
       pr = parsedMr ? { ...parsedMr, kind: parsedMr.kind ?? 'mr' } : null;
     }
   }
 
+  const effectivePositiveTtlMs =
+    pr?.ciChecks?.state === 'pending'
+      ? Math.min(params.positiveTtlMs, DEFAULT_PENDING_CI_TTL_MS)
+      : params.positiveTtlMs;
+
   writeCache<CachedReviewLookup>(
     'review',
     params.cacheKey,
-    { pr },
-    pr ? params.positiveTtlMs : params.negativeTtlMs,
+    {
+      pr,
+      ...(params.sha ? { sha: params.sha } : {}),
+      ...(pr ? { positiveFetchedAt: now } : {}),
+    },
+    pr ? effectivePositiveTtlMs : params.negativeTtlMs,
     {
       cacheDir: params.cacheDir,
-      now: params.now,
+      now,
     },
   );
 
   return pr;
-}
-
-function readStalePositiveReviewCache(
-  cacheKey: string,
-  options?: ReviewEnrichOptions,
-): PullRequestInfo | null {
-  const stale = readCacheEntry<CachedReviewLookup>(
-    'review',
-    cacheKey,
-    STALE_REVIEW_FALLBACK_MAX_AGE_MS,
-    {
-      cacheDir: options?.cacheDir,
-      now: options?.now,
-      allowExpired: true,
-    },
-  );
-  return stale?.value.pr ?? null;
 }
 
 function applyResolvedPr(
@@ -718,15 +890,17 @@ export async function enrichReview(
     );
     const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const repoKey = `${status.vcs?.remoteOwner ?? ''}/${status.vcs?.remoteRepo ?? ''}`;
+    const currentSha = status.vcs?.sha?.trim() || undefined;
     const cacheKey = `${provider}:${canonicalHost}:${repoKey}:${branch}`;
 
-    // Pass `positiveTtlMs` here: negative lookups were persisted with `expiresAt = now + negativeTtlMs`,
-    // which `readCache` enforces independently before checking `now - createdAt > ttlMs`.
+    // Pass `positiveTtlMs` here: negative, pending-CI, and transient-backoff lookups were
+    // persisted with shorter `expiresAt`, which `readCache` enforces independently before
+    // checking `now - createdAt > ttlMs`. Invalidate early whenever HEAD `sha` changes.
     const cached = readCache<CachedReviewLookup>('review', cacheKey, positiveTtlMs, {
       cacheDir: options?.cacheDir,
       now: options?.now,
     });
-    if (cached !== null) {
+    if (cached !== null && (!currentSha || cached.sha === currentSha)) {
       return applyResolvedPr(status, existingPr, cached.pr);
     }
 
@@ -750,6 +924,7 @@ export async function enrichReview(
       baseEnv,
       exec,
       cacheKey,
+      sha: currentSha,
       positiveTtlMs,
       negativeTtlMs,
       cacheDir: options?.cacheDir,
@@ -776,7 +951,7 @@ export async function enrichReview(
       const effectiveCacheDir = options?.cacheDir
         ? path.resolve(options.cacheDir)
         : getDefaultCacheDir(effectiveEnv);
-      const softKey = `${effectiveCacheDir}::${cacheKey}`;
+      const softKey = `${effectiveCacheDir}::${cacheKey}::${currentSha ?? ''}`;
       const existing = inFlightReviewProbes.get(softKey);
       if (existing) {
         lookupPromise = existing;

@@ -13,6 +13,7 @@ import {
   parseJjDiffStat,
   parseJjLogOutput,
   probeJjStatus,
+  readJjMtimeFingerprint,
   type JjCommandExecutor,
 } from '../src/enrichers/jj.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
@@ -409,5 +410,193 @@ describe('JJ enricher: enrichJj & probeJjStatus', () => {
     expect(changesSeg?.text).toContain('-4');
     expect(wtSeg?.text).toContain('ws-jj');
     expect(rootSeg?.text).toContain('jj-demo-repo');
+  });
+
+  it('preserves positive JJ cache on transient timeouts, caps negative TTL to <=5s, invalidates early on .jj/repo/op_heads/heads mtime, and prefers fresh probed branch/dirty on AGY/Grok', async () => {
+    const repoRoot = createTempDir('xsl-jj-mtime-');
+    const opHeadsDir = path.join(repoRoot, '.jj', 'repo', 'op_heads', 'heads');
+    fs.mkdirSync(opHeadsDir, { recursive: true });
+    const cacheDir = createTempDir('xsl-jj-mtime-cache-');
+
+    const fpBefore = readJjMtimeFingerprint(repoRoot);
+    expect(fpBefore?.opHeadsMtimeMs).not.toBeNull();
+
+    let logCalls = 0;
+    let fakeBookmark = 'feat/initial';
+    let fakeEmpty = false;
+    const mockExec: JjCommandExecutor = async (_cmd, args) => {
+      if (args.includes('log')) {
+        logCalls += 1;
+        return {
+          ok: true,
+          stdout: [
+            'change_id:aaaa1111',
+            `bookmarks:${fakeBookmark}`,
+            'workspaces:default@',
+            `empty:${fakeEmpty}`,
+            'description:jj op',
+          ].join('\n'),
+        };
+      }
+      return {
+        ok: true,
+        stdout: fakeEmpty
+          ? '0 files changed, 0 insertions(+), 0 deletions(-)\n'
+          : '1 file changed, 3 insertions(+), 1 deletion(-)\n',
+      };
+    };
+
+    // 1. Seed positive JJ cache with long 60s TTL
+    const first = await probeJjStatus(repoRoot, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 100_000,
+      execCommand: mockExec,
+    });
+    expect(logCalls).toBe(1);
+    expect(first?.branch).toBe('feat/initial');
+
+    // Within 60s and unchanged op_heads mtime -> cache hit
+    const cachedHit = await probeJjStatus(repoRoot, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 120_000,
+      execCommand: mockExec,
+    });
+    expect(logCalls).toBe(1);
+    expect(cachedHit?.branch).toBe('feat/initial');
+
+    // Touch `.jj/repo/op_heads/heads` mtime -> early invalidation even within 60s TTL!
+    fakeBookmark = 'feat/updated';
+    const stat = fs.statSync(opHeadsDir);
+    const nextSec = stat.mtimeMs / 1000 + 15;
+    fs.utimesSync(opHeadsDir, nextSec, nextSec);
+    const afterOpHeadBump = await probeJjStatus(repoRoot, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 121_000,
+      execCommand: mockExec,
+    });
+    expect(logCalls).toBe(2);
+    expect(afterOpHeadBump?.branch).toBe('feat/updated');
+
+    // Secondary workspace `.jj/repo` file pointer also resolves `op_heads/heads` mtime
+    const secondaryWs = createTempDir('xsl-jj-secondary-');
+    fs.mkdirSync(path.join(secondaryWs, '.jj'), { recursive: true });
+    fs.writeFileSync(
+      path.join(secondaryWs, '.jj', 'repo'),
+      path.join(repoRoot, '.jj', 'repo'),
+      'utf8',
+    );
+    expect(readJjMtimeFingerprint(secondaryWs)?.opHeadsMtimeMs).toBe(
+      readJjMtimeFingerprint(repoRoot)?.opHeadsMtimeMs,
+    );
+
+    // 2. After TTL expiry, transient timeout MUST NOT overwrite positive JJ cache with `{ ok: false }`
+    const onTimeout = await probeJjStatus(repoRoot, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 190_000,
+      execCommand: async () => {
+        throw Object.assign(new Error('Command timed out'), {
+          killed: true,
+          signal: 'SIGTERM',
+        });
+      },
+    });
+    expect(onTimeout?.branch).toBe('feat/updated');
+    expect(onTimeout?.jjChangeId).toBe('aaaa1111');
+
+    // After short backoff (<= 5s), retries cleanly instead of waiting 60s
+    let recoveredCalls = 0;
+    const recovered = await probeJjStatus(repoRoot, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 195_000,
+      execCommand: async (cmd, args, opts) => {
+        if (args.includes('log')) recoveredCalls += 1;
+        return mockExec(cmd, args, opts);
+      },
+    });
+    expect(recoveredCalls).toBe(1);
+    expect(recovered?.branch).toBe('feat/updated');
+
+    // 3. Cold negative cache TTL is capped to <= 5s even when cacheTtlSeconds=60
+    const coldFailRepo = createTempDir('xsl-jj-cold-neg-');
+    fs.mkdirSync(path.join(coldFailRepo, '.jj'), { recursive: true });
+    let coldAttempts = 0;
+    await probeJjStatus(coldFailRepo, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 300_000,
+      execCommand: async (_cmd, args) => {
+        if (args.includes('log')) coldAttempts += 1;
+        throw new Error('ENOENT: jj not found');
+      },
+    });
+    expect(coldAttempts).toBe(1);
+    // 1s later -> negative cache hit
+    await probeJjStatus(coldFailRepo, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 301_000,
+      execCommand: async (_cmd, args) => {
+        if (args.includes('log')) coldAttempts += 1;
+        return { ok: true, stdout: '' };
+      },
+    });
+    expect(coldAttempts).toBe(1);
+    // 6s later (well under 60s!) -> negative cache expired, retries cleanly
+    await probeJjStatus(coldFailRepo, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 306_000,
+      execCommand: async (_cmd, args) => {
+        if (args.includes('log')) coldAttempts += 1;
+        return { ok: true, stdout: '' };
+      },
+    });
+    expect(coldAttempts).toBe(2);
+
+    // 4. Fresh non-degraded JJ probe supersedes stale AGY/Grok host branch and dirty fields
+    fakeBookmark = 'feat/live-jj';
+    fakeEmpty = true;
+    const agyStaleJj = parsePayload(
+      {
+        product: 'antigravity-cli',
+        cwd: repoRoot,
+        vcs: { type: 'jj', branch: 'stale-agy-bm', dirty: true },
+      },
+      { harness: 'agy' },
+    );
+    const agyEnriched = await enrichJj(agyStaleJj, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execCommand: mockExec,
+    });
+    expect(agyEnriched.vcs?.branch).toBe('feat/live-jj');
+    expect(agyEnriched.vcs?.dirty).toBe(false);
+
+    const grokReplayJj = parsePayload(
+      {
+        schema_version: 1,
+        trigger: 'refresh_interval',
+        cwd: repoRoot,
+        workspace: {
+          current_dir: repoRoot,
+          repo_root: '/native/jj-root',
+          branch: 'stale-grok-bm',
+        },
+      },
+      { harness: 'grok' },
+    );
+    const grokEnriched = await enrichJj(grokReplayJj, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execCommand: mockExec,
+    });
+    expect(grokEnriched.vcs?.branch).toBe('feat/live-jj');
+    expect(grokEnriched.vcs?.dirty).toBe(false);
+    expect(grokEnriched.workspace.repoRoot).toBe('/native/jj-root');
   });
 });

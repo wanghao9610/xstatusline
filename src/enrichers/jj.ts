@@ -4,15 +4,28 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { NormalizedStatusContext } from '../core/types.js';
 import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
-import { resolveWorkspaceCwd } from './git.js';
+import { resolveWorkspaceCwd, shouldPreferProbedVcs } from './git.js';
 
 const execFileAsync = promisify(execFile);
+
+export interface JjCommandResult {
+  ok: boolean;
+  stdout: string;
+  stderr?: string;
+  transientError?: boolean;
+}
 
 export type JjCommandExecutor = (
   command: string,
   args: string[],
   options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
-) => Promise<{ ok: boolean; stdout: string }>;
+) => Promise<JjCommandResult>;
+
+export interface JjMtimeFingerprint {
+  jjRoot: string;
+  opHeadsMtimeMs: number | null;
+  checkoutMtimeMs?: number | null;
+}
 
 export interface JjEnrichOptions {
   /** CLI timeout in ms (default: 1_500). */
@@ -70,6 +83,19 @@ export interface ParsedJjDiffStat {
 interface CachedJjProbe {
   ok: boolean;
   data?: JjProbeResult;
+  fingerprint?: JjMtimeFingerprint | null;
+  degraded?: boolean;
+  positiveFetchedAt?: number;
+}
+
+interface InternalJjProbeOutcome {
+  result: JjProbeResult | null;
+  degraded: boolean;
+}
+
+interface InFlightJjProbe {
+  fingerprint: JjMtimeFingerprint | null;
+  promise: Promise<InternalJjProbeOutcome>;
 }
 
 export const JJ_READONLY_ARGS = [
@@ -88,12 +114,83 @@ export const JJ_LOG_TEMPLATE =
 
 const DEFAULT_TIMEOUT_MS = 1_500;
 const DEFAULT_CACHE_TTL_MS = 2_000;
+const MAX_NEGATIVE_CACHE_TTL_MS = 3_000;
 const STALE_JJ_FALLBACK_MAX_AGE_MS = 10 * 60_000;
 const MAX_IN_FLIGHT_JJ_PROBES = 64;
 const MAX_BUFFER_BYTES = 256 * 1024;
+const MAX_JJ_REPO_POINTER_BYTES = 8192;
 const MAX_WALK_UP_DEPTH = 64;
 
-const inFlightJjProbes = new Map<string, Promise<JjProbeResult | null>>();
+const inFlightJjProbes = new Map<string, InFlightJjProbe>();
+
+function statMtimeMs(filePath: string): number | null {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function resolveJjRepoDir(jjRoot: string): string | null {
+  const repoPath = path.join(jjRoot, '.jj', 'repo');
+  try {
+    const stat = fs.statSync(repoPath);
+    if (stat.isDirectory()) {
+      return repoPath;
+    }
+    if (stat.isFile() && stat.size > 0 && stat.size <= MAX_JJ_REPO_POINTER_BYTES) {
+      const rawTarget = fs.readFileSync(repoPath, 'utf8').trim();
+      if (!rawTarget || rawTarget.includes('\0')) {
+        return null;
+      }
+      const resolved = path.isAbsolute(rawTarget)
+        ? path.normalize(rawTarget)
+        : path.resolve(path.join(jjRoot, '.jj'), rawTarget);
+      if (fs.statSync(resolved).isDirectory()) {
+        return resolved;
+      }
+    }
+  } catch {
+    // ignore missing or unreadable `.jj/repo`
+  }
+  return null;
+}
+
+/**
+ * Snapshot `.jj/repo/op_heads/heads` (handling both primary and secondary JJ workspaces)
+ * and `.jj/working_copy/checkout` mtimes for zero-subprocess early cache invalidation.
+ */
+export function readJjMtimeFingerprint(jjRoot: string | null): JjMtimeFingerprint | null {
+  if (!jjRoot) {
+    return null;
+  }
+  const jjRepoDir = resolveJjRepoDir(jjRoot);
+  return {
+    jjRoot,
+    opHeadsMtimeMs: jjRepoDir ? statMtimeMs(path.join(jjRepoDir, 'op_heads', 'heads')) : null,
+    checkoutMtimeMs: statMtimeMs(path.join(jjRoot, '.jj', 'working_copy', 'checkout')),
+  };
+}
+
+function jjFingerprintsMatch(
+  cached: JjMtimeFingerprint | null | undefined,
+  current: JjMtimeFingerprint | null,
+): boolean {
+  if (cached === undefined) {
+    return false;
+  }
+  if (cached === null && current === null) {
+    return true;
+  }
+  if (cached === null || current === null) {
+    return false;
+  }
+  return (
+    cached.jjRoot === current.jjRoot &&
+    cached.opHeadsMtimeMs === current.opHeadsMtimeMs &&
+    (cached.checkoutMtimeMs ?? null) === (current.checkoutMtimeMs ?? null)
+  );
+}
 
 /**
  * Walk upward from `cwd` looking for a `.jj` directory without spawning any process.
@@ -264,11 +361,55 @@ export function parseJjDiffStat(stdout: string): ParsedJjDiffStat {
   };
 }
 
+function isTransientJjError(err: unknown, stderr: string = ''): boolean {
+  const rec =
+    err && typeof err === 'object'
+      ? (err as {
+          killed?: unknown;
+          signal?: unknown;
+          code?: unknown;
+          name?: unknown;
+          message?: unknown;
+        })
+      : undefined;
+
+  if (rec) {
+    if (rec.code === 'ENOENT') {
+      return false;
+    }
+    if (rec.killed === true) {
+      return true;
+    }
+    if (rec.signal === 'SIGTERM' || rec.signal === 'SIGKILL') {
+      return true;
+    }
+    if (
+      rec.code === 'ETIMEDOUT' ||
+      rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+      rec.code === 'EAGAIN' ||
+      rec.code === 'EMFILE' ||
+      rec.code === 'ENFILE' ||
+      rec.code === 'ENOMEM'
+    ) {
+      return true;
+    }
+    if (rec.name === 'TimeoutError' || rec.name === 'AbortError') {
+      return true;
+    }
+  }
+
+  const text = `${stderr} ${typeof rec?.message === 'string' ? rec.message : ''}`;
+  if (/\bENOENT\b|not found/i.test(text)) {
+    return false;
+  }
+  return /timed?\s*out|maxBuffer|\bETIMEDOUT\b|lock|busy|temporarily unavailable/i.test(text);
+}
+
 async function defaultExecCommand(
   command: string,
   args: string[],
   options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
-): Promise<{ ok: boolean; stdout: string }> {
+): Promise<JjCommandResult> {
   try {
     const { stdout } = await execFileAsync(command, args, {
       cwd: options.cwd,
@@ -278,8 +419,18 @@ async function defaultExecCommand(
       env: options.env,
     });
     return { ok: true, stdout: typeof stdout === 'string' ? stdout : '' };
-  } catch {
-    return { ok: false, stdout: '' };
+  } catch (err) {
+    const stderr =
+      err && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
+        ? (err as { stderr: string }).stderr
+        : '';
+    const transientError = isTransientJjError(err, stderr);
+    return {
+      ok: false,
+      stdout: '',
+      ...(stderr ? { stderr } : {}),
+      ...(transientError ? { transientError: true } : {}),
+    };
   }
 }
 
@@ -287,11 +438,20 @@ async function runJj(
   subArgs: string[],
   exec: JjCommandExecutor,
   options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
-): Promise<{ ok: boolean; stdout: string }> {
+): Promise<JjCommandResult> {
   try {
     return await exec('jj', [...JJ_READONLY_ARGS, ...subArgs], options);
-  } catch {
-    return { ok: false, stdout: '' };
+  } catch (err) {
+    const stderr =
+      err && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
+        ? (err as { stderr: string }).stderr
+        : '';
+    return {
+      ok: false,
+      stdout: '',
+      ...(stderr ? { stderr } : {}),
+      ...(isTransientJjError(err, stderr) ? { transientError: true } : {}),
+    };
   }
 }
 
@@ -328,13 +488,45 @@ function pickWorkspaceName(workspaces: string[], repoRoot: string | undefined): 
   return workspaces[0];
 }
 
+function readStalePositiveJjEntry(
+  cacheKey: string,
+  options?: JjEnrichOptions,
+): { data: JjProbeResult; positiveFetchedAt: number } | null {
+  const now = options?.now ?? Date.now();
+  const stale = readCacheEntry<CachedJjProbe>('jj', cacheKey, STALE_JJ_FALLBACK_MAX_AGE_MS, {
+    cacheDir: options?.cacheDir,
+    now,
+    allowExpired: true,
+  });
+  if (!stale?.value.ok || !stale.value.data) {
+    return null;
+  }
+  const positiveFetchedAt = stale.value.positiveFetchedAt ?? stale.createdAt;
+  if (now - positiveFetchedAt > STALE_JJ_FALLBACK_MAX_AGE_MS) {
+    return null;
+  }
+  return {
+    data: stale.value.data,
+    positiveFetchedAt,
+  };
+}
+
+function readStalePositiveJjCache(
+  cacheKey: string,
+  options?: JjEnrichOptions,
+): JjProbeResult | null {
+  return readStalePositiveJjEntry(cacheKey, options)?.data ?? null;
+}
+
 async function executeJjProbe(
   cwd: string,
   cacheKey: string,
+  detectedRoot: string | null,
+  currentFingerprint: JjMtimeFingerprint | null,
   timeoutMs: number,
   cacheTtlMs: number,
-  options?: JjEnrichOptions & { detectedRoot?: string | null },
-): Promise<JjProbeResult | null> {
+  options?: JjEnrichOptions,
+): Promise<InternalJjProbeOutcome> {
   const exec = options?.execCommand ?? defaultExecCommand;
   const effectiveEnv: NodeJS.ProcessEnv = {
     ...(options?.env ?? process.env),
@@ -342,15 +534,13 @@ async function executeJjProbe(
     LC_ALL: 'C',
   };
   const cmdOpts = { cwd, timeoutMs, env: effectiveEnv };
-
-  const detectedRoot =
-    options?.detectedRoot !== undefined ? options.detectedRoot : detectJjRoot(cwd);
+  const now = options?.now ?? Date.now();
 
   const [logRes, diffRes, rootRes] = await Promise.all([
     runJj(['log', '-r', '@', '--no-graph', '-T', JJ_LOG_TEMPLATE], exec, cmdOpts),
     runJj(['diff', '--stat'], exec, cmdOpts),
     detectedRoot
-      ? Promise.resolve({ ok: true, stdout: detectedRoot })
+      ? Promise.resolve<JjCommandResult>({ ok: true, stdout: detectedRoot })
       : runJj(['workspace', 'root'], exec, cmdOpts),
   ]);
 
@@ -358,13 +548,56 @@ async function executeJjProbe(
   const parsedDiff = diffRes.ok ? parseJjDiffStat(diffRes.stdout) : null;
 
   if (!parsedLog && !parsedDiff) {
-    if (cacheTtlMs > 0) {
-      writeCache<CachedJjProbe>('jj', cacheKey, { ok: false }, cacheTtlMs, {
-        cacheDir: options?.cacheDir,
-        now: options?.now,
-      });
+    const isTransient =
+      (!logRes.ok &&
+        (logRes.transientError === true || isTransientJjError(undefined, logRes.stderr ?? ''))) ||
+      (!diffRes.ok &&
+        (diffRes.transientError === true || isTransientJjError(undefined, diffRes.stderr ?? '')));
+    const negativeTtlMs = Math.min(cacheTtlMs, MAX_NEGATIVE_CACHE_TTL_MS);
+
+    if (isTransient && cacheTtlMs > 0) {
+      const stalePositive = readStalePositiveJjEntry(cacheKey, options);
+      if (stalePositive) {
+        // Do not overwrite an existing positive JJ cache with `{ ok: false }` on transient
+        // timeouts/errors; preserve the stale positive snapshot for a short backoff window.
+        if (
+          negativeTtlMs > 0 &&
+          jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
+        ) {
+          writeCache<CachedJjProbe>(
+            'jj',
+            cacheKey,
+            {
+              ok: true,
+              data: stalePositive.data,
+              fingerprint: currentFingerprint,
+              degraded: true,
+              positiveFetchedAt: stalePositive.positiveFetchedAt,
+            },
+            negativeTtlMs,
+            {
+              cacheDir: options?.cacheDir,
+              now,
+            },
+          );
+        }
+        return { result: stalePositive.data, degraded: true };
+      }
     }
-    return null;
+
+    if (negativeTtlMs > 0) {
+      writeCache<CachedJjProbe>(
+        'jj',
+        cacheKey,
+        { ok: false, fingerprint: currentFingerprint },
+        negativeTtlMs,
+        {
+          cacheDir: options?.cacheDir,
+          now,
+        },
+      );
+    }
+    return { result: null, degraded: true };
   }
 
   const rawRoot = detectedRoot ?? (rootRes.ok ? rootRes.stdout.trim() : '');
@@ -373,6 +606,7 @@ async function executeJjProbe(
   const jjBookmarks = parsedLog?.jjBookmarks;
   const branch = jjBookmarks?.[0];
   const dirty = Boolean(parsedDiff?.hasChanges || parsedLog?.empty === false);
+  const degraded = !parsedLog || !parsedDiff;
 
   const result: JjProbeResult = {
     ...(repoRoot ? { repoRoot } : {}),
@@ -385,53 +619,57 @@ async function executeJjProbe(
     ...(parsedDiff ? { insertions: parsedDiff.insertions, deletions: parsedDiff.deletions } : {}),
   };
 
-  if (cacheTtlMs > 0) {
-    writeCache<CachedJjProbe>('jj', cacheKey, { ok: true, data: result }, cacheTtlMs, {
-      cacheDir: options?.cacheDir,
-      now: options?.now,
-    });
+  if (
+    cacheTtlMs > 0 &&
+    jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
+  ) {
+    const writeTtlMs = degraded ? Math.min(cacheTtlMs, DEFAULT_CACHE_TTL_MS) : cacheTtlMs;
+    writeCache<CachedJjProbe>(
+      'jj',
+      cacheKey,
+      {
+        ok: true,
+        data: result,
+        fingerprint: currentFingerprint,
+        ...(degraded ? { degraded: true } : {}),
+        positiveFetchedAt: now,
+      },
+      writeTtlMs,
+      {
+        cacheDir: options?.cacheDir,
+        now,
+      },
+    );
   }
 
-  return result;
+  return { result, degraded };
 }
 
-function readStalePositiveJjCache(
-  cacheKey: string,
-  options?: JjEnrichOptions,
-): JjProbeResult | null {
-  const stale = readCacheEntry<CachedJjProbe>('jj', cacheKey, STALE_JJ_FALLBACK_MAX_AGE_MS, {
-    cacheDir: options?.cacheDir,
-    now: options?.now,
-    allowExpired: true,
-  });
-  return stale?.value.ok && stale.value.data ? stale.value.data : null;
-}
-
-/**
- * Probe Jujutsu (`jj`) working-copy metadata via read-only commands
- * (`--ignore-working-copy --no-pager --color never`), cached via `src/enrichers/cache.ts`.
- * When `softTimeoutMs` is set, returns stale cache (or `null` if cold) once the soft budget
- * elapses while the deduplicated probe finishes in the background to warm the cache.
- */
-export async function probeJjStatus(
+async function probeJjStatusInternal(
   cwd: string,
   options?: JjEnrichOptions & { detectedRoot?: string | null },
-): Promise<JjProbeResult | null> {
+): Promise<InternalJjProbeOutcome> {
   if (!cwd) {
-    return null;
+    return { result: null, degraded: false };
   }
 
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cacheTtlMs = resolveJjCacheTtlMs(options);
   const cacheKey = path.resolve(cwd);
+  const detectedRoot =
+    options?.detectedRoot !== undefined ? options.detectedRoot : detectJjRoot(cwd);
+  const currentFingerprint = readJjMtimeFingerprint(detectedRoot);
 
   if (cacheTtlMs > 0) {
     const cached = readCache<CachedJjProbe>('jj', cacheKey, cacheTtlMs, {
       cacheDir: options?.cacheDir,
       now: options?.now,
     });
-    if (cached !== null) {
-      return cached.ok ? (cached.data ?? null) : null;
+    if (cached !== null && jjFingerprintsMatch(cached.fingerprint, currentFingerprint)) {
+      return {
+        result: cached.ok ? (cached.data ?? null) : null,
+        degraded: cached.degraded === true,
+      };
     }
   }
 
@@ -443,12 +681,28 @@ export async function probeJjStatus(
       : undefined;
 
   if (softTimeoutMs === undefined) {
-    return executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+    return executeJjProbe(
+      cwd,
+      cacheKey,
+      detectedRoot,
+      currentFingerprint,
+      timeoutMs,
+      cacheTtlMs,
+      options,
+    );
   }
 
-  let probePromise: Promise<JjProbeResult | null>;
+  let probePromise: Promise<InternalJjProbeOutcome>;
   if (cacheTtlMs <= 0) {
-    probePromise = executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+    probePromise = executeJjProbe(
+      cwd,
+      cacheKey,
+      detectedRoot,
+      currentFingerprint,
+      timeoutMs,
+      cacheTtlMs,
+      options,
+    );
     probePromise.catch(() => {});
   } else {
     const effectiveCacheDir = options?.cacheDir
@@ -456,10 +710,18 @@ export async function probeJjStatus(
       : getDefaultCacheDir(options?.env);
     const softKey = `${effectiveCacheDir}::${cacheKey}`;
     const existing = inFlightJjProbes.get(softKey);
-    if (existing) {
-      probePromise = existing;
+    if (existing && jjFingerprintsMatch(existing.fingerprint, currentFingerprint)) {
+      probePromise = existing.promise;
     } else {
-      probePromise = executeJjProbe(cwd, cacheKey, timeoutMs, cacheTtlMs, options);
+      probePromise = executeJjProbe(
+        cwd,
+        cacheKey,
+        detectedRoot,
+        currentFingerprint,
+        timeoutMs,
+        cacheTtlMs,
+        options,
+      );
       probePromise.catch(() => {});
       if (inFlightJjProbes.size >= MAX_IN_FLIGHT_JJ_PROBES) {
         const oldestKey = inFlightJjProbes.keys().next().value;
@@ -467,9 +729,9 @@ export async function probeJjStatus(
           inFlightJjProbes.delete(oldestKey);
         }
       }
-      inFlightJjProbes.set(softKey, probePromise);
+      inFlightJjProbes.set(softKey, { fingerprint: currentFingerprint, promise: probePromise });
       const clearInFlight = (): void => {
-        if (inFlightJjProbes.get(softKey) === probePromise) {
+        if (inFlightJjProbes.get(softKey)?.promise === probePromise) {
           inFlightJjProbes.delete(softKey);
         }
       };
@@ -498,13 +760,33 @@ export async function probeJjStatus(
     }
   }
 
-  return cacheTtlMs > 0 ? readStalePositiveJjCache(cacheKey, options) : null;
+  return {
+    result: cacheTtlMs > 0 ? readStalePositiveJjCache(cacheKey, options) : null,
+    degraded: true,
+  };
+}
+
+/**
+ * Probe Jujutsu (`jj`) working-copy metadata via read-only commands
+ * (`--ignore-working-copy --no-pager --color never`), cached via `src/enrichers/cache.ts`
+ * with `.jj/repo/op_heads/heads` mtime early invalidation.
+ * When `softTimeoutMs` is set, returns stale cache (or `null` if cold) once the soft budget
+ * elapses while the deduplicated probe finishes in the background to warm the cache.
+ */
+export async function probeJjStatus(
+  cwd: string,
+  options?: JjEnrichOptions & { detectedRoot?: string | null },
+): Promise<JjProbeResult | null> {
+  const outcome = await probeJjStatusInternal(cwd, options);
+  return outcome.result;
 }
 
 /**
  * Lazily enrich Jujutsu (`jj`) repository metadata without mutating the working copy.
  * Returns immediately (~0ms, no subprocesses) when `status.vcs?.type !== 'jj'` and no `.jj`
- * directory exists above `status.workspace.cwd`. Never throws.
+ * directory exists above `status.workspace.cwd`. Prefers fresh non-degraded probed `branch`
+ * and `dirty` over stale AGY/Grok host VCS payloads while preserving `workspace.repoRoot`.
+ * Never throws.
  */
 export async function enrichJj(
   status: NormalizedStatusContext,
@@ -521,17 +803,22 @@ export async function enrichJj(
       return status;
     }
 
-    const probed = await probeJjStatus(cwd, { ...options, detectedRoot });
+    const { result: probed, degraded } = await probeJjStatusInternal(cwd, {
+      ...options,
+      detectedRoot,
+    });
     if (!probed) {
       return status;
     }
 
     const existing = status.vcs;
+    const existingBranch = existing?.branch?.trim() ? existing.branch : undefined;
     const bookmarks =
       existing?.jjBookmarks && existing.jjBookmarks.length > 0
         ? existing.jjBookmarks
         : probed.jjBookmarks;
     const primaryBookmark = bookmarks?.[0] ?? probed.branch;
+    const preferProbed = shouldPreferProbedVcs(status, degraded);
 
     return {
       ...status,
@@ -542,9 +829,11 @@ export async function enrichJj(
       vcs: {
         ...existing,
         type: 'jj',
-        branch: existing?.branch ?? primaryBookmark,
+        branch: preferProbed
+          ? (primaryBookmark ?? existingBranch)
+          : (existingBranch ?? primaryBookmark),
         worktree: existing?.worktree ?? probed.worktree,
-        dirty: existing?.dirty ?? probed.dirty,
+        dirty: preferProbed ? probed.dirty : (existing?.dirty ?? probed.dirty),
         insertions: existing?.insertions ?? probed.insertions,
         deletions: existing?.deletions ?? probed.deletions,
         jjChangeId: existing?.jjChangeId ?? probed.jjChangeId,

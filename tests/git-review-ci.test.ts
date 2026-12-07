@@ -18,6 +18,7 @@ import {
   resolveWorkspaceCwd,
 } from '../src/enrichers/git.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
+import { customCommandWidget } from '../src/widgets/custom.js';
 import {
   gitBranchWidget,
   gitChangesWidget,
@@ -2299,5 +2300,439 @@ describe('Review enricher: GitHub & GitLab CI check rollup parsing', () => {
     expect(fetchCalls).toBe(2);
     expect(overridden.harness.serviceStatus?.indicator).toBe('none');
     expect(overridden.harness.serviceStatus?.stale).toBe(false);
+  });
+
+  it('invalidates git mtime cache on FETCH_HEAD and upstream remote-tracking ref updates and prefers fresh non-degraded probed branch/dirty over stale AGY/Grok payloads', async () => {
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-fetch-upstream-cache-');
+    const gitDir = resolveGitDir(repoDir)!;
+
+    // Set up a configured upstream tracking branch `[branch "main"]` and loose remote tracking ref
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).trim();
+    const remoteRefPath = path.join(gitDir, 'refs', 'remotes', 'origin', 'main');
+    fs.mkdirSync(path.dirname(remoteRefPath), { recursive: true });
+    fs.writeFileSync(remoteRefPath, `${headSha}\n`, 'utf8');
+    execFileSync('git', ['config', 'branch.main.remote', 'origin'], { cwd: repoDir });
+    execFileSync('git', ['config', 'branch.main.merge', 'refs/heads/main'], { cwd: repoDir });
+    const fetchHeadPath = path.join(gitDir, 'FETCH_HEAD');
+    fs.writeFileSync(fetchHeadPath, `${headSha}\tbranch 'main' of origin\n`, 'utf8');
+
+    const fpInitial = readGitMtimeFingerprint(repoDir);
+    expect(fpInitial?.fetchHeadMtimeMs).not.toBeNull();
+    expect(fpInitial?.upstreamRefMtimeMs).not.toBeNull();
+
+    let statusCalls = 0;
+    let fakeBehind = 0;
+    const execGit = async (args: string[]): Promise<string> => {
+      if (args.includes('status')) {
+        statusCalls += 1;
+        return `# branch.oid ${headSha}\n# branch.head main\n# branch.ab +0 -${fakeBehind}\n`;
+      }
+      if (args.includes('rev-parse')) {
+        return `.git\n.git\n${repoDir}\n`;
+      }
+      throw new Error('no remote');
+    };
+
+    const t0 = 1_797_000_000_000;
+    const first = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0,
+      execGit,
+    });
+    expect(statusCalls).toBe(1);
+    expect(first?.behind).toBe(0);
+
+    // Touch FETCH_HEAD mtime (simulating `git fetch`) -> invalidates cacheTtlSeconds=0 immediately
+    fakeBehind = 3;
+    bumpMtime(fetchHeadPath, 10);
+    const afterFetchHead = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + 100,
+      execGit,
+    });
+    expect(statusCalls).toBe(2);
+    expect(afterFetchHead?.behind).toBe(3);
+
+    // Touch upstream remote-tracking ref (`refs/remotes/origin/main`) -> invalidates immediately
+    fakeBehind = 5;
+    bumpMtime(remoteRefPath, 10);
+    const afterUpstreamRef = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + 200,
+      execGit,
+    });
+    expect(statusCalls).toBe(3);
+    expect(afterUpstreamRef?.behind).toBe(5);
+
+    // Grok `refresh_interval` replay with stale branch gets fresh non-degraded probed branch/dirty while preserving repoRoot
+    const grokReplay = parsePayload(
+      {
+        schema_version: 1,
+        trigger: 'refresh_interval',
+        cwd: repoDir,
+        workspace: {
+          current_dir: repoDir,
+          repo_root: '/native/grok-root',
+          branch: 'stale-old-branch',
+        },
+      },
+      { harness: 'grok' },
+    );
+    const grokEnriched = await enrichGit(grokReplay, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return `# branch.oid ${headSha}\n# branch.head feat/fresh-branch\n1 .M N... 100644 100644 100644 111 222 README.md\n`;
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(grokEnriched.vcs?.branch).toBe('feat/fresh-branch');
+    expect(grokEnriched.vcs?.dirty).toBe(true);
+    expect(grokEnriched.workspace.repoRoot).toBe('/native/grok-root');
+
+    // AGY cached `vcs.branch` & `vcs.dirty: true` are superseded by fresh non-degraded clean probe
+    const agyStale = parsePayload(
+      {
+        product: 'antigravity-cli',
+        cwd: repoDir,
+        vcs: { type: 'git', branch: 'old-agy-branch', dirty: true },
+      },
+      { harness: 'agy' },
+    );
+    const agyFresh = await enrichGit(agyStale, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          return `# branch.oid ${headSha}\n# branch.head main\n`;
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(agyFresh.vcs?.branch).toBe('main');
+    expect(agyFresh.vcs?.dirty).toBe(false);
+
+    // Degraded AGY Tier-2 probe does NOT clobber native `vcs.dirty: true` with incomplete `false`
+    const timeoutErr = Object.assign(new Error('timeout'), { killed: true, signal: 'SIGTERM' });
+    const agyDegraded = await enrichGit(agyStale, {
+      cacheDir,
+      cacheTtlMs: 0,
+      execGit: async (args) => {
+        if (args.includes('status')) {
+          if (args.includes('--untracked-files=no')) {
+            return `# branch.oid ${headSha}\n# branch.head main\n`;
+          }
+          throw timeoutErr;
+        }
+        if (args.includes('rev-parse')) {
+          return `.git\n.git\n${repoDir}\n`;
+        }
+        throw new Error('no remote');
+      },
+    });
+    expect(agyDegraded.vcs?.dirty).toBe(true);
+  });
+
+  it('preserves positive PR cache on transient review timeout/error, invalidates on sha change, and shortens TTL while CI is pending', async () => {
+    const cacheDir = createTempDir('xsl-review-refresh-cache-');
+    const baseCtx = parsePayload({ cwd: '/repo' }, { harness: 'claude' });
+    const mkCtx = (branch: string, sha?: string) => ({
+      ...baseCtx,
+      vcs: {
+        type: 'git' as const,
+        branch,
+        ...(sha ? { sha } : {}),
+        remoteHost: 'github.com',
+        remoteOwner: 'dev',
+        remoteRepo: 'xstatusline',
+      },
+    });
+
+    // 1. Seed positive PR cache with passing CI on sha `aaa1111`
+    let calls = 0;
+    const ctxSha1 = mkCtx('feat/pr-resilient', 'aaa1111');
+    const seeded = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 100_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 501,
+            url: 'https://github.com/dev/xstatusline/pull/501',
+            state: 'OPEN',
+            statusCheckRollup: [
+              { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            ],
+          }),
+        };
+      },
+    });
+    expect(calls).toBe(1);
+    expect(seeded.vcs?.pr?.number).toBe(501);
+
+    // Within 60s on same sha -> cache hit
+    const sameShaHit = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 120_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        throw new Error('should hit cache');
+      },
+    });
+    expect(calls).toBe(1);
+    expect(sameShaHit.vcs?.pr?.number).toBe(501);
+
+    // After 60s expiry, transient timeout MUST NOT wipe out PR #501 with `{ pr: null }`
+    const afterTimeout = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 170_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        return { ok: false, stdout: '', stderr: 'request timed out', transientError: true };
+      },
+    });
+    expect(calls).toBe(2);
+    expect(afterTimeout.vcs?.pr?.number).toBe(501);
+
+    // Within short 5s retry backoff, serves preserved stale PR without re-invoking gh
+    const withinBackoff = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 173_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        throw new Error('should respect transient backoff');
+      },
+    });
+    expect(calls).toBe(2);
+    expect(withinBackoff.vcs?.pr?.number).toBe(501);
+
+    // After 5s backoff expires, retries gh cleanly and updates PR/CI
+    const recovered = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 176_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 501,
+            url: 'https://github.com/dev/xstatusline/pull/501',
+            state: 'OPEN',
+            statusCheckRollup: [
+              { __typename: 'CheckRun', status: 'IN_PROGRESS', conclusion: null },
+            ],
+          }),
+        };
+      },
+    });
+    expect(calls).toBe(3);
+    expect(recovered.vcs?.pr?.ciChecks?.state).toBe('pending');
+
+    // 2. Pending CI shortens positive TTL to 15s (still cached at +10s, refreshes at +16s)
+    const pendingHit = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 186_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        throw new Error('pending CI should still be cached at +10s');
+      },
+    });
+    expect(calls).toBe(3);
+    expect(pendingHit.vcs?.pr?.ciChecks?.state).toBe('pending');
+
+    const pendingRefreshed = await enrichReview(ctxSha1, {
+      cacheDir,
+      now: 192_000, // +16s > 15s pending TTL
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 501,
+            url: 'https://github.com/dev/xstatusline/pull/501',
+            state: 'OPEN',
+            statusCheckRollup: [
+              { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            ],
+          }),
+        };
+      },
+    });
+    expect(calls).toBe(4);
+    expect(pendingRefreshed.vcs?.pr?.ciChecks?.state).toBe('passing');
+
+    // 3. New commit (`sha` changes to `bbb2222`) invalidates 60s positive cache immediately
+    const ctxSha2 = mkCtx('feat/pr-resilient', 'bbb2222');
+    const afterPush = await enrichReview(ctxSha2, {
+      cacheDir,
+      now: 194_000, // only +2s after previous passing fetch!
+      sshConfigContent: '',
+      execCommand: async () => {
+        calls += 1;
+        return {
+          ok: true,
+          stdout: JSON.stringify({
+            number: 501,
+            url: 'https://github.com/dev/xstatusline/pull/501',
+            state: 'OPEN',
+            statusCheckRollup: [{ __typename: 'CheckRun', status: 'QUEUED', conclusion: null }],
+          }),
+        };
+      },
+    });
+    expect(calls).toBe(5);
+    expect(afterPush.vcs?.pr?.ciChecks?.state).toBe('pending');
+
+    // 4. Definitive "no pull requests found" still caches negative lookup for 15s
+    let noPrCalls = 0;
+    const noPrCtx = mkCtx('feat/definitive-none', 'ccc3333');
+    await enrichReview(noPrCtx, {
+      cacheDir,
+      now: 300_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        noPrCalls += 1;
+        return {
+          ok: false,
+          stdout: '',
+          stderr: 'no pull requests found for branch "feat/definitive-none"',
+        };
+      },
+    });
+    await enrichReview(noPrCtx, {
+      cacheDir,
+      now: 310_000,
+      sshConfigContent: '',
+      execCommand: async () => {
+        noPrCalls += 1;
+        return { ok: false, stdout: '' };
+      },
+    });
+    expect(noPrCalls).toBe(1);
+  });
+
+  it('wires config.cache.customCommandTtlSeconds as default TTL in custom-command widget while honoring per-widget cacheTtlSec overrides', async () => {
+    const tmpCwd = createTempDir('xsl-custom-cmd-ttl-');
+    const isolatedXdg = createTempDir('xsl-custom-cmd-xdg-');
+    const countFile = path.join(tmpCwd, 'runs.txt');
+    const scriptFile = path.join(tmpCwd, 'counter.cjs');
+    fs.writeFileSync(
+      scriptFile,
+      [
+        "const fs = require('node:fs');",
+        `const p = ${JSON.stringify(countFile)};`,
+        "const n = fs.existsSync(p) ? Number(fs.readFileSync(p, 'utf8')) + 1 : 1;",
+        'fs.writeFileSync(p, String(n));',
+        "process.stdout.write('run-' + n);",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const baseStatus = parsePayload({ cwd: tmpCwd }, { harness: 'claude' });
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(scriptFile)}`;
+
+    const mkWidgetCtx = (now: number, customCommandTtlSeconds?: number) => {
+      const cfg = createDefaultConfig();
+      if (customCommandTtlSeconds !== undefined) {
+        cfg.cache = { customCommandTtlSeconds };
+      }
+      return {
+        status: baseStatus,
+        config: { ...cfg, activeHarness: 'claude' as const },
+        theme: getTheme('default'),
+        icons: getIconSet('none'),
+        now,
+      };
+    };
+
+    const prevXdg = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = isolatedXdg;
+    try {
+      // 1. Default config TTL (30s) caches output when widget metadata.cacheTtlSec is unset
+      const seg1 = await customCommandWidget.render(
+        { id: 'cc-1', type: 'custom-command', command, timeoutMs: 2000 },
+        mkWidgetCtx(1_800_000_000_000, 30),
+      );
+      const seg2 = await customCommandWidget.render(
+        { id: 'cc-1', type: 'custom-command', command, timeoutMs: 2000 },
+        mkWidgetCtx(1_800_000_010_000, 30),
+      );
+      expect(seg1?.text).toBe('run-1');
+      expect(seg2?.text).toBe('run-1');
+
+      // Past 30s config TTL -> re-executes command
+      const seg3 = await customCommandWidget.render(
+        { id: 'cc-1', type: 'custom-command', command, timeoutMs: 2000 },
+        mkWidgetCtx(1_800_000_035_000, 30),
+      );
+      expect(seg3?.text).toBe('run-2');
+
+      // 2. Explicit per-widget `metadata.cacheTtlSec: 0` disables caching even when config TTL is 30s
+      const seg4 = await customCommandWidget.render(
+        {
+          id: 'cc-1',
+          type: 'custom-command',
+          command,
+          timeoutMs: 2000,
+          metadata: { cacheTtlSec: 0 },
+        },
+        mkWidgetCtx(1_800_000_036_000, 30),
+      );
+      expect(seg4?.text).toBe('run-3');
+
+      // 3. Explicit per-widget `metadata.cacheTtlSec: 120` overrides shorter config TTL (5s)
+      const seg5 = await customCommandWidget.render(
+        {
+          id: 'cc-1',
+          type: 'custom-command',
+          command,
+          timeoutMs: 2000,
+          metadata: { cacheTtlSec: 120 },
+        },
+        mkWidgetCtx(1_800_000_070_000, 5),
+      );
+      const seg6 = await customCommandWidget.render(
+        {
+          id: 'cc-1',
+          type: 'custom-command',
+          command,
+          timeoutMs: 2000,
+          metadata: { cacheTtlSec: 120 },
+        },
+        mkWidgetCtx(1_800_000_120_000, 5),
+      );
+      expect(seg5?.text).toBe('run-4');
+      expect(seg6?.text).toBe('run-4');
+    } finally {
+      if (prevXdg === undefined) {
+        delete process.env.XDG_CACHE_HOME;
+      } else {
+        process.env.XDG_CACHE_HOME = prevXdg;
+      }
+    }
   });
 });
