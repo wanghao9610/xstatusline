@@ -995,6 +995,41 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
         makeCtx({ quotas: { bankedResets: { totalRemaining: 0, claimableCount: 0 } } }),
       ),
     ).toBeNull();
+    const brZeroExplicit = await evalOne(
+      { id: 'br4', type: 'banked-resets', hideWhenZero: false },
+      makeCtx({ quotas: { bankedResets: { totalRemaining: 0, claimableCount: 0 } } }),
+    );
+    expect(brZeroExplicit?.text).toBe('↻ 0');
+    expect(brZeroExplicit?.fg).toBe('muted');
+    expect(brZeroExplicit?.dim).toBe(true);
+
+    // AGY turn-0 missing bankedResets falls back to muted 0 when hideWhenZero: false; non-AGY hides
+    const agyNoQuotas = makeCtx({
+      harness: { id: 'agy', displayName: 'AGY' },
+      quotas: undefined,
+    });
+    expect(await evalOne({ id: 'br5', type: 'banked-resets' }, agyNoQuotas)).toBeNull();
+    const brAgyZero = await evalOne(
+      { id: 'br6', type: 'banked-resets', hideWhenZero: false },
+      agyNoQuotas,
+    );
+    expect(brAgyZero?.text).toBe('↻ 0');
+    expect(brAgyZero?.fg).toBe('muted');
+    expect(brAgyZero?.dim).toBe(true);
+    expect(
+      (
+        await evalOne(
+          { id: 'br7', type: 'banked-resets', hideWhenZero: false, rawValue: true },
+          agyNoQuotas,
+        )
+      )?.text,
+    ).toBe('0');
+    expect(
+      await evalOne(
+        { id: 'br8', type: 'banked-resets', hideWhenZero: false },
+        makeCtx({ harness: { id: 'claude', displayName: 'Claude' }, quotas: undefined }),
+      ),
+    ).toBeNull();
 
     expect((await evalOne({ id: 'ac1', type: 'ai-credits' }, ctx))?.text).toBe('480 cr');
     const lowCredSeg = await evalOne(
@@ -1384,6 +1419,43 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
       await evalOne({ id: 'cdx-sc-hide', type: 'session-clock', hideWhenZero: true }, turn0Codex),
     ).toBeNull();
 
+    // turn-count defaults to hideWhenZero: true, and falls back to muted 0 turns when hideWhenZero: false
+    for (const h of ['claude', 'agy', 'grok', 'codex'] as const) {
+      const turn0Harness = makeCtx({
+        harness: { id: h, displayName: h },
+        session: {},
+      });
+      expect(await evalOne({ id: `tc-def-${h}`, type: 'turn-count' }, turn0Harness)).toBeNull();
+      const tcZero = await evalOne(
+        { id: `tc-show-${h}`, type: 'turn-count', hideWhenZero: false },
+        turn0Harness,
+      );
+      expect(tcZero?.text).toBe('0 turns');
+      expect(tcZero?.fg).toBe('muted');
+      expect(tcZero?.dim).toBe(true);
+    }
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-raw-0', type: 'turn-count', hideWhenZero: false, rawValue: true },
+          turn0Claude,
+        )
+      )?.text,
+    ).toBe('0');
+    expect(
+      await evalOne(
+        { id: 'tc-explicit-0-hide', type: 'turn-count' },
+        makeCtx({ session: { turnCount: 0 } }),
+      ),
+    ).toBeNull();
+    const tcExplicit0Show = await evalOne(
+      { id: 'tc-explicit-0-show', type: 'turn-count', hideWhenZero: false },
+      makeCtx({ session: { turnCount: 0 } }),
+    );
+    expect(tcExplicit0Show?.text).toBe('0 turns');
+    expect(tcExplicit0Show?.fg).toBe('muted');
+    expect(tcExplicit0Show?.dim).toBe(true);
+
     // Conditional/event widgets remain hidden when absent/inactive
     for (const eventType of [
       'vim-mode',
@@ -1723,7 +1795,16 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
     expect((await evalOne({ id: 'sid5', type: 'session-id', glyph: '#' }, ctx))?.text).toBe(
       '# sess-abc',
     );
-    expect(await evalOne({ id: 'sid6', type: 'session-id' }, makeCtx({ session: {} }))).toBeNull();
+    const emptySid = await evalOne({ id: 'sid6', type: 'session-id' }, makeCtx({ session: {} }));
+    expect(emptySid?.text).toBe('🆔 session-id');
+    expect(emptySid?.fg).toBe('muted');
+    expect(emptySid?.dim).toBe(true);
+    expect(
+      await evalOne(
+        { id: 'sid7', type: 'session-id', hideWhenEmpty: true },
+        makeCtx({ session: {} }),
+      ),
+    ).toBeNull();
     expect(WIDGET_REGISTRY['session-id'].compat).toEqual({
       claude: 'native',
       agy: 'native',
@@ -1784,6 +1865,87 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       (await evalOne({ id: 'pi3', type: 'pending-input', hideWhenZero: false }, zeroAgentsCtx))
         ?.text,
     ).toBe('📥 0');
+
+    // AGY turn-0 omitted subagents/artifacts/background-tasks/pending-input fall back to muted 0 when hideWhenZero: false
+    const agyTurn0 = makeCtx({
+      harness: { id: 'agy', displayName: 'AGY' },
+      agents: undefined,
+      session: {},
+    });
+    const claudeTurn0 = makeCtx({
+      harness: { id: 'claude', displayName: 'Claude' },
+      agents: undefined,
+      session: {},
+    });
+
+    expect(await evalOne({ id: 'sub0-hide', type: 'subagents' }, agyTurn0)).toBeNull();
+    const sub0Show = await evalOne(
+      { id: 'sub0-show', type: 'subagents', hideWhenZero: false },
+      agyTurn0,
+    );
+    expect(sub0Show?.text).toBe('0/0 agents');
+    expect(sub0Show?.fg).toBe('muted');
+    expect(sub0Show?.dim).toBe(true);
+    expect(
+      (
+        await evalOne(
+          { id: 'sub0-raw', type: 'subagents', hideWhenZero: false, rawValue: true },
+          agyTurn0,
+        )
+      )?.text,
+    ).toBe('0/0');
+    expect(
+      await evalOne({ id: 'sub0-claude', type: 'subagents', hideWhenZero: false }, claudeTurn0),
+    ).toBeNull();
+    const subDone = await evalOne(
+      { id: 'sub-done', type: 'subagents' },
+      makeCtx({
+        harness: { id: 'agy', displayName: 'AGY' },
+        agents: { subagents: [{ name: 'research-1', status: 'completed', role: 'research' }] },
+      }),
+    );
+    expect(subDone?.text).toBe('0/1 agents');
+    expect(subDone?.fg).toBe('muted');
+    expect(subDone?.dim).toBeUndefined();
+
+    expect(await evalOne({ id: 'art0-hide', type: 'artifacts' }, agyTurn0)).toBeNull();
+    const art0Show = await evalOne(
+      { id: 'art0-show', type: 'artifacts', hideWhenZero: false },
+      agyTurn0,
+    );
+    expect(art0Show?.text).toBe('📦 0');
+    expect(art0Show?.fg).toBe('muted');
+    expect(art0Show?.dim).toBe(true);
+    expect(
+      await evalOne({ id: 'art0-claude', type: 'artifacts', hideWhenZero: false }, claudeTurn0),
+    ).toBeNull();
+
+    expect(await evalOne({ id: 'bt0-hide', type: 'background-tasks' }, agyTurn0)).toBeNull();
+    const bt0Show = await evalOne(
+      { id: 'bt0-show', type: 'background-tasks', hideWhenZero: false },
+      agyTurn0,
+    );
+    expect(bt0Show?.text).toBe('📋 0');
+    expect(bt0Show?.fg).toBe('muted');
+    expect(bt0Show?.dim).toBe(true);
+    expect(
+      await evalOne(
+        { id: 'bt0-claude', type: 'background-tasks', hideWhenZero: false },
+        claudeTurn0,
+      ),
+    ).toBeNull();
+
+    expect(await evalOne({ id: 'pi0-hide', type: 'pending-input' }, agyTurn0)).toBeNull();
+    const pi0Show = await evalOne(
+      { id: 'pi0-show', type: 'pending-input', hideWhenZero: false },
+      agyTurn0,
+    );
+    expect(pi0Show?.text).toBe('📥 0');
+    expect(pi0Show?.fg).toBe('muted');
+    expect(pi0Show?.dim).toBe(true);
+    expect(
+      await evalOne({ id: 'pi0-claude', type: 'pending-input', hideWhenZero: false }, claudeTurn0),
+    ).toBeNull();
 
     // profile (hideDefault default true, Codex native)
     expect((await evalOne({ id: 'pr1', type: 'profile' }, ctx))?.text).toBe('🪪 work-prod');
@@ -1952,6 +2114,49 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
         makeCtx({ harness: { id: 'codex', displayName: 'Codex' }, promptCache: undefined }),
       ),
     ).toBeNull();
+
+    // mode: 'if-cold' turn-0 fallback on Claude (matches ratio/tokens/summary) and hides on non-Claude or hideWhenZero: true
+    const claudeNoCache = makeCtx({
+      harness: { id: 'claude', displayName: 'Claude' },
+      promptCache: undefined,
+    });
+    const coldTurn0 = await evalOne(
+      { id: 'cm9', type: 'cache-misses', mode: 'if-cold' },
+      claudeNoCache,
+    );
+    expect(coldTurn0?.text).toBe('if cold ~0');
+    expect(coldTurn0?.fg).toBe('muted');
+    expect(coldTurn0?.dim).toBe(true);
+    expect(
+      (
+        await evalOne(
+          { id: 'cm10', type: 'cache-misses', mode: 'if-cold', rawValue: true },
+          claudeNoCache,
+        )
+      )?.text,
+    ).toBe('0');
+    expect(
+      await evalOne(
+        { id: 'cm11', type: 'cache-misses', mode: 'if-cold', hideWhenZero: true },
+        claudeNoCache,
+      ),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'cm12', type: 'cache-misses', mode: 'if-cold' },
+        makeCtx({ harness: { id: 'codex', displayName: 'Codex' }, promptCache: undefined }),
+      ),
+    ).toBeNull();
+    const summaryReqOnly = await evalOne(
+      { id: 'cm13', type: 'cache-misses', mode: 'summary' },
+      makeCtx({
+        harness: { id: 'codex', displayName: 'Codex' },
+        promptCache: { requests: 5 },
+      }),
+    );
+    expect(summaryReqOnly?.text).toBe('miss 0/5');
+    expect(summaryReqOnly?.fg).toBe('muted');
+    expect(summaryReqOnly?.dim).toBe(true);
 
     // last-cache-miss: relative age + humanized causes
     expect((await evalOne({ id: 'lcm1', type: 'last-cache-miss' }, ctx))?.text).toBe(
@@ -3136,7 +3341,35 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       ciEmptyCtx,
     );
     expect(ciZero?.text).toBe('✓0');
+    expect(ciZero?.fg).toBe('muted');
     expect(ciZero?.dim).toBe(true);
+
+    // Active PR with omitted ciChecks (e.g. 0 checks from enrichReview or native PR without CI)
+    const prNoChecksCtx = makeCtx({
+      vcs: {
+        type: 'git',
+        pr: {
+          number: 42,
+          url: 'https://github.com/org/repo/pull/42',
+        },
+      },
+    });
+    expect(await evalOne({ id: 'ci3a', type: 'git-ci-status' }, prNoChecksCtx)).toBeNull();
+    const ciFallbackZero = await evalOne(
+      { id: 'ci3b', type: 'git-ci-status', hideWhenEmpty: false, clickable: true },
+      prNoChecksCtx,
+    );
+    expect(ciFallbackZero?.text).toBe('✓0');
+    expect(ciFallbackZero?.fg).toBe('muted');
+    expect(ciFallbackZero?.dim).toBe(true);
+    expect(ciFallbackZero?.linkUrl).toBe('https://github.com/org/repo/pull/42');
+    // Without an active PR, git-ci-status remains null even when hideWhenEmpty: false
+    expect(
+      await evalOne(
+        { id: 'ci3c', type: 'git-ci-status', hideWhenEmpty: false },
+        makeCtx({ vcs: { type: 'git' } }),
+      ),
+    ).toBeNull();
 
     const ciText = await evalOne(
       { id: 'ci4', type: 'git-ci-status' },
@@ -3950,5 +4183,94 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
         )
       )?.text,
     ).toBe('100% left');
+  });
+
+  it('renders muted/dim placeholders for empty session-name and session-id unless hideWhenEmpty is set', async () => {
+    const emptyCtx = makeCtx({ session: {} });
+    const whitespaceCtx = makeCtx({ session: { name: '   ', id: '\t ' } });
+
+    // session-name empty placeholder (missing & whitespace-only)
+    const emptyName = await evalOne({ id: 'sn-empty', type: 'session-name' }, emptyCtx);
+    expect(emptyName?.text).toBe('💬 session-name');
+    expect(emptyName?.fg).toBe('muted');
+    expect(emptyName?.dim).toBe(true);
+
+    const wsName = await evalOne({ id: 'sn-ws', type: 'session-name' }, whitespaceCtx);
+    expect(wsName?.text).toBe('💬 session-name');
+    expect(wsName?.fg).toBe('muted');
+    expect(wsName?.dim).toBe(true);
+
+    const rawEmptyName = await evalOne(
+      { id: 'sn-raw', type: 'session-name', rawValue: true },
+      emptyCtx,
+    );
+    expect(rawEmptyName?.text).toBe('session-name');
+    expect(rawEmptyName?.fg).toBe('muted');
+    expect(rawEmptyName?.dim).toBe(true);
+
+    const customGlyphEmptyName = await evalOne(
+      { id: 'sn-glyph', type: 'session-name', glyph: '' },
+      emptyCtx,
+    );
+    expect(customGlyphEmptyName?.text).toBe('session-name');
+    expect(customGlyphEmptyName?.fg).toBe('muted');
+    expect(customGlyphEmptyName?.dim).toBe(true);
+
+    expect(
+      await evalOne({ id: 'sn-hide', type: 'session-name', hideWhenEmpty: true }, emptyCtx),
+    ).toBeNull();
+
+    // session-id empty placeholder (full placeholder, not sliced by length)
+    const emptyId = await evalOne({ id: 'si-empty', type: 'session-id', length: 4 }, emptyCtx);
+    expect(emptyId?.text).toBe('🆔 session-id');
+    expect(emptyId?.fg).toBe('muted');
+    expect(emptyId?.dim).toBe(true);
+    expect(emptyId?.meta?.sessionId).toBeUndefined();
+
+    const wsId = await evalOne({ id: 'si-ws', type: 'session-id', length: 8 }, whitespaceCtx);
+    expect(wsId?.text).toBe('🆔 session-id');
+    expect(wsId?.fg).toBe('muted');
+    expect(wsId?.dim).toBe(true);
+
+    const rawEmptyId = await evalOne(
+      { id: 'si-raw', type: 'session-id', rawValue: true, length: 6 },
+      emptyCtx,
+    );
+    expect(rawEmptyId?.text).toBe('session-id');
+    expect(rawEmptyId?.fg).toBe('muted');
+    expect(rawEmptyId?.dim).toBe(true);
+
+    const customGlyphEmptyId = await evalOne(
+      { id: 'si-glyph', type: 'session-id', glyph: '#' },
+      emptyCtx,
+    );
+    expect(customGlyphEmptyId?.text).toBe('# session-id');
+    expect(customGlyphEmptyId?.fg).toBe('muted');
+    expect(customGlyphEmptyId?.dim).toBe(true);
+
+    expect(
+      await evalOne({ id: 'si-hide', type: 'session-id', hideWhenEmpty: true }, emptyCtx),
+    ).toBeNull();
+
+    // Non-empty rendering preserves existing styling (no dim) and ignores hideWhenEmpty
+    const populatedCtx = makeCtx({
+      session: { name: 'Release prep', id: 'sess-abcdef0123456789' },
+    });
+    const filledName = await evalOne(
+      { id: 'sn-filled', type: 'session-name', hideWhenEmpty: true },
+      populatedCtx,
+    );
+    expect(filledName?.text).toBe('💬 Release prep');
+    expect(filledName?.fg).toBe('widgets.session');
+    expect(filledName?.dim).toBeUndefined();
+
+    const filledId = await evalOne(
+      { id: 'si-filled', type: 'session-id', hideWhenEmpty: true },
+      populatedCtx,
+    );
+    expect(filledId?.text).toBe('🆔 sess-abc');
+    expect(filledId?.fg).toBe('muted');
+    expect(filledId?.dim).toBeUndefined();
+    expect(filledId?.meta?.sessionId).toBe('sess-abcdef0123456789');
   });
 });

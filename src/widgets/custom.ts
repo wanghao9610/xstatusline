@@ -233,11 +233,17 @@ export const customCommandWidget: WidgetDefinition = {
         ? ctx.status.workspace.cwd
         : process.cwd();
     const timeoutMs = Math.max(50, Math.min(10_000, widgetConfig.timeoutMs ?? 1_000));
-    const cacheTtlSec =
-      typeof widgetConfig.metadata?.cacheTtlSec === 'number' &&
-      widgetConfig.metadata.cacheTtlSec > 0
-        ? widgetConfig.metadata.cacheTtlSec
+    const rawWidgetTtlSec = widgetConfig.metadata?.cacheTtlSec;
+    const hasWidgetTtl =
+      typeof rawWidgetTtlSec === 'number' &&
+      Number.isFinite(rawWidgetTtlSec) &&
+      rawWidgetTtlSec >= 0;
+    const rawConfigTtlSec = ctx.config.cache?.customCommandTtlSeconds;
+    const configTtlSec =
+      typeof rawConfigTtlSec === 'number' && Number.isFinite(rawConfigTtlSec) && rawConfigTtlSec > 0
+        ? rawConfigTtlSec
         : 0;
+    const cacheTtlSec = hasWidgetTtl ? rawWidgetTtlSec : configTtlSec;
     const cacheTtlMs = cacheTtlSec * 1_000;
     const cacheKey = `${command}\0${cwd}`;
 

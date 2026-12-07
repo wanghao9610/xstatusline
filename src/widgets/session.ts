@@ -210,16 +210,25 @@ export const turnCountWidget: WidgetDefinition = {
   supportsCustomLabel: true,
   defaultOptions: { showCompactions: true, hideWhenZero: true },
   render(widgetConfig, ctx) {
-    const turns = ctx.status.session.turnCount;
-    if (turns === undefined || !Number.isFinite(turns)) {
-      return null;
-    }
+    const rawTurns = ctx.status.session.turnCount;
+    const hasTurns = typeof rawTurns === 'number' && Number.isFinite(rawTurns) && rawTurns >= 0;
     const hideWhenZero = widgetConfig.hideWhenZero !== false;
-    if (hideWhenZero && turns <= 0) {
+
+    if (!hasTurns && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
 
-    const compactions = ctx.status.session.compactionCount ?? 0;
+    const turns = hasTurns ? Math.floor(rawTurns) : 0;
+    const isZero = turns <= 0;
+    if (hideWhenZero && isZero) {
+      return null;
+    }
+
+    const rawCompactions = ctx.status.session.compactionCount;
+    const compactions =
+      typeof rawCompactions === 'number' && Number.isFinite(rawCompactions) && rawCompactions > 0
+        ? Math.floor(rawCompactions)
+        : 0;
     const showCompactions = widgetConfig.showCompactions !== false && compactions > 0;
     const raw = isEffectiveRawValue(widgetConfig, ctx);
 
@@ -235,7 +244,8 @@ export const turnCountWidget: WidgetDefinition = {
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: 'widgets.session',
+      defaultFg: isZero ? 'muted' : 'widgets.session',
+      defaultDim: isZero ? true : undefined,
       meta: { codexColor: 'status-metadata' },
     });
   },
@@ -254,16 +264,19 @@ export const sessionNameWidget: WidgetDefinition = {
   defaultOptions: { maxLength: 24 },
   render(widgetConfig, ctx) {
     const name = ctx.status.session.name?.trim();
-    if (!name) {
+    const isEmpty = !name;
+    if (isEmpty && widgetConfig.hideWhenEmpty === true) {
       return null;
     }
+    const displayName = isEmpty ? 'session-name' : name;
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.sessionName);
-    const text = raw ? name : withIcon(glyph, name);
+    const text = raw ? displayName : withIcon(glyph, displayName);
     return buildWidgetSegment({ ...widgetConfig, maxLength: widgetConfig.maxLength ?? 24 }, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: 'widgets.session',
+      defaultFg: isEmpty ? 'muted' : 'widgets.session',
+      defaultDim: isEmpty ? true : undefined,
       meta: { codexColor: 'status-thread' },
     });
   },
@@ -282,11 +295,13 @@ export const sessionIdWidget: WidgetDefinition = {
   defaultOptions: { length: 8 },
   render(widgetConfig, ctx) {
     const rawId = ctx.status.session.id?.trim();
-    if (!rawId) {
+    const isEmpty = !rawId;
+    if (isEmpty && widgetConfig.hideWhenEmpty === true) {
       return null;
     }
-    const displayId =
-      widgetConfig.length === 'full'
+    const displayId = isEmpty
+      ? 'session-id'
+      : widgetConfig.length === 'full'
         ? rawId
         : rawId.slice(
             0,
@@ -302,7 +317,8 @@ export const sessionIdWidget: WidgetDefinition = {
       text,
       defaultPriority: this.defaultPriority,
       defaultFg: 'muted',
-      meta: { codexColor: 'status-metadata', sessionId: rawId },
+      defaultDim: isEmpty ? true : undefined,
+      meta: { codexColor: 'status-metadata', ...(rawId ? { sessionId: rawId } : {}) },
     });
   },
 };
@@ -416,13 +432,15 @@ export const subagentsWidget: WidgetDefinition = {
   supportsCustomLabel: true,
   defaultOptions: { showRoles: false, hideWhenZero: true },
   render(widgetConfig, ctx) {
-    const subs = ctx.status.agents?.subagents;
-    if (!subs) {
+    const rawSubs = ctx.status.agents?.subagents;
+    const hasSubs = Array.isArray(rawSubs);
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (!hasSubs && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
 
+    const subs = hasSubs ? rawSubs : [];
     const total = subs.length;
-    const hideWhenZero = widgetConfig.hideWhenZero !== false;
     if (hideWhenZero && total === 0) {
       return null;
     }
@@ -455,6 +473,7 @@ export const subagentsWidget: WidgetDefinition = {
       text,
       defaultPriority: this.defaultPriority,
       defaultFg: running > 0 ? 'widgets.agentState' : 'muted',
+      defaultDim: total === 0 ? true : undefined,
       meta: { codexColor: 'status-state' },
     });
   },
@@ -473,11 +492,12 @@ export const artifactsWidget: WidgetDefinition = {
   defaultOptions: { hideWhenZero: true },
   render(widgetConfig, ctx) {
     const rawCount = ctx.status.agents?.artifacts;
-    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+    const hasCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0;
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (!hasCount && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
-    const count = Math.floor(rawCount);
-    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    const count = hasCount ? Math.floor(rawCount) : 0;
     if (hideWhenZero && count <= 0) {
       return null;
     }
@@ -509,11 +529,12 @@ export const backgroundTasksWidget: WidgetDefinition = {
   defaultOptions: { hideWhenZero: true },
   render(widgetConfig, ctx) {
     const rawCount = ctx.status.agents?.backgroundTasks;
-    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+    const hasCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0;
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (!hasCount && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
-    const count = Math.floor(rawCount);
-    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    const count = hasCount ? Math.floor(rawCount) : 0;
     if (hideWhenZero && count <= 0) {
       return null;
     }
@@ -545,11 +566,12 @@ export const pendingInputWidget: WidgetDefinition = {
   defaultOptions: { hideWhenZero: true },
   render(widgetConfig, ctx) {
     const rawCount = ctx.status.session.pendingInputCount;
-    if (rawCount === undefined || !Number.isFinite(rawCount) || rawCount < 0) {
+    const hasCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0;
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (!hasCount && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
-    const count = Math.floor(rawCount);
-    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    const count = hasCount ? Math.floor(rawCount) : 0;
     if (hideWhenZero && count <= 0) {
       return null;
     }

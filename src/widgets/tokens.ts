@@ -839,19 +839,24 @@ export const cacheMissesWidget: WidgetDefinition = {
       core = `miss ${fmt}`;
       defaultFg = isZero ? 'muted' : 'warn';
     } else if (mode === 'if-cold') {
-      if (coldTokens === undefined) {
+      if (coldTokens === undefined && !compatible) {
         return null;
       }
-      isZero = coldTokens <= 0;
+      const val = coldTokens ?? 0;
+      isZero = coldTokens === undefined || val <= 0;
       if (hideWhenZero && isZero) {
         return null;
       }
-      const fmt = formatTokens(coldTokens, widgetConfig, ctx);
+      const fmt = formatTokens(val, widgetConfig, ctx);
       rawCore = fmt;
       core = `if cold ~${fmt}`;
       defaultFg = isZero ? 'muted' : 'warn';
     } else if (mode === 'summary') {
-      const hasAny = misses !== undefined || missTokens !== undefined || coldTokens !== undefined;
+      const hasAny =
+        misses !== undefined ||
+        requests !== undefined ||
+        missTokens !== undefined ||
+        coldTokens !== undefined;
       if (!hasAny && !compatible) {
         return null;
       }

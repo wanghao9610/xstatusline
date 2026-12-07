@@ -10,6 +10,7 @@ import {
   buildWidgetSegment,
   formatResetCountdown,
   isEffectiveRawValue,
+  isHarnessCompatible,
   pickThresholdColor,
   resolveTimestampMs,
   resolveWidgetGlyph,
@@ -992,25 +993,34 @@ export const bankedResetsWidget: WidgetDefinition = {
   defaultOptions: { hideWhenZero: true, showExpiry: false },
   render(widgetConfig, ctx) {
     const br = ctx.status.quotas?.bankedResets;
-    if (!br) {
+    const hideWhenZero = widgetConfig.hideWhenZero !== false;
+    if (!br && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
     }
 
-    const hideWhenZero = widgetConfig.hideWhenZero !== false;
-    if (hideWhenZero && br.totalRemaining <= 0 && br.claimableCount <= 0) {
+    const totalRemaining =
+      br && Number.isFinite(br.totalRemaining) && br.totalRemaining > 0
+        ? Math.floor(br.totalRemaining)
+        : 0;
+    const claimableCount =
+      br && Number.isFinite(br.claimableCount) && br.claimableCount > 0
+        ? Math.floor(br.claimableCount)
+        : 0;
+    const isZero = totalRemaining <= 0 && claimableCount <= 0;
+    if (hideWhenZero && isZero) {
       return null;
     }
 
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     let text: string;
     if (raw) {
-      text = String(br.totalRemaining);
+      text = String(totalRemaining);
     } else {
-      const parts: string[] = [String(br.totalRemaining)];
-      if (br.claimableCount > 0) {
-        parts.push(`(${br.claimableCount} ready)`);
+      const parts: string[] = [String(totalRemaining)];
+      if (claimableCount > 0) {
+        parts.push(`(${claimableCount} ready)`);
       }
-      if (widgetConfig.showExpiry === true && br.soonestExpireAt !== undefined) {
+      if (widgetConfig.showExpiry === true && br?.soonestExpireAt !== undefined) {
         const exp = formatResetCountdown(br.soonestExpireAt, ctx.now);
         if (exp) {
           parts.push(`exp ${exp}`);
@@ -1023,7 +1033,8 @@ export const bankedResetsWidget: WidgetDefinition = {
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: br.claimableCount > 0 ? 'success' : 'widgets.quota',
+      defaultFg: isZero ? 'muted' : claimableCount > 0 ? 'success' : 'widgets.quota',
+      defaultDim: isZero ? true : undefined,
       meta: { codexColor: 'status-limit' },
     });
   },

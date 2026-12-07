@@ -2,6 +2,7 @@ import type { WidgetDefinition } from '../core/types.js';
 import {
   buildWidgetSegment,
   isEffectiveRawValue,
+  isHarnessCompatible,
   resolveWidgetGlyph,
   withIcon,
 } from './helpers.js';
@@ -578,16 +579,23 @@ export const gitCiStatusWidget: WidgetDefinition = {
   defaultOptions: { hideWhenEmpty: true, clickable: false },
   render(widgetConfig, ctx) {
     const pr = ctx.status.vcs?.pr;
-    const ci = pr?.ciChecks;
-    if (!ci) {
+    if (!pr || !Number.isFinite(pr.number) || pr.number <= 0) {
       return null;
     }
 
-    const failing = Number.isFinite(ci.failing) && ci.failing > 0 ? Math.floor(ci.failing) : 0;
-    const pending = Number.isFinite(ci.pending) && ci.pending > 0 ? Math.floor(ci.pending) : 0;
-    const success = Number.isFinite(ci.success) && ci.success > 0 ? Math.floor(ci.success) : 0;
-    const total = failing + pending + success;
+    const ci = pr.ciChecks;
     const hideWhenEmpty = widgetConfig.hideWhenEmpty !== false;
+    if (!ci && (hideWhenEmpty || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
+      return null;
+    }
+
+    const failing =
+      ci && Number.isFinite(ci.failing) && ci.failing > 0 ? Math.floor(ci.failing) : 0;
+    const pending =
+      ci && Number.isFinite(ci.pending) && ci.pending > 0 ? Math.floor(ci.pending) : 0;
+    const success =
+      ci && Number.isFinite(ci.success) && ci.success > 0 ? Math.floor(ci.success) : 0;
+    const total = failing + pending + success;
 
     if (total === 0 && hideWhenEmpty) {
       return null;
@@ -613,13 +621,13 @@ export const gitCiStatusWidget: WidgetDefinition = {
     }
 
     const defaultFg =
-      failing > 0 || ci.state === 'failing'
-        ? 'danger'
-        : pending > 0 || ci.state === 'pending'
-          ? 'warn'
-          : total > 0 || ci.state === 'passing'
-            ? 'success'
-            : 'muted';
+      total === 0
+        ? 'muted'
+        : failing > 0 || ci?.state === 'failing'
+          ? 'danger'
+          : pending > 0 || ci?.state === 'pending'
+            ? 'warn'
+            : 'success';
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
@@ -629,7 +637,7 @@ export const gitCiStatusWidget: WidgetDefinition = {
       linkUrl: widgetConfig.clickable === true ? sanitizeHttpLinkUrl(pr.url) : undefined,
       meta: {
         codexColor: 'status-branch',
-        state: ci.state,
+        state: ci?.state,
         failing,
         pending,
         success,
