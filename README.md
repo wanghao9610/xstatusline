@@ -615,6 +615,12 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
+### v0.3.2
+
+- **Complete TUI Widget Options & Aligned Host Refresh UX**: Exposed every remaining widget-specific option across 15 widgets plus universal `numberFormat`, `maxLength`, `priority`, and `excludeFromAutoAlign` controls in `WidgetConfigModal`; aligned Claude/Grok refresh presets (`1s`/`2s`/`5s`/`10s`/`30s`/`60s`), auto-configured 5s refresh on `install claude`/`install grok`, added read-only AGY/Codex Host Parameters, and linked `HarnessOverridesMenu` (`P`) directly to Host Parameters.
+- **Auto-Named Session Titles, Widget Defaults & Color Alignment**: Enriched `session-name` from Claude transcripts/session registry and AGY `annotations/*.pbtxt`; added muted/dim empty placeholders (`hideWhenEmpty`) and matching `widgets.session` colors for `session-name` & `session-id`, default `tot` prefix (+ opt-in `showIcon`) for `tokens-total`, and harness-matched default colors for `version`.
+- **Multi-Line Codex UI & Enricher Refresh Hardening**: Added multi-line `col` layout and post-timeout render recovery for Codex MCP, hardened Git/JJ/PR/CI mtime fingerprints and transient-failure backoff, added atomic fetch locking and 60s TTL for Grok usage, fixed AGY/Grok live session clocks, and guarded AGY epoch-0 resets & stale `startup-cache` quota downgrades.
+
 ### v0.3.1
 
 - **Claude Code 2.1.x Context-Scoped Token Totals**: Claude Code 2.1.x reports `context_window.total_*_tokens` for the last API call rather than the session. `token-speed` no longer collapses below ~10 tok/s (full-session transcript output ÷ cumulative API time), and `tokens-input` / `tokens-output` / `tokens-total` now show full-session transcript sums instead of the current context.

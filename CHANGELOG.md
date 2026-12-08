@@ -4,6 +4,28 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-07
+
+### Added
+
+- **Complete TUI Widget Configuration Coverage**: Exposed all remaining widget-specific options across 15 widgets (`cache-rate`, `cache-timer`, `rate-limit-5h`, `rate-limit-weekly`, `spend-limit`, `model-quota`, `quota-timer`, `ai-credits`, `session-name`, `session-id`, `agent-state` CSV `hideStates`, `vim-mode`, `pr-status`, `free-memory`, `custom-command` `cacheTtlSec`/`passStdin`, and `tokens-total` `showIcon`) plus universal `WidgetConfig` options (`numberFormat.style`/`decimals`, `maxLength`, `priority`, `excludeFromAutoAlign`) in `WidgetConfigModal`, with summary badges in `ItemsEditor` and a programmatic 75-widget completeness test.
+- **Auto-Named Session Title Enrichment (Claude Code & AGY)**: Enriched `session-name` from Claude Code transcript `custom-title`/`ai-title`/`agent-name`/`summary` entries and `~/.claude/sessions/*.json` registry files, as well as AGY `annotations/<id>.pbtxt` files (with path-safety and UTF-8 octal escape decoding).
+- **Aligned Live Refresh Cadence & Host Parameters UX**: Auto-configured 5s live refresh intervals in `install claude` and `install grok` (upgrading Grok's legacy 300s default when time or Grok usage widgets are active), aligned Claude & Grok Refresh Interval presets (`1s`/`2s`/`5s`/`10s`/`30s`/`60s`), added read-only Host Parameters views for AGY (`event-driven`) and Codex (`~1s (MCP live)` / `native built-in`), and linked `HarnessOverridesMenu` directly to Host Parameters via `P`.
+- **Multi-Line Codex UI Tree Layout**: Supported multi-line `col` layouts, per-line width fitting, and preview alignment in Codex MCP UI Tree rendering.
+
+### Changed
+
+- **Widget Defaults & Color Alignment**:
+  - `tokens-total` now displays a default `tot` prefix (`tot 60.8k`, aligned with `tokens-input` `in` and `tokens-output` `out`) with an opt-in `showIcon` option (`false` by default).
+  - `session-name` and `session-id` now share the `widgets.session` default foreground when populated (both in rendering and `ColorMenu`), and render muted/dim placeholders (`session-name` / `session-id`) when empty unless `hideWhenEmpty: true` is set.
+  - `version` now defaults to the active harness badge accent color (matching `harness` non-badge styles across Claude, AGY, Grok, Codex, and `ColorMenu`).
+
+### Fixed
+
+- **Live Clock, Quota & Enricher Refresh Reliability**: Fixed `readCache` TTL arguments for AGY and Grok session clocks, shortened Grok usage cache TTL (`300s → 60s`) with immediate post-`cycle_end` invalidation and atomic `.usage-fetch.lock` deduplication, bounded stale `(HOT)` active turns, added 60s error backoff to `claude-status`, guarded AGY epoch-0 `reset_time` values, and prevented idle sessions from downgrading fresher same-window `startup-cache` quota percentages.
+- **Git, JJ & PR/CI Caching Hardening**: Added `FETCH_HEAD` and upstream ref mtime fingerprints to Git caching, added `.jj/repo/op_heads/heads` & checkout mtime fingerprints to JJ caching, preserved stale positive PR/JJ caches across transient failures with short retry backoffs, invalidated PR caches on HEAD SHA changes, shortened pending CI TTL to 15s, and aligned `TerminalOptionsMenu` Git TTL default display (`2s (default)`).
+- **Codex MCP Slow-Render Recovery & Custom-Command Cache TTL**: Committed late post-timeout renders (700–999ms) to `lastGoodTree`/`lastGoodReadText`, recorded speed/session trackers before overlapping-poll early returns, preferred live `stty`/`tmux` terminal width over inherited `COLUMNS`, and wired global `cache.customCommandTtlSeconds` as default TTL for `custom-command`.
+
 ## [0.3.1] - 2026-12-06
 
 ### Fixed

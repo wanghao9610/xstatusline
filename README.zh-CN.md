@@ -615,6 +615,12 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
+### v0.3.2
+
+- **全量 TUI 组件自定义选项与宿主刷新体验对齐**：在 `WidgetConfigModal` 补齐全部 15 个组件的剩余专属选项及通用 `numberFormat`、`maxLength`、`priority`、`excludeFromAutoAlign` 配置项；统一 Claude/Grok 刷新频率预设（`1s`/`2s`/`5s`/`10s`/`30s`/`60s`），`install claude`/`install grok` 按需自动启用 5s 刷新，补全 AGY/Codex 只读宿主参数页，并支持在 `HarnessOverridesMenu` 按 `P` 直达宿主参数。
+- **自动会话标题增强、组件默认值与配色对齐**：支持从 Claude transcript/会话注册表与 AGY `annotations/*.pbtxt` 解析自动生成的会话名称；`session-name` 与 `session-id` 空值默认以暗色占位显示（支持 `hideWhenEmpty`）且非空统一使用 `widgets.session` 配色；`tokens-total` 默认带 `tot` 前缀（对齐 `in`/`out` 并支持可选 `showIcon`）；`version` 默认跟随当前宿主品牌色。
+- **Codex 多行布局与增强器刷新加固**：Codex MCP 支持多行 `col` 布局、超时后慢渲染回写与实时终端宽度探测；加固 Git/JJ/PR/CI 的 mtime 指纹与临时故障退避，为 Grok 用量增加 60s 缓存与原子锁防并发重复拉取，修复 AGY/Grok 会话计时缓存，并防护 AGY epoch-0 重置时间与同窗口 `startup-cache` 额度回退。
+
 ### v0.3.1
 
 - **Claude Code 2.1.x 上下文口径 Token 统计修正**：Claude Code 2.1.x 的 `context_window.total_*_tokens` 只反映最后一次 API 调用而非整个会话。`token-speed` 不再长期低于 ~10 tok/s（改为全会话 transcript 输出 ÷ 累计 API 时间），`tokens-input` / `tokens-output` / `tokens-total` 改为显示全会话 transcript 汇总值而非当前上下文。
