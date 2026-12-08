@@ -2,13 +2,16 @@ import React, { useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
   MERGE_MODES,
+  NUMBER_STYLES,
   normalizeMergeMode,
   type MergeMode,
+  type NumberStyle,
   type WidgetConfig,
   type WidgetType,
 } from '../../config/schema.js';
 import { QUICK_EMOJIS } from '../../render/themes.js';
 import { displayWidth, padRight } from '../../render/width.js';
+import { WIDGET_REGISTRY } from '../../widgets/registry.js';
 import {
   isBackspaceKey,
   isPrintableInput,
@@ -57,6 +60,7 @@ type BooleanWidgetKey =
   | 'showTtl'
   | 'showMisses'
   | 'showForecast'
+  | 'showLimitEta'
   | 'showRoles'
   | 'showRatio'
   | 'showSubagent'
@@ -86,14 +90,21 @@ type BooleanWidgetKey =
   | 'hideWhenEmpty'
   | 'hideDefault'
   | 'preserveColors'
-  | 'levelColors';
+  | 'levelColors'
+  | 'excludeFromAutoAlign';
+
+type StringTextWidgetKey =
+  'text' | 'command' | 'label' | 'character' | 'glyph' | 'url' | 'timezone' | 'locale';
 
 export type FieldDef =
   | {
       kind: 'text';
-      key: 'text' | 'command' | 'label' | 'character' | 'glyph' | 'url';
+      key: StringTextWidgetKey | 'hideStates';
       label: string;
       placeholder?: string;
+      /** Custom serializer/parser for non-string backing fields (e.g. `hideStates: string[]`). */
+      getValue?: (w: WidgetConfig) => string;
+      setValue?: (w: WidgetConfig, raw: string) => WidgetConfig;
     }
   | {
       kind: 'emoji-strip';
@@ -179,6 +190,36 @@ const ICON_BEARING_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
   'link',
 ]);
 
+/**
+ * Numeric widgets that honor `numberFormat` (`style` + `decimals`) via `formatMetricNumber`,
+ * `formatTokens`, or `formatPercent`. Shared with `ItemsEditor` quick-cycling.
+ */
+export const NUMERIC_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
+  'context-bar',
+  'context-percentage',
+  'context-usable',
+  'context-length',
+  'context-window',
+  'compaction-count',
+  'tokens-input',
+  'tokens-output',
+  'tokens-cached',
+  'tokens-total',
+  'token-speed',
+  'cache-rate',
+  'cache-timer',
+  'cache-io',
+  'cache-misses',
+  'session-cost',
+  'cost-rate',
+  'rate-limit-5h',
+  'rate-limit-weekly',
+  'spend-limit',
+  'model-quota',
+  'quota-timer',
+  'free-memory',
+]);
+
 const BAR_STYLE_OPTIONS: Array<{ value: string; display: string }> = [
   { value: 'blocks', display: 'blocks (█░)' },
   { value: 'line', display: 'line (━─)' },
@@ -186,6 +227,100 @@ const BAR_STYLE_OPTIONS: Array<{ value: string; display: string }> = [
   { value: 'ascii', display: 'ascii (#-)' },
   { value: 'dots', display: 'dots (●○)' },
 ];
+
+const MINI_BAR_WIDTH_OPTIONS: Array<{ value: number | undefined; display: string }> = [
+  { value: undefined, display: 'auto' },
+  ...[5, 6, 8, 10, 12, 16, 20].map((v) => ({ value: v, display: `${v} cells` })),
+];
+
+const FALLBACK_TTL_OPTIONS: Array<{ value: number | undefined; display: string }> = [
+  { value: undefined, display: 'auto (5m)' },
+  { value: 60, display: '60s (1m)' },
+  { value: 300, display: '300s (5m)' },
+  { value: 600, display: '600s (10m)' },
+  { value: 1800, display: '1800s (30m)' },
+  { value: 3600, display: '3600s (1h)' },
+];
+
+const CACHE_TTL_SEC_OPTIONS: Array<{ value: number | undefined; display: string }> = [
+  { value: undefined, display: 'default (global)' },
+  { value: 0, display: '0s (off)' },
+  { value: 2, display: '2s' },
+  { value: 5, display: '5s' },
+  { value: 15, display: '15s' },
+  { value: 30, display: '30s' },
+  { value: 60, display: '60s' },
+  { value: 300, display: '300s' },
+];
+
+const COMMON_MAX_LENGTH_OPTIONS: Array<{ value: number | undefined; display: string }> = [
+  { value: undefined, display: 'unlimited' },
+  ...[12, 16, 24, 32, 48, 64].map((v) => ({ value: v, display: `${v} cols` })),
+];
+
+const PRIORITY_PRESETS = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] as const;
+
+const NUMBER_STYLE_OPTIONS: Array<{ value: NumberStyle | undefined; display: string }> = [
+  { value: undefined, display: 'inherit (global)' },
+  ...NUMBER_STYLES.map((style) => ({ value: style, display: style })),
+];
+
+const NUMBER_DECIMALS_OPTIONS: Array<{ value: number | undefined; display: string }> = [
+  { value: undefined, display: 'inherit (auto)' },
+  ...[0, 1, 2, 3, 4, 5, 6].map((d) => ({ value: d, display: `${d} digits` })),
+];
+
+function setOptionalField<K extends keyof WidgetConfig>(
+  w: WidgetConfig,
+  key: K,
+  val: WidgetConfig[K] | undefined,
+): WidgetConfig {
+  const next = { ...w };
+  if (val === undefined) {
+    delete next[key];
+  } else {
+    next[key] = val;
+  }
+  return next;
+}
+
+function setMetadataField(w: WidgetConfig, key: string, val: unknown): WidgetConfig {
+  const nextMeta: Record<string, unknown> = { ...(w.metadata ?? {}) };
+  if (val === undefined) {
+    delete nextMeta[key];
+  } else {
+    nextMeta[key] = val;
+  }
+  const next = { ...w };
+  if (Object.keys(nextMeta).length === 0) {
+    delete next.metadata;
+  } else {
+    next.metadata = nextMeta;
+  }
+  return next;
+}
+
+function setNumberFormatField(
+  w: WidgetConfig,
+  patch: { style?: NumberStyle | undefined; decimals?: number | undefined },
+): WidgetConfig {
+  const nextNf = { ...(w.numberFormat ?? {}) };
+  if ('style' in patch) {
+    if (patch.style === undefined) delete nextNf.style;
+    else nextNf.style = patch.style;
+  }
+  if ('decimals' in patch) {
+    if (patch.decimals === undefined) delete nextNf.decimals;
+    else nextNf.decimals = patch.decimals;
+  }
+  const next = { ...w };
+  if (nextNf.style === undefined && nextNf.decimals === undefined) {
+    delete next.numberFormat;
+  } else {
+    next.numberFormat = nextNf;
+  }
+  return next;
+}
 
 const EDITOR_CLICKABLE_OPTIONS: Array<{ value: WidgetConfig['clickable']; display: string }> = [
   { value: false, display: 'off' },
@@ -257,7 +392,29 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
         { value: 48, display: '48 cols' },
       ],
       getValue: (w) => w.maxWidth,
-      setValue: (w, val) => ({ ...w, maxWidth: val as number | undefined }),
+      setValue: (w, val) => setOptionalField(w, 'maxWidth', val as number | undefined),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'metadata.cacheTtlSec',
+      label: 'Cache TTL',
+      options: CACHE_TTL_SEC_OPTIONS,
+      getValue: (w) => {
+        const raw = w.metadata?.cacheTtlSec;
+        return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+      },
+      setValue: (w, val) => setMetadataField(w, 'cacheTtlSec', val as number | undefined),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'metadata.passStdin',
+      label: 'Pass Stdin JSON',
+      options: [
+        { value: true, display: 'on' },
+        { value: false, display: 'off' },
+      ],
+      getValue: (w) => w.metadata?.passStdin !== false,
+      setValue: (w, val) => setMetadataField(w, 'passStdin', val === false ? false : undefined),
     });
   } else if (widget.type === 'separator') {
     fields.push({ kind: 'text', key: 'character', label: 'Separator Text', placeholder: ' │ ' });
@@ -582,6 +739,13 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Show Forecast',
       defaultValue: false,
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'showLimitEta',
+      label: 'Show Limit ETA',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'hoursOnly', label: 'Hours Only', defaultValue: false });
     fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
     fields.push({
       kind: 'cycle',
@@ -590,6 +754,14 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       options: BAR_STYLE_OPTIONS,
       getValue: (w) => w.style ?? 'blocks',
       setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'width',
+      label: 'Bar Width',
+      options: MINI_BAR_WIDTH_OPTIONS,
+      getValue: (w) => w.width,
+      setValue: (w, val) => setOptionalField(w, 'width', val as number | undefined),
     });
     fields.push({
       kind: 'boolean',
@@ -645,10 +817,54 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
     });
     fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
     fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Bar Style',
+      options: BAR_STYLE_OPTIONS,
+      getValue: (w) => w.style ?? 'blocks',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'width',
+      label: 'Bar Width',
+      options: MINI_BAR_WIDTH_OPTIONS,
+      getValue: (w) => w.width,
+      setValue: (w, val) => setOptionalField(w, 'width', val as number | undefined),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'invertFill',
+      label: 'Invert Fill',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showTimeCursor',
+      label: 'Show Time Cursor',
+      defaultValue: false,
+    });
+    fields.push({
       kind: 'boolean',
       key: 'showReset',
       label: 'Show Reset Timer',
       defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'warnAt',
+      label: 'Warn Threshold',
+      options: [50, 60, 70, 80].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.warnAt ?? 70,
+      setValue: (w, val) => ({ ...w, warnAt: val as number }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'dangerAt',
+      label: 'Danger Threshold',
+      options: [80, 85, 90, 95].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.dangerAt ?? 90,
+      setValue: (w, val) => ({ ...w, dangerAt: val as number }),
     });
     fields.push({
       kind: 'boolean',
@@ -687,6 +903,50 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       defaultValue: true,
     });
     fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+    fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Bar Style',
+      options: BAR_STYLE_OPTIONS,
+      getValue: (w) => w.style ?? 'blocks',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'width',
+      label: 'Bar Width',
+      options: MINI_BAR_WIDTH_OPTIONS,
+      getValue: (w) => w.width,
+      setValue: (w, val) => setOptionalField(w, 'width', val as number | undefined),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'invertFill',
+      label: 'Invert Fill',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showTimeCursor',
+      label: 'Show Time Cursor',
+      defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'warnAt',
+      label: 'Warn Threshold',
+      options: [50, 60, 70, 80].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.warnAt ?? 70,
+      setValue: (w, val) => ({ ...w, warnAt: val as number }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'dangerAt',
+      label: 'Danger Threshold',
+      options: [80, 85, 90, 95].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.dangerAt ?? 90,
+      setValue: (w, val) => ({ ...w, dangerAt: val as number }),
+    });
   } else if (widget.type === 'quota-timer') {
     fields.push({
       kind: 'cycle',
@@ -729,8 +989,36 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.timeFormat ?? '24h',
       setValue: (w, val) => ({ ...w, timeFormat: val as '12h' | '24h' }),
     });
+    fields.push({
+      kind: 'text',
+      key: 'timezone',
+      label: 'Timezone',
+      placeholder: '(system, e.g. UTC)',
+    });
+    fields.push({
+      kind: 'text',
+      key: 'locale',
+      label: 'Locale',
+      placeholder: '(system, e.g. en-US)',
+    });
     fields.push({ kind: 'boolean', key: 'hoursOnly', label: 'Hours Only', defaultValue: false });
     fields.push({ kind: 'boolean', key: 'showBar', label: 'Show Mini Bar', defaultValue: false });
+    fields.push({
+      kind: 'cycle',
+      key: 'style',
+      label: 'Bar Style',
+      options: BAR_STYLE_OPTIONS,
+      getValue: (w) => w.style ?? 'blocks',
+      setValue: (w, val) => ({ ...w, style: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'width',
+      label: 'Bar Width',
+      options: MINI_BAR_WIDTH_OPTIONS,
+      getValue: (w) => w.width,
+      setValue: (w, val) => setOptionalField(w, 'width', val as number | undefined),
+    });
     fields.push({ kind: 'boolean', key: 'invertFill', label: 'Invert Fill', defaultValue: false });
   } else if (widget.type === 'token-speed') {
     fields.push({
@@ -794,11 +1082,15 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
-  } else if (
-    widget.type === 'tokens-input' ||
-    widget.type === 'tokens-output' ||
-    widget.type === 'tokens-total'
-  ) {
+  } else if (widget.type === 'tokens-input' || widget.type === 'tokens-output') {
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'tokens-total') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
     fields.push({
       kind: 'boolean',
       key: 'hideWhenZero',
@@ -826,12 +1118,29 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+    fields.push({
+      kind: 'cycle',
+      key: 'fallbackTtl',
+      label: 'Fallback Cache TTL',
+      options: FALLBACK_TTL_OPTIONS,
+      getValue: (w) => w.fallbackTtl,
+      setValue: (w, val) => setOptionalField(w, 'fallbackTtl', val as number | undefined),
+    });
   } else if (widget.type === 'cache-timer') {
     fields.push({
       kind: 'boolean',
       key: 'showRecacheCost',
       label: 'Show Recache Cost',
       defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showTtl', label: 'Show TTL Label', defaultValue: false });
+    fields.push({
+      kind: 'cycle',
+      key: 'fallbackTtl',
+      label: 'Fallback Cache TTL',
+      options: FALLBACK_TTL_OPTIONS,
+      getValue: (w) => w.fallbackTtl,
+      setValue: (w, val) => setOptionalField(w, 'fallbackTtl', val as number | undefined),
     });
     fields.push({
       kind: 'boolean',
@@ -917,6 +1226,7 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'cost-rate') {
     fields.push({
       kind: 'cycle',
@@ -933,7 +1243,7 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       kind: 'cycle',
       key: 'precision',
       label: 'Decimal Places',
-      options: [2, 3].map((v) => ({ value: v, display: `${v} digits` })),
+      options: [2, 3, 4].map((v) => ({ value: v, display: `${v} digits` })),
       getValue: (w) => w.precision ?? 2,
       setValue: (w, val) => ({ ...w, precision: val as number }),
     });
@@ -959,6 +1269,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.maxLength ?? 24,
       setValue: (w, val) => ({ ...w, maxLength: val as number }),
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: false,
+    });
   } else if (widget.type === 'session-id') {
     fields.push({
       kind: 'cycle',
@@ -974,8 +1290,30 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.length ?? 8,
       setValue: (w, val) => ({ ...w, length: val as number | 'full' }),
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: false,
+    });
   } else if (widget.type === 'agent-state') {
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+    fields.push({
+      kind: 'text',
+      key: 'hideStates',
+      label: 'Hide States',
+      placeholder: 'e.g. idle, ready',
+      getValue: (w) => (Array.isArray(w.hideStates) ? w.hideStates.join(', ') : ''),
+      setValue: (w, raw) => {
+        const parsed = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        return setOptionalField(w, 'hideStates', parsed.length > 0 ? parsed : undefined);
+      },
+    });
+  } else if (widget.type === 'vim-mode') {
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'active-agent') {
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
   } else if (widget.type === 'subagents') {
@@ -1225,6 +1563,17 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Show PR/MR Title',
       defaultValue: false,
     });
+    fields.push({
+      kind: 'cycle',
+      key: 'clickable',
+      label: 'Clickable OSC 8',
+      options: [
+        { value: true, display: 'on' },
+        { value: false, display: 'off' },
+      ],
+      getValue: (w) => w.clickable !== false,
+      setValue: (w, val) => ({ ...w, clickable: val as boolean }),
+    });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'git-branch') {
     fields.push({
@@ -1435,6 +1784,22 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       setValue: (w, val) => ({ ...w, mode: val as string }),
     });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+    fields.push({
+      kind: 'cycle',
+      key: 'warnAt',
+      label: 'Warn Threshold',
+      options: [60, 70, 80, 85, 90].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.warnAt ?? 80,
+      setValue: (w, val) => ({ ...w, warnAt: val as number }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'dangerAt',
+      label: 'Danger Threshold',
+      options: [80, 85, 90, 92, 95].map((v) => ({ value: v, display: `${v}%` })),
+      getValue: (w) => w.dangerAt ?? 92,
+      setValue: (w, val) => ({ ...w, dangerAt: val as number }),
+    });
   } else if (widget.type === 'terminal-width') {
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
   } else if (widget.type === 'account') {
@@ -1504,6 +1869,52 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
         return next;
       },
     });
+    if (NUMERIC_WIDGET_TYPES.has(widget.type)) {
+      fields.push({
+        kind: 'cycle',
+        key: 'numberFormat.style',
+        label: 'Number Style',
+        options: NUMBER_STYLE_OPTIONS,
+        getValue: (w) => w.numberFormat?.style,
+        setValue: (w, val) => setNumberFormatField(w, { style: val as NumberStyle | undefined }),
+      });
+      fields.push({
+        kind: 'cycle',
+        key: 'numberFormat.decimals',
+        label: 'Number Decimals',
+        options: NUMBER_DECIMALS_OPTIONS,
+        getValue: (w) => w.numberFormat?.decimals,
+        setValue: (w, val) => setNumberFormatField(w, { decimals: val as number | undefined }),
+      });
+    }
+    if (widget.type !== 'session-name' && widget.type !== 'vcs-revision') {
+      fields.push({
+        kind: 'cycle',
+        key: 'maxLength',
+        label: 'Max Length',
+        options: COMMON_MAX_LENGTH_OPTIONS,
+        getValue: (w) => w.maxLength,
+        setValue: (w, val) => setOptionalField(w, 'maxLength', val as number | undefined),
+      });
+    }
+    const defaultPriority = WIDGET_REGISTRY[widget.type]?.defaultPriority ?? 50;
+    fields.push({
+      kind: 'cycle',
+      key: 'priority',
+      label: 'Truncate Priority',
+      options: [
+        { value: undefined, display: `default (${defaultPriority})` },
+        ...PRIORITY_PRESETS.map((p) => ({ value: p, display: String(p) })),
+      ],
+      getValue: (w) => w.priority,
+      setValue: (w, val) => setOptionalField(w, 'priority', val as number | undefined),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'excludeFromAutoAlign',
+      label: 'Exclude Auto-Align',
+      defaultValue: false,
+    });
   }
 
   return fields;
@@ -1526,6 +1937,7 @@ export function WidgetConfigModal({
 
   const [fieldIndex, setFieldIndex] = useState(0);
   const [emojiIndex, setEmojiIndex] = useState(0);
+  const [rawTextBuffers, setRawTextBuffers] = useState<Record<string, string>>({});
   const tokens = resolveLayoutTokens(layout, width, compact);
 
   useAcquireInputLock(isActive);
@@ -1630,18 +2042,38 @@ export function WidgetConfigModal({
           return;
         }
         if (isBackspaceKey(input, key)) {
-          applyDraftUpdate((prev) => {
-            const current = (prev[activeField.key] as string | undefined) ?? '';
-            const nextVal = removeLastGrapheme(current);
-            return { ...prev, [activeField.key]: nextVal || undefined };
-          });
+          if (activeField.getValue && activeField.setValue) {
+            const current =
+              rawTextBuffers[activeField.key] ?? activeField.getValue(draftRef.current);
+            const nextRaw = removeLastGrapheme(current);
+            setRawTextBuffers((prev) => ({ ...prev, [activeField.key]: nextRaw }));
+            applyDraftUpdate((prev) => activeField.setValue!(prev, nextRaw));
+          } else {
+            applyDraftUpdate((prev) => {
+              const current = (prev[activeField.key as StringTextWidgetKey] ?? '') as string;
+              const nextVal = removeLastGrapheme(current);
+              return setOptionalField(
+                prev,
+                activeField.key as StringTextWidgetKey,
+                nextVal || undefined,
+              );
+            });
+          }
           return;
         }
         if (isPrintableInput(input, key)) {
-          applyDraftUpdate((prev) => {
-            const current = (prev[activeField.key] as string | undefined) ?? '';
-            return { ...prev, [activeField.key]: current + input };
-          });
+          if (activeField.getValue && activeField.setValue) {
+            const current =
+              rawTextBuffers[activeField.key] ?? activeField.getValue(draftRef.current);
+            const nextRaw = current + input;
+            setRawTextBuffers((prev) => ({ ...prev, [activeField.key]: nextRaw }));
+            applyDraftUpdate((prev) => activeField.setValue!(prev, nextRaw));
+          } else {
+            applyDraftUpdate((prev) => {
+              const current = (prev[activeField.key as StringTextWidgetKey] ?? '') as string;
+              return { ...prev, [activeField.key]: current + input };
+            });
+          }
         }
       }
     },
@@ -1726,7 +2158,10 @@ export function WidgetConfigModal({
           const rowMarginTop = offset === 0 ? 0 : effectiveRowGap;
 
           if (field.kind === 'text') {
-            const rawVal = (draft[field.key] as string | undefined) ?? '';
+            const rawVal =
+              field.getValue !== undefined
+                ? (rawTextBuffers[field.key] ?? field.getValue(draft))
+                : ((draft[field.key as StringTextWidgetKey] as string | undefined) ?? '');
             return (
               <AlignedRow
                 key={`${field.key}-${idx}`}

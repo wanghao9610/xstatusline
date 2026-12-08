@@ -29,10 +29,12 @@ import { LineSelector } from '../../src/tui/components/LineSelector.js';
 import { StatusLinePreview } from '../../src/tui/components/StatusLinePreview.js';
 import { TerminalOptionsMenu } from '../../src/tui/components/TerminalOptionsMenu.js';
 import {
+  NUMERIC_WIDGET_TYPES,
   WidgetConfigModal,
   buildFieldsForWidget,
 } from '../../src/tui/components/WidgetConfigModal.js';
 import { WidgetPicker } from '../../src/tui/components/WidgetPicker.js';
+import { WIDGET_REGISTRY } from '../../src/widgets/registry.js';
 import { getLayoutTokens } from '../../src/tui/style/layout.js';
 import {
   InputLockProvider,
@@ -844,6 +846,18 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
       const resolved = resolveDefaultWidgetThemeColor({ id: '1', type }, mocha, 'claude');
       expect(resolved.fg, `Missing theme fg for widget "${type}"`).toMatch(/^#[0-9a-f]{6}$/i);
     }
+    for (const scope of ['global', 'claude', 'agy', 'grok', 'codex'] as const) {
+      expect(
+        resolveDefaultWidgetThemeColor({ id: 'sid', type: 'session-id' }, mocha, scope),
+      ).toEqual(resolveDefaultWidgetThemeColor({ id: 'sn', type: 'session-name' }, mocha, scope));
+      expect(
+        resolveDefaultWidgetThemeColor({ id: 'sid', type: 'session-id' }, mocha, scope).fg,
+      ).toBe(mocha.widgets.session);
+      const expectedKey = scope === 'global' ? 'claude' : scope;
+      expect(resolveDefaultWidgetThemeColor({ id: 'v', type: 'version' }, mocha, scope)).toEqual({
+        fg: mocha.harnessBadges[expectedKey].bg,
+      });
+    }
 
     let latestConfig = createDefaultConfig();
 
@@ -1290,5 +1304,187 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
       const resetAuto = thrField.setValue(with70, undefined);
       expect('threshold' in resetAuto).toBe(false);
     }
+  });
+
+  it('exposes every registered widget defaultOptions key, all audited widget-specific options, and common options in buildFieldsForWidget', () => {
+    const fieldKeysFor = (type: WidgetConfig['type']): Set<string> => {
+      const fields = buildFieldsForWidget({ id: `test-${type}`, type });
+      const keys = new Set<string>();
+      for (const field of fields) {
+        if (field.kind !== 'emoji-strip') {
+          keys.add(field.key);
+        }
+      }
+      return keys;
+    };
+
+    // 1. Programmatic completeness: every registered widget's defaultOptions keys + common fields
+    for (const type of WIDGET_TYPES) {
+      const def = WIDGET_REGISTRY[type];
+      expect(def, `missing registry definition for ${type}`).toBeDefined();
+      const keys = fieldKeysFor(type);
+
+      if (def.defaultOptions) {
+        for (const optKey of Object.keys(def.defaultOptions)) {
+          expect(keys.has(optKey), `${type} missing defaultOptions key "${optKey}"`).toBe(true);
+        }
+      }
+
+      if (type === 'flex-separator') {
+        expect(keys.size).toBe(0);
+        continue;
+      }
+      if (type === 'separator') {
+        expect([...keys]).toEqual(['character']);
+        continue;
+      }
+
+      expect(keys.has('rawValue'), `${type} missing rawValue`).toBe(true);
+      expect(keys.has('merge'), `${type} missing merge`).toBe(true);
+      expect(keys.has('maxLength'), `${type} missing maxLength`).toBe(true);
+      expect(keys.has('priority'), `${type} missing priority`).toBe(true);
+      expect(keys.has('excludeFromAutoAlign'), `${type} missing excludeFromAutoAlign`).toBe(true);
+
+      if (NUMERIC_WIDGET_TYPES.has(type)) {
+        expect(keys.has('numberFormat.style'), `${type} missing numberFormat.style`).toBe(true);
+        expect(keys.has('numberFormat.decimals'), `${type} missing numberFormat.decimals`).toBe(
+          true,
+        );
+      } else {
+        expect(keys.has('numberFormat.style')).toBe(false);
+        expect(keys.has('numberFormat.decimals')).toBe(false);
+      }
+    }
+
+    // 2. Verify all 14 audited widgets expose every previously missing custom option
+    const expectedWidgetOptions: Record<string, string[]> = {
+      'cache-rate': ['scope', 'showTtl', 'showMisses', 'showIcon', 'hideWhenZero', 'fallbackTtl'],
+      'cache-timer': ['showRecacheCost', 'showTtl', 'fallbackTtl', 'hideWhenZero'],
+      'rate-limit-5h': ['showLimitEta', 'hoursOnly', 'width', 'showForecast', 'showTimeCursor'],
+      'rate-limit-weekly': ['showLimitEta', 'hoursOnly', 'width', 'showForecast', 'showTimeCursor'],
+      'spend-limit': ['warnAt', 'dangerAt', 'style', 'width', 'invertFill', 'showTimeCursor'],
+      'model-quota': ['warnAt', 'dangerAt', 'style', 'width', 'invertFill', 'showTimeCursor'],
+      'quota-timer': ['style', 'width', 'timezone', 'locale'],
+      'ai-credits': ['lowThreshold', 'hideWhenZero', 'showIcon'],
+      'session-name': ['maxLength', 'hideWhenEmpty'],
+      'session-id': ['length', 'hideWhenEmpty'],
+      'agent-state': ['showIcon', 'hideStates'],
+      'vim-mode': ['showIcon'],
+      'pr-status': ['showDraft', 'showReview', 'showTitle', 'clickable', 'showIcon'],
+      'free-memory': ['mode', 'showIcon', 'warnAt', 'dangerAt'],
+      'custom-command': ['command', 'timeoutMs', 'metadata.cacheTtlSec', 'metadata.passStdin'],
+    };
+
+    for (const [type, expectedKeys] of Object.entries(expectedWidgetOptions)) {
+      const keys = fieldKeysFor(type as WidgetConfig['type']);
+      for (const k of expectedKeys) {
+        expect(keys.has(k), `${type} should expose "${k}"`).toBe(true);
+      }
+    }
+
+    // 3. Verify custom-command metadata cleanup preserves unrelated keys and prunes empty metadata
+    const cmdFields = buildFieldsForWidget({ id: 'cmd-meta', type: 'custom-command' });
+    const ttlField = cmdFields.find((f) => f.kind === 'cycle' && f.key === 'metadata.cacheTtlSec');
+    const stdinField = cmdFields.find((f) => f.kind === 'cycle' && f.key === 'metadata.passStdin');
+    expect(ttlField?.kind).toBe('cycle');
+    expect(stdinField?.kind).toBe('cycle');
+    if (ttlField?.kind === 'cycle' && stdinField?.kind === 'cycle') {
+      const base: WidgetConfig = {
+        id: 'cmd-meta',
+        type: 'custom-command',
+        metadata: { keepMe: 'yes' },
+      };
+      const withTtl = ttlField.setValue(base, 15);
+      expect(withTtl.metadata).toEqual({ keepMe: 'yes', cacheTtlSec: 15 });
+      const withNoStdin = stdinField.setValue(withTtl, false);
+      expect(withNoStdin.metadata).toEqual({ keepMe: 'yes', cacheTtlSec: 15, passStdin: false });
+      const backDefault = stdinField.setValue(ttlField.setValue(withNoStdin, undefined), true);
+      expect(backDefault.metadata).toEqual({ keepMe: 'yes' });
+
+      const cleanBase: WidgetConfig = { id: 'cmd-clean', type: 'custom-command' };
+      const toggledOff = stdinField.setValue(cleanBase, false);
+      expect(toggledOff.metadata).toEqual({ passStdin: false });
+      const pruned = stdinField.setValue(toggledOff, true);
+      expect('metadata' in pruned).toBe(false);
+    }
+
+    // 4. Verify numberFormat.style + numberFormat.decimals prune empty numberFormat back to undefined
+    const costFields = buildFieldsForWidget({ id: 'sc-nf', type: 'session-cost' });
+    const nfStyle = costFields.find((f) => f.kind === 'cycle' && f.key === 'numberFormat.style');
+    const nfDec = costFields.find((f) => f.kind === 'cycle' && f.key === 'numberFormat.decimals');
+    expect(nfStyle?.kind).toBe('cycle');
+    expect(nfDec?.kind).toBe('cycle');
+    if (nfStyle?.kind === 'cycle' && nfDec?.kind === 'cycle') {
+      const base: WidgetConfig = { id: 'sc-nf', type: 'session-cost' };
+      const styled = nfDec.setValue(nfStyle.setValue(base, 'compact'), 1);
+      expect(styled.numberFormat).toEqual({ style: 'compact', decimals: 1 });
+      const cleared = nfDec.setValue(nfStyle.setValue(styled, undefined), undefined);
+      expect('numberFormat' in cleared).toBe(false);
+    }
+  });
+
+  it('edits CSV hideStates on agent-state without swallowing commas/spaces and edits timezone/locale on quota-timer', async () => {
+    const agentUpdates: WidgetConfig[] = [];
+    const agentRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <WidgetConfigModal
+          widget={{ id: 'ag1', type: 'agent-state' }}
+          widgetNumber={1}
+          width={90}
+          onChange={(u) => agentUpdates.push(u)}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+
+    // Field 0 is Show Icon, Field 1 is Hide States (CSV text input)
+    agentRender.stdin.write('\u001B[B');
+    await tick();
+    agentRender.stdin.write('idle');
+    await tick();
+    agentRender.stdin.write(',');
+    await tick();
+    agentRender.stdin.write(' ');
+    await tick();
+    // Trailing comma + space must remain visible while typing
+    expect(stripAnsiCodes(agentRender.lastFrame() ?? '')).toContain('idle, _');
+    agentRender.stdin.write('ready');
+    await tick();
+    expect(agentUpdates.at(-1)?.hideStates).toEqual(['idle', 'ready']);
+    agentRender.unmount();
+
+    // quota-timer timezone & locale text inputs
+    const qtUpdates: WidgetConfig[] = [];
+    const qtRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <WidgetConfigModal
+          widget={{ id: 'qt1', type: 'quota-timer' }}
+          widgetNumber={1}
+          width={90}
+          onChange={(u) => qtUpdates.push(u)}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+
+    // Move down 4 times to Timezone (0=window, 1=metric, 2=showDate, 3=timeFormat, 4=timezone)
+    for (let i = 0; i < 4; i += 1) {
+      qtRender.stdin.write('\u001B[B');
+      await tick();
+    }
+    qtRender.stdin.write('UTC');
+    await tick();
+    expect(qtUpdates.at(-1)?.timezone).toBe('UTC');
+    // Enter advances to Locale
+    qtRender.stdin.write('\r');
+    await tick();
+    qtRender.stdin.write('zh-CN');
+    await tick();
+    expect(qtUpdates.at(-1)?.locale).toBe('zh-CN');
+    qtRender.unmount();
   });
 });

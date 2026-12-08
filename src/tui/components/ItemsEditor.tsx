@@ -8,7 +8,6 @@ import {
   type NumberStyle,
   type StatuslineConfig,
   type WidgetConfig,
-  type WidgetType,
 } from '../../config/schema.js';
 import { WIDGET_REGISTRY } from '../../widgets/registry.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
@@ -29,8 +28,10 @@ import {
 } from '../style/layout.js';
 import { AlignedRow, formatIconLabel, renderCompatSpans } from './AlignedRow.js';
 import { KeyHintBar } from './KeyHintBar.js';
-import { WidgetConfigModal } from './WidgetConfigModal.js';
+import { NUMERIC_WIDGET_TYPES, WidgetConfigModal } from './WidgetConfigModal.js';
 import { WidgetPicker } from './WidgetPicker.js';
+
+export { NUMERIC_WIDGET_TYPES };
 
 export interface ItemsEditorProps {
   config: StatuslineConfig;
@@ -48,32 +49,6 @@ export interface ItemsEditorProps {
 const NUM_COL_WIDTH = 3;
 const WIDGET_COL_WIDTH = 22;
 const COMPAT_COL_WIDTH = 15; // "[CC AGY GK CDX]"
-
-export const NUMERIC_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
-  'context-bar',
-  'context-percentage',
-  'context-usable',
-  'context-length',
-  'context-window',
-  'compaction-count',
-  'tokens-input',
-  'tokens-output',
-  'tokens-cached',
-  'tokens-total',
-  'token-speed',
-  'cache-rate',
-  'cache-timer',
-  'cache-io',
-  'cache-misses',
-  'session-cost',
-  'cost-rate',
-  'rate-limit-5h',
-  'rate-limit-weekly',
-  'spend-limit',
-  'model-quota',
-  'quota-timer',
-  'free-memory',
-]);
 
 const WIDGET_NUMBER_STYLE_CYCLE: ReadonlyArray<NumberStyle | undefined> = [
   undefined,
@@ -128,6 +103,7 @@ function formatWidgetOptionsSummary(
     parts.push(`reset:${widget.showReset === false ? 'off' : 'on'}`);
     if (widget.showPace) parts.push('pace');
     if (widget.showForecast) parts.push('forecast');
+    if (widget.showLimitEta) parts.push('eta');
     if (widget.showBar) parts.push('bar');
     if (widget.showTimeCursor) parts.push('cursor');
   }
@@ -245,14 +221,19 @@ function formatWidgetOptionsSummary(
   if (widget.type === 'claude-status' && widget.showHistory) {
     parts.push('48h');
   }
-  if (widget.type === 'session-id' && widget.length && widget.length !== 8) {
-    parts.push(`len:${widget.length}`);
+  if (widget.type === 'session-id') {
+    if (widget.length && widget.length !== 8) parts.push(`len:${widget.length}`);
+    if (widget.hideWhenEmpty) parts.push('hide-empty');
   }
   if (widget.type === 'subagents' && widget.showRoles) {
     parts.push('roles');
   }
-  if (widget.type === 'session-name' && widget.maxLength) {
-    parts.push(`max:${widget.maxLength}`);
+  if (widget.type === 'session-name') {
+    if (widget.maxLength) parts.push(`max:${widget.maxLength}`);
+    if (widget.hideWhenEmpty) parts.push('hide-empty');
+  }
+  if (widget.type === 'agent-state' && widget.hideStates?.length) {
+    parts.push(`hide:${widget.hideStates.length}`);
   }
   if (widget.type === 'account') {
     if (widget.showPlan === false) parts.push('plan:off');
@@ -274,6 +255,10 @@ function formatWidgetOptionsSummary(
     parts.push(widget.command);
     if (widget.preserveColors) parts.push('ansi');
     if (widget.maxWidth) parts.push(`w:${widget.maxWidth}`);
+    if (typeof widget.metadata?.cacheTtlSec === 'number') {
+      parts.push(`ttl:${widget.metadata.cacheTtlSec}s`);
+    }
+    if (widget.metadata?.passStdin === false) parts.push('no-stdin');
   }
   if (widget.type === 'link') {
     if (widget.text) parts.push(`"${widget.text}"`);
@@ -287,6 +272,16 @@ function formatWidgetOptionsSummary(
   }
   if (widget.numberFormat?.style) {
     parts.push(`num:${widget.numberFormat.style}`);
+  }
+  if (
+    widget.maxLength !== undefined &&
+    widget.type !== 'session-name' &&
+    widget.type !== 'vcs-revision'
+  ) {
+    parts.push(`max:${widget.maxLength}`);
+  }
+  if (widget.priority !== undefined) {
+    parts.push(`prio:${widget.priority}`);
   }
   const mergeMode = normalizeMergeMode(widget.merge);
   if (mergeMode !== 'off') parts.push(mergeMode);
