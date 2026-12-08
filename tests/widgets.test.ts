@@ -4293,4 +4293,77 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
     expect(filledId?.dim).toBeUndefined();
     expect(filledId?.meta?.sessionId).toBe('sess-abcdef0123456789');
   });
+
+  it('renders a dimmed 0% reset fallback for rate-limit-5h when weekly quota is active and fiveHour is absent', async () => {
+    const weeklyOnlyClaude = makeCtx({
+      harness: { id: 'claude', displayName: 'Claude' },
+      quotas: {
+        weekly: { label: '7d', usedPercent: 37, resetsAt: NOW + 3 * 86_400_000 },
+      },
+    });
+
+    const reset5h = await evalOne(
+      {
+        id: 'rl-reset',
+        type: 'rate-limit-5h',
+        showReset: true,
+        showPace: true,
+        showForecast: true,
+      },
+      weeklyOnlyClaude,
+    );
+    expect(reset5h?.text).toBe('5h 0%');
+    expect(reset5h?.fg).toBe('muted');
+    expect(reset5h?.dim).toBe(true);
+    expect(reset5h?.meta?.resetFallback).toBe(true);
+
+    const rem5h = await evalOne(
+      { id: 'rl-reset-rem', type: 'rate-limit-5h', mode: 'remaining' },
+      weeklyOnlyClaude,
+    );
+    expect(rem5h?.text).toBe('5h 100% left');
+    expect(rem5h?.fg).toBe('muted');
+    expect(rem5h?.dim).toBe(true);
+
+    const raw5h = await evalOne(
+      { id: 'rl-reset-raw', type: 'rate-limit-5h', rawValue: true },
+      weeklyOnlyClaude,
+    );
+    expect(raw5h?.text).toBe('0%');
+    expect(raw5h?.fg).toBe('muted');
+    expect(raw5h?.dim).toBe(true);
+
+    expect(
+      await evalOne(
+        { id: 'rl-reset-hide', type: 'rate-limit-5h', hideWhenZero: true },
+        weeklyOnlyClaude,
+      ),
+    ).toBeNull();
+
+    // AGY derives model-family label (`gemini-weekly` -> `gemini-5h`)
+    const weeklyOnlyAgy = makeCtx({
+      harness: { id: 'agy', displayName: 'AGY' },
+      quotas: {
+        weekly: { label: 'gemini-weekly', usedPercent: 22, resetsAt: NOW + 3 * 86_400_000 },
+      },
+    });
+    const agy5h = await evalOne({ id: 'rl-agy-reset', type: 'rate-limit-5h' }, weeklyOnlyAgy);
+    expect(agy5h?.text).toBe('gemini-5h 0%');
+    expect(agy5h?.fg).toBe('muted');
+    expect(agy5h?.dim).toBe(true);
+
+    // Grok has rate-limit-5h hidden -> stays null even when weekly is present
+    const weeklyOnlyGrok = makeCtx({
+      harness: { id: 'grok', displayName: 'Grok' },
+      quotas: {
+        weekly: { label: 'plan', usedPercent: 28, resetsAt: NOW + 7 * 86_400_000 },
+      },
+    });
+    expect(await evalOne({ id: 'rl-grok', type: 'rate-limit-5h' }, weeklyOnlyGrok)).toBeNull();
+
+    // Without any quotas (e.g. API key user / cold cache), rate-limit-5h remains null
+    expect(
+      await evalOne({ id: 'rl-none', type: 'rate-limit-5h' }, makeCtx({ quotas: undefined })),
+    ).toBeNull();
+  });
 });

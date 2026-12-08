@@ -332,6 +332,14 @@ function selectModelQuotaBucket(
   return pool[0] ?? null;
 }
 
+function deriveFiveHourFallbackLabel(weekly: QuotaBucket): string {
+  const rawLabel = weekly.label?.trim();
+  if (rawLabel && /-weekly$/i.test(rawLabel)) {
+    return rawLabel.replace(/-weekly$/i, '-5h');
+  }
+  return '5h';
+}
+
 /**
  * Render a rolling quota bucket (`rate-limit-5h` or `rate-limit-weekly`) with optional
  * progress bar, pace indicator, projected end-of-window forecast, limit ETA, and reset countdown.
@@ -343,12 +351,18 @@ function renderQuotaWidget(
   defaultLabel: string,
   defaultWindowSeconds: number,
   defaultPriority: number,
+  options?: { isResetFallback?: boolean },
 ) {
   if (!bucket || !Number.isFinite(bucket.usedPercent)) {
     return null;
   }
 
+  const isResetFallback = options?.isResetFallback === true;
   const used = Math.max(0, bucket.usedPercent);
+  if (widgetConfig.hideWhenZero === true && (isResetFallback || used <= 0)) {
+    return null;
+  }
+
   const remaining =
     bucket.remainingPercent !== undefined && Number.isFinite(bucket.remainingPercent)
       ? Math.max(0, bucket.remainingPercent)
@@ -359,15 +373,17 @@ function renderQuotaWidget(
 
   const warnAt = widgetConfig.warnAt ?? 70;
   const dangerAt = widgetConfig.dangerAt ?? 90;
-  let color = pickThresholdColor(used, warnAt, dangerAt, 'widgets.quota');
+  let color = isResetFallback
+    ? 'muted'
+    : pickThresholdColor(used, warnAt, dangerAt, 'widgets.quota');
 
   const label = bucket.label?.trim() || defaultLabel;
   const showReset = widgetConfig.showReset !== false;
   const countdown = showReset ? formatResetCountdown(bucket.resetsAt, ctx.now) : null;
 
-  const showPace = widgetConfig.showPace === true;
-  const showForecast = widgetConfig.showForecast === true;
-  const showLimitEta = widgetConfig.showLimitEta === true;
+  const showPace = !isResetFallback && widgetConfig.showPace === true;
+  const showForecast = !isResetFallback && widgetConfig.showForecast === true;
+  const showLimitEta = !isResetFallback && widgetConfig.showLimitEta === true;
   const elapsedPct =
     showPace || showForecast || (widgetConfig.showBar && widgetConfig.showTimeCursor === true)
       ? computeElapsedPercent(bucket, defaultWindowSeconds, ctx.now)
@@ -377,7 +393,9 @@ function renderQuotaWidget(
   let forecastStr: string | undefined;
   let limitEtaStr: string | undefined;
   const fiveHourForecast =
-    defaultWindowSeconds === FIVE_HOURS_SECONDS && (showForecast || showLimitEta)
+    !isResetFallback &&
+    defaultWindowSeconds === FIVE_HOURS_SECONDS &&
+    (showForecast || showLimitEta)
       ? getFiveHourForecast(bucket, widgetConfig)
       : undefined;
 
@@ -448,7 +466,13 @@ function renderQuotaWidget(
     text,
     defaultPriority,
     defaultFg: color,
-    meta: { codexColor: 'status-limit', usedPercent: used, resetsAt: bucket.resetsAt },
+    defaultDim: isResetFallback ? true : undefined,
+    meta: {
+      codexColor: 'status-limit',
+      usedPercent: used,
+      resetsAt: bucket.resetsAt,
+      ...(isResetFallback ? { resetFallback: true } : {}),
+    },
   });
 }
 
@@ -474,14 +498,44 @@ export const rateLimit5hWidget: WidgetDefinition = {
     showTimeCursor: false,
   },
   render(widgetConfig, ctx) {
-    return renderQuotaWidget(
-      widgetConfig,
-      ctx,
-      ctx.status.quotas?.fiveHour,
-      '5h',
-      FIVE_HOURS_SECONDS,
-      this.defaultPriority,
-    );
+    const fiveHour = ctx.status.quotas?.fiveHour;
+    if (fiveHour && Number.isFinite(fiveHour.usedPercent)) {
+      return renderQuotaWidget(
+        widgetConfig,
+        ctx,
+        fiveHour,
+        '5h',
+        FIVE_HOURS_SECONDS,
+        this.defaultPriority,
+      );
+    }
+
+    // When a paired weekly quota bucket is active on a 5h-compatible harness (e.g. a brand-new
+    // Claude session opened after the previous 5h window expired while 7d is still active), render
+    // a dimmed 0% reset baseline instead of hiding `rate-limit-5h` completely.
+    const weekly = ctx.status.quotas?.weekly;
+    if (
+      weekly &&
+      Number.isFinite(weekly.usedPercent) &&
+      isHarnessCompatible(this.compat, ctx.status.harness.id)
+    ) {
+      return renderQuotaWidget(
+        widgetConfig,
+        ctx,
+        {
+          label: deriveFiveHourFallbackLabel(weekly),
+          usedPercent: 0,
+          remainingPercent: 100,
+          windowSeconds: FIVE_HOURS_SECONDS,
+        },
+        '5h',
+        FIVE_HOURS_SECONDS,
+        this.defaultPriority,
+        { isResetFallback: true },
+      );
+    }
+
+    return null;
   },
 };
 

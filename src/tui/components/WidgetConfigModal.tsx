@@ -791,6 +791,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.dangerAt ?? 90,
       setValue: (w, val) => ({ ...w, dangerAt: val as number }),
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: false,
+    });
   } else if (widget.type === 'spend-limit') {
     fields.push({
       kind: 'cycle',

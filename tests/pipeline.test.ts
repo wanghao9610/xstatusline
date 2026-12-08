@@ -1691,6 +1691,30 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(partialRes.status.quotas?.fiveHour).toBeUndefined();
     expect(partialRes.status.quotas?.weekly?.usedPercent).toBe(28);
 
+    // 2b. With rate-limit-5h + rate-limit-weekly configured, expired 5h renders dimmed `5h 0%`
+    //     reset baseline alongside hydrated `7d 28%` instead of vanishing completely.
+    const pairQuotaCfg = createDefaultConfig();
+    pairQuotaCfg.lines = [
+      [
+        { id: '1', type: 'account', showEmail: true },
+        { id: '2', type: 'rate-limit-5h', showReset: true },
+        { id: '3', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+    const partialPairRes = await runPipeline(baseTurn0, {
+      harness: 'claude',
+      config: pairQuotaCfg,
+      cacheDir,
+      env: tildeEnv,
+      terminalWidth: 140,
+      now: now + 60_000,
+    });
+    expect(partialPairRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(partialPairRes.status.quotas?.weekly?.usedPercent).toBe(28);
+    expect(partialPairRes.plain).toContain('5h 0%');
+    expect(partialPairRes.plain).toContain('7d 28%');
+    expect(partialPairRes.ansi).toContain('\u001B[2m');
+
     // 3. Malformed `.claude.json` never throws, falls back to unscoped `'default'`, and is NOT read twice
     const malformedDir = path.join(tmpRoot, 'malformed-claude');
     fs.mkdirSync(malformedDir, { recursive: true, mode: 0o700 });
