@@ -260,7 +260,7 @@ xsl uninstall all
 | `tokens-input` | Input Tokens | 输入 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话的非缓存输入） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `tokens-output` | Output Tokens | 输出 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `tokens-cached` | Cached Tokens | Prompt Cache 读写命中 Token 计数（`💾 12.4k`） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-total` | Total Tokens | 输入、输出与缓存汇总总 Token 数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-total` | Total Tokens | 输入、输出与缓存汇总总 Token 数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `hideWhenZero`, `numberFormat`, `rawValue` |
 | `token-speed` | Token Speed | Token 吞吐率（`⚡ 48.2 tok/s`，支持 API 耗时 / Transcript 滚动窗口 / Codex MCP 增量） | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-rate` | Cache Hit Rate | 精确按各宿主语义计算的 Prompt Cache 命中率（`🔥 93% (4m)` / `🧊 74%`） | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt Cache 温/冷状态与剩余 TTL（兼容数字及 `"5m"`/`"1h"` 与 Transcript 锚点降级） | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `showTtl`, `fallbackTtl`, `hideWhenZero` |

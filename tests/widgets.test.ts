@@ -344,7 +344,17 @@ describe('Core Widgets', () => {
     expect((await evalOne({ id: 't1', type: 'tokens-input' }, ctx))?.text).toBe('in 12.4k');
     expect((await evalOne({ id: 't2', type: 'tokens-output' }, ctx))?.text).toBe('out 3.3k');
     expect((await evalOne({ id: 't3', type: 'tokens-cached' }, ctx))?.text).toBe('💾 45.1k');
-    expect((await evalOne({ id: 't4', type: 'tokens-total' }, ctx))?.text).toBe('🔢 60.8k');
+    expect((await evalOne({ id: 't4', type: 'tokens-total' }, ctx))?.text).toBe('tot 60.8k');
+    expect((await evalOne({ id: 't4i', type: 'tokens-total', showIcon: true }, ctx))?.text).toBe(
+      '🔢 tot 60.8k',
+    );
+    expect((await evalOne({ id: 't4g', type: 'tokens-total', glyph: 'Σ' }, ctx))?.text).toBe(
+      'Σ tot 60.8k',
+    );
+    const textIconCtx: WidgetContext = { ...ctx, icons: getIconSet('text') };
+    expect(
+      (await evalOne({ id: 't4t', type: 'tokens-total', showIcon: true }, textIconCtx))?.text,
+    ).toBe('tot 60.8k');
 
     const summedCtx = makeCtx({ tokens: { input: 500, output: 250 } });
     expect(
@@ -409,7 +419,16 @@ describe('Core Widgets', () => {
     ).toBe('🔥 xhigh');
     expect((await evalOne({ id: 's6', type: 'vim-mode' }, ctx))?.text).toBe('NORMAL');
     expect((await evalOne({ id: 's7', type: 'fast-mode' }, ctx))?.text).toBe('⚡ FAST');
-    expect((await evalOne({ id: 's8', type: 'version' }, ctx))?.text).toBe('🔖 v2.1.334');
+    const verSeg = await evalOne({ id: 's8', type: 'version' }, ctx);
+    expect(verSeg?.text).toBe('🔖 v2.1.334');
+    expect(verSeg?.fg).toBe(ctx.theme.harnessBadges.claude.bg);
+    for (const hid of ['claude', 'agy', 'grok', 'codex', 'generic'] as const) {
+      const hCtx = makeCtx({ harness: { id: hid, displayName: hid, version: '1.2.3' } });
+      const seg = await evalOne({ id: `ver-${hid}`, type: 'version' }, hCtx);
+      expect(seg?.fg).toBe(hCtx.theme.harnessBadges[hid].bg);
+      expect(seg?.meta?.codexColor).toBe('accent');
+    }
+    expect((await evalOne({ id: 's8-fg', type: 'version', fg: 'muted' }, ctx))?.fg).toBe('muted');
     expect((await evalOne({ id: 's9', type: 'account' }, ctx))?.text).toBe('👤 Max Pro');
     expect((await evalOne({ id: 's10', type: 'account', showEmail: true }, ctx))?.text).toBe(
       '👤 Max Pro · dev@example.com',
@@ -1365,7 +1384,7 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
     expect((await evalOne({ id: 'ti', type: 'tokens-input' }, turn0Claude))?.text).toBe('in 0');
     expect((await evalOne({ id: 'to', type: 'tokens-output' }, turn0Claude))?.text).toBe('out 0');
     expect((await evalOne({ id: 'tc', type: 'tokens-cached' }, turn0Claude))?.text).toBe('💾 0');
-    expect((await evalOne({ id: 'tt', type: 'tokens-total' }, turn0Claude))?.text).toBe('🔢 0');
+    expect((await evalOne({ id: 'tt', type: 'tokens-total' }, turn0Claude))?.text).toBe('tot 0');
     expect(
       await evalOne({ id: 'tih', type: 'tokens-input', hideWhenZero: true }, turn0Claude),
     ).toBeNull();
@@ -4269,7 +4288,8 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       populatedCtx,
     );
     expect(filledId?.text).toBe('🆔 sess-abc');
-    expect(filledId?.fg).toBe('muted');
+    expect(filledId?.fg).toBe('widgets.session');
+    expect(filledId?.fg).toBe(filledName?.fg);
     expect(filledId?.dim).toBeUndefined();
     expect(filledId?.meta?.sessionId).toBe('sess-abcdef0123456789');
   });

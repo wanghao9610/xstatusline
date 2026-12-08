@@ -298,8 +298,10 @@ export const tokensTotalWidget: WidgetDefinition = {
 
     const formatted = formatTokens(total, widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
-    const glyph = resolveWidgetGlyph(widgetConfig, ctx.icons.tokens);
-    const text = raw ? formatted : withIcon(glyph, formatted);
+    const defaultIcon =
+      widgetConfig.showIcon === true && ctx.icons.style !== 'text' ? ctx.icons.tokens : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? formatted : withIcon(glyph, `tot ${formatted}`);
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,

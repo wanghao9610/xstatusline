@@ -170,6 +170,7 @@ export function resolveDefaultWidgetThemeColor(
     case 'api-duration':
     case 'turn-count':
     case 'session-name':
+    case 'session-id':
     case 'artifacts':
     case 'free-memory':
       return { fg: theme.widgets.session };
@@ -208,9 +209,12 @@ export function resolveDefaultWidgetThemeColor(
       return { fg: theme.warn };
     case 'vim-mode':
       return { fg: theme.widgets.vimNormal };
-    case 'version':
+    case 'version': {
+      const badgeKey = scope === 'global' ? 'claude' : scope;
+      const badge = theme.harnessBadges[badgeKey];
+      return { fg: badge.bg };
+    }
     case 'account':
-    case 'session-id':
     case 'terminal-width':
       return { fg: theme.muted };
     case 'separator':

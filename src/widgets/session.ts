@@ -316,7 +316,7 @@ export const sessionIdWidget: WidgetDefinition = {
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: 'muted',
+      defaultFg: isEmpty ? 'muted' : 'widgets.session',
       defaultDim: isEmpty ? true : undefined,
       meta: { codexColor: 'status-metadata', ...(rawId ? { sessionId: rawId } : {}) },
     });
@@ -972,6 +972,8 @@ export const versionWidget: WidgetDefinition = {
     if (!ver) {
       return null;
     }
+    const id = ctx.status.harness.id;
+    const badge = ctx.theme.harnessBadges[id] ?? ctx.theme.harnessBadges.generic;
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const normalized = ver.startsWith('v') ? ver : `v${ver}`;
     const defaultIcon = ctx.icons.version && ctx.icons.version !== 'v' ? ctx.icons.version : '';
@@ -980,8 +982,8 @@ export const versionWidget: WidgetDefinition = {
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: 'muted',
-      meta: { codexColor: 'status-metadata' },
+      defaultFg: badge.bg,
+      meta: { codexColor: 'accent' },
     });
   },
 };
