@@ -615,6 +615,12 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
+### v0.4.0
+
+- **Accurate Session Token Totals with Subagents (Claude, AGY, Codex)**: `tokens-input` is now cache-inclusive (non-cached + cache read + cache write) so `in + out = tot`; Claude subagent transcripts (`<session>/subagents/agent-*.jsonl`), AGY child conversations (recursive, from `.system_generated/subagents/`), and Codex child threads (guardian reviews and multi-agent workers linked by `parent_thread_id`, forked history excluded) are now added to `tokens-input` / `tokens-output` / `tokens-total`. Grok already counted both and is unchanged.
+- **AGY Context-Scoped Payload Detection**: AGY 1.5.x `total_input_tokens` is recognized as the live context, so token totals come from full-session transcripts and `context-length` uses AGY's own context size (matching its percentage).
+- **Dimmed `rate-limit-5h` Reset Baseline**: On weekly-only quota payloads `rate-limit-5h` shows a muted `0%` baseline instead of disappearing, with a new `hideWhenZero` option.
+
 ### v0.3.2
 
 - **Complete TUI Widget Options & Aligned Host Refresh UX**: Exposed every remaining widget-specific option across 15 widgets plus universal `numberFormat`, `maxLength`, `priority`, and `excludeFromAutoAlign` controls in `WidgetConfigModal`; aligned Claude/Grok refresh presets (`1s`/`2s`/`5s`/`10s`/`30s`/`60s`), auto-configured 5s refresh on `install claude`/`install grok`, added read-only AGY/Codex Host Parameters, and linked `HarnessOverridesMenu` (`P`) directly to Host Parameters.

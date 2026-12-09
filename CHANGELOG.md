@@ -4,7 +4,11 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- **Dimmed `rate-limit-5h` Reset Baseline on Weekly-Only Quotas**: When a 5h-compatible harness reports only an active weekly bucket (for example a new Claude session opened after the previous 5h window expired), `rate-limit-5h` now renders a muted, dimmed `0%` baseline (label derived from the weekly label, pace/forecast/ETA suppressed) instead of disappearing. A new `hideWhenZero` option (also in `WidgetConfigModal`) hides the widget at 0% or on this fallback.
 
 ### Fixed
 

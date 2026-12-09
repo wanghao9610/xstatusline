@@ -615,6 +615,12 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
+### v0.4.0
+
+- **会话 Token 统计修正并计入子代理（Claude、AGY、Codex）**：`tokens-input` 改为包含缓存（非缓存 + 缓存读取 + 缓存写入），保证 `in + out = tot`；Claude 子代理 transcript（`<session>/subagents/agent-*.jsonl`）、AGY 子对话（递归读取 `.system_generated/subagents/`）与 Codex 子线程（通过 `parent_thread_id` 关联的 guardian 审核与多代理线程，排除 fork 继承的历史）现已计入 `tokens-input` / `tokens-output` / `tokens-total`。Grok 原本已正确统计，无需改动。
+- **AGY 上下文口径识别**：识别 AGY 1.5.x 的 `total_input_tokens` 实为当前上下文大小，Token 总量改用全会话 transcript 汇总，`context-length` 改用 AGY 自身的上下文大小（与其百分比一致）。
+- **`rate-limit-5h` 暗色重置基线**：仅有周额度数据时，`rate-limit-5h` 显示暗色 `0%` 基线而不再消失，并新增 `hideWhenZero` 选项。
+
 ### v0.3.2
 
 - **全量 TUI 组件自定义选项与宿主刷新体验对齐**：在 `WidgetConfigModal` 补齐全部 15 个组件的剩余专属选项及通用 `numberFormat`、`maxLength`、`priority`、`excludeFromAutoAlign` 配置项；统一 Claude/Grok 刷新频率预设（`1s`/`2s`/`5s`/`10s`/`30s`/`60s`），`install claude`/`install grok` 按需自动启用 5s 刷新，补全 AGY/Codex 只读宿主参数页，并支持在 `HarnessOverridesMenu` 按 `P` 直达宿主参数。
