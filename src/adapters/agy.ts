@@ -332,6 +332,17 @@ export function parseAgyPayload(
 
   // Context window & current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
   const maxTokens = asPosNumber(cwRaw?.context_window_size) ?? asPosNumber(cwRaw?.max_tokens);
+  // AGY 1.5.x reports `total_input_tokens` as the live context size (it equals
+  // `used_percentage × context_window_size` on every refresh), not a session sum, while
+  // `total_output_tokens` is the cumulative main-conversation output.
+  const totalInputTokens = asNonNegNumber(cwRaw?.total_input_tokens);
+  const payloadUsedPercent = asNumber(cwRaw?.used_percentage);
+  const totalInputIsContext =
+    totalInputTokens !== undefined &&
+    maxTokens !== undefined &&
+    payloadUsedPercent !== undefined &&
+    Math.abs((payloadUsedPercent / 100) * maxTokens - totalInputTokens) <=
+      (Number.isInteger(payloadUsedPercent) ? maxTokens * 0.005 + 1 : 2);
   const currentPromptDetails =
     currentUsageRaw && isRecord(currentUsageRaw.prompt_tokens_details)
       ? currentUsageRaw.prompt_tokens_details
@@ -377,7 +388,9 @@ export function parseAgyPayload(
       : (turnInput ?? 0) + (turnCachedWrite ?? 0) + (turnCachedRead ?? 0);
   }
   const explicitContextTokens =
-    asNonNegNumber(cwRaw?.used_tokens) ?? asNonNegNumber(cwRaw?.context_tokens);
+    asNonNegNumber(cwRaw?.used_tokens) ??
+    asNonNegNumber(cwRaw?.context_tokens) ??
+    (totalInputIsContext ? totalInputTokens : undefined);
   const hasPositiveExplicitContext =
     explicitContextTokens !== undefined && explicitContextTokens > 0;
   const usedTokens = hasPositiveExplicitContext
@@ -400,8 +413,9 @@ export function parseAgyPayload(
       (derivedTurnUsedTokens !== undefined || explicitContextTokens === 0),
   });
 
-  // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage)
-  const totalInputTokens = asNonNegNumber(cwRaw?.total_input_tokens);
+  // Token counters + current-turn breakdown (cacheRead/cacheWrite are turn-scoped from current_usage).
+  // Context-scoped `total_input_tokens` is tagged so `enrichTranscript` swaps in full-session
+  // transcript sums (main + subagent conversations) when token widgets are shown.
   const tokensInput = totalInputTokens ?? turnInput;
   const tokensOutput = asNonNegNumber(cwRaw?.total_output_tokens) ?? turnOutput;
   const cachedRead = turnCachedRead;
@@ -431,8 +445,10 @@ export function parseAgyPayload(
 
   setTokenCacheSemantics(tokens, {
     cacheScope: 'turn',
-    inputIncludesCache: totalInputTokens === undefined ? turnInputIncludesCache : false,
+    inputIncludesCache:
+      totalInputTokens === undefined ? turnInputIncludesCache : totalInputIsContext,
     turnInputIncludesCache,
+    ...(totalInputIsContext ? { totalsScope: 'context' as const } : {}),
   });
 
   // Prompt cache hit ratio (additive by default for AGY `current_usage`, inclusive if Gemini/OpenAI schema)

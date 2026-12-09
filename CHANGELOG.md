@@ -4,6 +4,16 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Claude `tokens-input` showing only a few hundred tokens for long sessions**: The Claude Code 2.1.x full-session input sum counted only Anthropic's non-cached `input_tokens` (about 1–10 per cached API call), so `in 100 · out 77k · tot 4.74M` didn't add up. `tokens-input` now reports cache-inclusive session input (non-cached + cache read + cache write), matching Claude Code's own cache-inclusive `total_input_tokens`, so `in + out = tot`. The main-session `tokens-total` value itself is unchanged.
+- **Claude session token totals missing subagent usage**: Claude Code 2.x writes each subagent (Explore, general-purpose, web-fetch, …) to `<session-id>/subagents/agent-*.jsonl` instead of the main transcript, so their tokens were never counted. `tokens-input` / `tokens-output` / `tokens-total` now add every subagent transcript's deduped usage via the same incrementally cached full-session scan (per-file `maxSessionScanBytes` cap, up to 512 files). Main-session cache volumes (`tokens-cached`, `cache-io`, `cache-rate`) and `token-speed` remain main-transcript only. The session-scan cache schema moves to v4, so existing caches are rebuilt once.
+- **AGY token totals showing the live context as session input**: AGY 1.5.x reports `context_window.total_input_tokens` as the current context size (it equals `used_percentage × context_window_size` on every refresh) and `total_output_tokens` as main-conversation output only. The adapter now tags such payloads as context-scoped, so `tokens-input` / `tokens-output` / `tokens-total` use cache-inclusive full-session transcript sums plus every child conversation listed under `brain/<id>/.system_generated/subagents/` (recursively, killed children included), and `context-length` uses AGY's own context size so it agrees with the native percentage.
+- **Codex token totals missing child threads**: Guardian approval reviews and multi-agent workers run as separate rollouts linked by `session_meta.parent_thread_id`, and `thread.usage.total` covers only the parent. When token widgets are shown, descendant threads' own usage (forked children's inherited history excluded via `subagent_history_start_ordinal`) is added to `tokens-input` / `tokens-output` / `tokens-total`, with rollout parent links and per-child usage cached incrementally. Cache volumes stay the parent's own.
+- Grok needs no change: its session ledger (`session_input_tokens`) is already cache-inclusive and records subagent turns.
+
 ## [0.3.2] - 2026-12-07
 
 ### Added

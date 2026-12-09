@@ -3052,10 +3052,10 @@ describe('Claude context-scoped totals token speed', () => {
       needSessionTokens: true,
       now: t0 + TURNS * 60_000,
     });
-    // input = 10 x 5 non-cached, output = 10 x 400 (deduped per message.id),
-    // total = input + output + 10 x (50k cache read + 500 cache write)
+    // input = 10 x (5 non-cached + 50k cache read + 500 cache write), cache-inclusive;
+    // output = 10 x 400 (deduped per message.id); total = input + output
     expect(enriched.tokens).toMatchObject({
-      input: 50,
+      input: 505_050,
       output: 4_000,
       total: 509_050,
       // Turn-scoped fields (cache-rate / cache-io turn scope) are untouched.
@@ -3066,8 +3066,9 @@ describe('Claude context-scoped totals token speed', () => {
     });
     expect(getTokenCacheSemantics(enriched.tokens)).toMatchObject({
       totalsScope: 'session',
-      inputIncludesCache: false,
+      inputIncludesCache: true,
     });
+    expect(enriched.tokens!.input! + enriched.tokens!.output!).toBe(enriched.tokens!.total);
   });
 
   it('uses the incremental full-session scan for large transcripts when replacing totals', async () => {
@@ -3083,7 +3084,80 @@ describe('Claude context-scoped totals token speed', () => {
       cacheDir,
       now: t0 + TURNS * 60_000,
     });
-    expect(enriched.tokens).toMatchObject({ input: 50, output: 4_000, total: 509_050 });
+    expect(enriched.tokens).toMatchObject({ input: 505_050, output: 4_000, total: 509_050 });
+  });
+
+  // Claude Code 2.x subagent transcript: sidechain records, one assistant message split across
+  // two lines sharing `message.id` (deduped), plus a cached follow-up call.
+  function writeSubagent(transcriptPath: string, agentId: string, calls: number): string {
+    const subagentsDir = path.join(
+      path.dirname(transcriptPath),
+      path.basename(transcriptPath, '.jsonl'),
+      'subagents',
+    );
+    fs.mkdirSync(subagentsDir, { recursive: true });
+    const records: unknown[] = [
+      { type: 'user', isSidechain: true, agentId, message: { role: 'user', content: 'task' } },
+    ];
+    for (let i = 0; i < calls; i += 1) {
+      const usage = {
+        input_tokens: 3,
+        cache_read_input_tokens: 10_000,
+        cache_creation_input_tokens: 2_000,
+        output_tokens: 300,
+      };
+      for (const block of ['thinking', 'text']) {
+        records.push({
+          type: 'assistant',
+          isSidechain: true,
+          agentId,
+          timestamp: new Date(t0 + i * 1_000).toISOString(),
+          message: {
+            id: `${agentId}-msg-${i}`,
+            role: 'assistant',
+            content: [{ type: block }],
+            usage,
+          },
+        });
+      }
+    }
+    const filePath = path.join(subagentsDir, `agent-${agentId}.jsonl`);
+    writeJsonl(filePath, records);
+    fs.writeFileSync(path.join(subagentsDir, `agent-${agentId}.meta.json`), '{"agentType":"x"}');
+    return filePath;
+  }
+
+  it('adds subagent transcript usage to session token totals', async () => {
+    const dir = createTempDir('xsl-claude-ctx-tokens-subagents-');
+    const cacheDir = createTempDir('xsl-claude-ctx-tokens-subagents-cache-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    writeClaudeSession(transcriptPath);
+    writeSubagent(transcriptPath, 'a1', 2);
+    const agentB = writeSubagent(transcriptPath, 'b2', 1);
+
+    const opts = { needSessionTokens: true, cacheDir, now: t0 + TURNS * 60_000 };
+    const enriched = await enrichTranscript(parseContextScoped(transcriptPath), opts);
+    // main: 505_050 in / 4_000 out; subagents: 3 calls x (12_003 in, 300 out)
+    expect(enriched.tokens).toMatchObject({ input: 541_059, output: 4_900, total: 545_959 });
+    // Main-session cache volumes and turn fields stay main-only.
+    expect(enriched.tokens).toMatchObject({ turnInput: 5, turnCachedRead: 50_000 });
+
+    // Incremental: a growing subagent transcript is picked up on the next render.
+    fs.appendFileSync(
+      agentB,
+      `${JSON.stringify({
+        type: 'assistant',
+        isSidechain: true,
+        message: {
+          id: 'b2-msg-9',
+          role: 'assistant',
+          usage: { input_tokens: 1, cache_read_input_tokens: 999, output_tokens: 100 },
+        },
+      })}\n`,
+    );
+    const again = await enrichTranscript(parseContextScoped(transcriptPath), opts);
+    expect(again.tokens).toMatchObject({ input: 542_059, output: 5_000, total: 547_059 });
+    expect(again.tokens!.input! + again.tokens!.output!).toBe(again.tokens!.total);
   });
 
   it('keeps adapter totals when only the transcript tail can be read', async () => {

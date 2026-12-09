@@ -74,6 +74,7 @@ const SESSION_SCAN_END_FINGERPRINT_BYTES = 1024;
 const SESSION_SCAN_MAX_RECENT_KEYS = 256;
 const SESSION_SCAN_CACHE_NAMESPACE = 'transcript-session-cache';
 const SESSION_SCAN_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SUBAGENT_SCAN_MAX_FILES = 512;
 const TOKEN_LOWER_NEEDLE = Buffer.from('token');
 const TOKEN_UPPER_NEEDLE = Buffer.from('Token');
 const COMPACT_LOWER_NEEDLE = Buffer.from('compact');
@@ -512,7 +513,7 @@ interface SerializedKeyedUsage {
 }
 
 interface FullSessionScanCacheEntry {
-  version: 3;
+  version: 4;
   harnessId: string;
   ino?: number;
   mtimeMs?: number;
@@ -529,6 +530,8 @@ interface FullSessionScanCacheEntry {
   sawMainCacheTokens: boolean;
   sumInput: number;
   sumOutput: number;
+  /** Cache-inclusive input (non-cached + cache read + cache write) across ALL records, deduped. */
+  allCacheTotalInput: number;
   mainCacheTotalInput: number;
   mainSumCacheRead: number;
   mainSumCacheWrite: number;
@@ -558,6 +561,8 @@ interface FullSessionScanAccumulator extends ExtractedSessionTitles {
   sawMainCacheTokens: boolean;
   sumInput: number;
   sumOutput: number;
+  /** Cache-inclusive input (non-cached + cache read + cache write) across ALL records, deduped. */
+  allCacheTotalInput: number;
   mainCacheTotalInput: number;
   mainSumCacheRead: number;
   mainSumCacheWrite: number;
@@ -684,6 +689,7 @@ function createEmptyFullSessionAccumulator(): FullSessionScanAccumulator {
     sawMainCacheTokens: false,
     sumInput: 0,
     sumOutput: 0,
+    allCacheTotalInput: 0,
     mainCacheTotalInput: 0,
     mainSumCacheRead: 0,
     mainSumCacheWrite: 0,
@@ -697,6 +703,7 @@ function createEmptyFullSessionAccumulator(): FullSessionScanAccumulator {
 function applyAllUsageToAccumulator(
   state: FullSessionScanAccumulator,
   usage: ExtractedUsage,
+  harnessId: string,
 ): void {
   state.sawUsage = true;
   if (usage.dedupKey) {
@@ -704,14 +711,17 @@ function applyAllUsageToAccumulator(
     if (prev) {
       state.sumInput -= prev.inputTokens ?? 0;
       state.sumOutput -= prev.outputTokens ?? 0;
+      state.allCacheTotalInput -= computeUsageStepInputTokens(prev, harnessId);
       const merged = mergeExtractedUsage(prev, usage);
       state.sumInput += merged.inputTokens ?? 0;
       state.sumOutput += merged.outputTokens ?? 0;
+      state.allCacheTotalInput += computeUsageStepInputTokens(merged, harnessId);
       state.recentAllKeys.delete(usage.dedupKey);
       state.recentAllKeys.set(usage.dedupKey, merged);
     } else {
       state.sumInput += usage.inputTokens ?? 0;
       state.sumOutput += usage.outputTokens ?? 0;
+      state.allCacheTotalInput += computeUsageStepInputTokens(usage, harnessId);
       state.recentAllKeys.set(usage.dedupKey, usage);
       if (state.recentAllKeys.size > SESSION_SCAN_MAX_RECENT_KEYS) {
         const oldest = state.recentAllKeys.keys().next().value;
@@ -723,6 +733,7 @@ function applyAllUsageToAccumulator(
   } else {
     state.sumInput += usage.inputTokens ?? 0;
     state.sumOutput += usage.outputTokens ?? 0;
+    state.allCacheTotalInput += computeUsageStepInputTokens(usage, harnessId);
   }
 }
 
@@ -839,7 +850,7 @@ function processFullSessionLine(
   } else {
     state.sawPerStepUsage = true;
   }
-  applyAllUsageToAccumulator(state, usage);
+  applyAllUsageToAccumulator(state, usage, harnessId);
   if (!isSidechain) {
     const merged = applyMainUsageToAccumulator(state, usage, harnessId);
     if (!isSummaryRecord) {
@@ -898,9 +909,9 @@ async function hashFileSlice(
 }
 
 /**
- * Attempt to resume an incremental v3 full-session transcript scan from the on-disk cache.
+ * Attempt to resume an incremental v4 full-session transcript scan from the on-disk cache.
  *
- * Validates cache schema version (`3`), `harnessId`, integer byte bounds (`0 < offset <= stat.size`),
+ * Validates cache schema version (`4`), `harnessId`, integer byte bounds (`0 < offset <= stat.size`),
  * file inode (`ino`), same-size `mtimeMs` stability (`<= 0.5ms`), accumulator/dedup-map integrity,
  * and 3-region SHA-256 content hashes (`head`, `mid`, and `end` slices within `[0, offset)`).
  * Returns `null` on any mismatch so truncated, rotated, or rewritten transcripts trigger a full rescan.
@@ -918,7 +929,7 @@ async function tryResumeFullSessionCache(
     SESSION_SCAN_CACHE_TTL_MS,
     cacheOpts,
   );
-  if (!cached || typeof cached !== 'object' || cached.version !== 3) {
+  if (!cached || typeof cached !== 'object' || cached.version !== 4) {
     return null;
   }
   if (
@@ -962,6 +973,7 @@ async function tryResumeFullSessionCache(
   }
   const sumInput = asNonNegNumber(cached.sumInput);
   const sumOutput = asNonNegNumber(cached.sumOutput);
+  const allCacheTotalInput = asNonNegNumber(cached.allCacheTotalInput);
   const mainCacheTotalInput = asNonNegNumber(cached.mainCacheTotalInput);
   const mainSumCacheRead = asNonNegNumber(cached.mainSumCacheRead);
   const mainSumCacheWrite = asNonNegNumber(cached.mainSumCacheWrite);
@@ -970,6 +982,7 @@ async function tryResumeFullSessionCache(
   if (
     sumInput === undefined ||
     sumOutput === undefined ||
+    allCacheTotalInput === undefined ||
     mainCacheTotalInput === undefined ||
     mainSumCacheRead === undefined ||
     mainSumCacheWrite === undefined ||
@@ -1009,6 +1022,7 @@ async function tryResumeFullSessionCache(
       sawMainCacheTokens: cached.sawMainCacheTokens,
       sumInput,
       sumOutput,
+      allCacheTotalInput,
       mainCacheTotalInput,
       mainSumCacheRead,
       mainSumCacheWrite,
@@ -1108,7 +1122,7 @@ async function scanFullSessionCache(
       ]);
       if (headHash && midHash && endHash) {
         const entry: FullSessionScanCacheEntry = {
-          version: 3,
+          version: 4,
           harnessId,
           ...(stat.ino > 0 ? { ino: stat.ino } : {}),
           ...(Number.isFinite(stat.mtimeMs) ? { mtimeMs: stat.mtimeMs } : {}),
@@ -1125,6 +1139,7 @@ async function scanFullSessionCache(
           sawMainCacheTokens: state.sawMainCacheTokens,
           sumInput: state.sumInput,
           sumOutput: state.sumOutput,
+          allCacheTotalInput: state.allCacheTotalInput,
           mainCacheTotalInput: state.mainCacheTotalInput,
           mainSumCacheRead: state.mainSumCacheRead,
           mainSumCacheWrite: state.mainSumCacheWrite,
@@ -1165,6 +1180,137 @@ async function scanFullSessionCache(
   } catch {
     return null;
   }
+}
+
+interface SubagentUsageTotals {
+  /** Cache-inclusive input (non-cached + cache read + cache write), deduped per `message.id`. */
+  input: number;
+  output: number;
+}
+
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const AGY_SUBAGENT_MAX_DEPTH = 4;
+
+/**
+ * Claude Code 2.x writes each subagent (Explore, general-purpose, web-fetch, …) to
+ * `<session-id>/subagents/agent-*.jsonl` next to the main `<session-id>.jsonl` instead of inlining
+ * sidechain records.
+ */
+async function listClaudeSubagentTranscripts(mainTranscriptPath: string): Promise<string[]> {
+  if (!mainTranscriptPath.endsWith('.jsonl')) {
+    return [];
+  }
+  const subagentsDir = path.join(
+    path.dirname(mainTranscriptPath),
+    path.basename(mainTranscriptPath, '.jsonl'),
+    'subagents',
+  );
+  try {
+    const entries = await fs.readdir(subagentsDir, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map((entry) => path.join(subagentsDir, entry.name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * AGY records each child conversation as `<brain>/<parent>/.system_generated/subagents/<child>.json`
+ * (`conversationId`), and the child keeps its own `<brain>/<child>/.system_generated/logs/`
+ * transcript. Children can spawn their own subagents, so walk the tree (cycle-safe, bounded depth),
+ * counting finished and killed children alike since they already spent the tokens.
+ */
+async function listAgySubagentTranscripts(mainTranscriptPath: string): Promise<string[]> {
+  const logsDir = path.dirname(mainTranscriptPath);
+  const systemDir = path.dirname(logsDir);
+  const conversationDir = path.dirname(systemDir);
+  if (path.basename(logsDir) !== 'logs' || path.basename(systemDir) !== '.system_generated') {
+    return [];
+  }
+  const brainRoot = path.dirname(conversationDir);
+  const transcriptName = path.basename(mainTranscriptPath);
+  const rootId = path.basename(conversationDir);
+  const visited = new Set<string>([rootId]);
+  const files: string[] = [];
+  let frontier = [rootId];
+  for (let depth = 0; depth < AGY_SUBAGENT_MAX_DEPTH && frontier.length > 0; depth += 1) {
+    const next: string[] = [];
+    for (const conversationId of frontier) {
+      const metaDir = path.join(brainRoot, conversationId, '.system_generated', 'subagents');
+      let names: string[];
+      try {
+        names = (await fs.readdir(metaDir)).filter((name) => name.endsWith('.json')).sort();
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        let childId = path.basename(name, '.json');
+        try {
+          const meta: unknown = JSON.parse(await fs.readFile(path.join(metaDir, name), 'utf8'));
+          childId = (isRecord(meta) ? asString(meta.conversationId) : undefined) ?? childId;
+        } catch {
+          // Fall back to the metadata file name, which is the child conversation id.
+        }
+        if (!SAFE_CONVERSATION_ID_RE.test(childId) || visited.has(childId)) {
+          continue;
+        }
+        visited.add(childId);
+        next.push(childId);
+        files.push(path.join(brainRoot, childId, '.system_generated', 'logs', transcriptName));
+      }
+    }
+    frontier = next;
+  }
+  return files;
+}
+
+/**
+ * Sum token usage of subagent transcripts that the host keeps outside the main transcript
+ * (Claude Code `subagents/agent-*.jsonl`, AGY child conversations). Each file reuses the
+ * incrementally cached full-session scan; files over `maxBytes` or that fail to scan are skipped.
+ */
+async function scanSubagentUsage(
+  mainTranscriptPath: string,
+  harnessId: string,
+  options: { cacheDir?: string; now: number; maxBytes: number },
+): Promise<SubagentUsageTotals | undefined> {
+  const files = (
+    harnessId === 'claude'
+      ? await listClaudeSubagentTranscripts(mainTranscriptPath)
+      : harnessId === 'agy'
+        ? await listAgySubagentTranscripts(mainTranscriptPath)
+        : []
+  ).slice(0, SUBAGENT_SCAN_MAX_FILES);
+
+  let input = 0;
+  let output = 0;
+  let sawUsage = false;
+  for (const filePath of files) {
+    let handle: fs.FileHandle | undefined;
+    try {
+      handle = await fs.open(filePath, 'r');
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size <= 0 || stat.size > options.maxBytes) {
+        continue;
+      }
+      const totals = await scanFullSessionCache(handle, filePath, stat, harnessId, {
+        cacheDir: options.cacheDir,
+        now: options.now,
+      });
+      if (totals?.sawUsage) {
+        sawUsage = true;
+        input += totals.allCacheTotalInput;
+        output += totals.sumOutput;
+      }
+    } catch {
+      // Missing or unreadable subagent transcript: skip it.
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+  return sawUsage ? { input, output } : undefined;
 }
 
 interface SpeedSample {
@@ -1450,7 +1596,7 @@ function needsTranscriptEnrichment(
  * missing payload fields or active widgets.
  *
  * Short-circuits via `needsTranscriptEnrichment`, reads a bounded head peek and tail slice
- * (plus an incremental v3-cached full-session scan when exact session cache totals or TTL
+ * (plus an incremental v4-cached full-session scan when exact session cache totals or TTL
  * anchors are requested), and fills missing session duration, exact context tokens, turn and
  * compaction counts, token throughput (full-session or rolling window), and prompt cache
  * totals without clobbering authoritative native host values. Never throws.
@@ -2157,6 +2303,17 @@ export async function enrichTranscript(
 
     // Context-scoped totals are only replaced by full-session sums (tail-only sums would undercount).
     const replaceContextTotals = wantSessionTokens && isFullSessionCacheScan;
+    // Claude Code / AGY subagents write their own transcripts; fold them into the session totals.
+    const subagentUsage =
+      replaceContextTotals &&
+      sawUsage &&
+      (status.harness.id === 'claude' || status.harness.id === 'agy')
+        ? await scanSubagentUsage(resolvedPath, status.harness.id, {
+            cacheDir: options?.cacheDir,
+            now: explicitNow ?? Date.now(),
+            maxBytes: maxSessionScanBytes,
+          })
+        : undefined;
 
     let nextTokens = status.tokens;
     if (sawUsage) {
@@ -2167,7 +2324,9 @@ export async function enrichTranscript(
       const fillMissingCacheFromTranscript =
         !hadExistingCache && sawMainCacheTokens && (isFullSessionCacheScan || inputFromTranscript);
       const input = replaceContextTotals ? sumInput : (status.tokens?.input ?? sumInput);
-      const output = replaceContextTotals ? sumOutput : (status.tokens?.output ?? sumOutput);
+      const output = replaceContextTotals
+        ? sumOutput + (subagentUsage?.output ?? 0)
+        : (status.tokens?.output ?? sumOutput);
       const cachedRead = canUpgradeSessionCacheVolumes
         ? mainSumCacheRead
         : hadExistingCache
@@ -2197,15 +2356,20 @@ export async function enrichTranscript(
           ? (cachedRead ?? 0) + (cachedWrite ?? 0)
           : 0;
       const derivedTotal =
-        effectiveInputIncludesCache === true
+        (effectiveInputIncludesCache === true
           ? Math.max(input, cacheSumForTotal) + output
           : inputFromTranscript && mainInclusiveCount > 0 && !allMainInclusive
             ? Math.max(mainCacheTotalInput, input) + output
-            : input + output + cacheSumForTotal;
+            : input + output + cacheSumForTotal) + (subagentUsage?.input ?? 0);
       const total = replaceContextTotals ? derivedTotal : (status.tokens?.total ?? derivedTotal);
+      // Session input reported cache-inclusive (non-cached + cache read + cache write), matching
+      // Claude Code's own cache-inclusive `total_input_tokens` and keeping `in + out === tot`
+      // (subagent transcripts included).
+      // Anthropic `input_tokens` alone is only the uncached remainder (~1-10 per cached call).
+      const sessionInput = replaceContextTotals ? Math.max(0, derivedTotal - output) : input;
       nextTokens = {
         ...status.tokens,
-        input,
+        input: sessionInput,
         output,
         cachedRead,
         cachedWrite,
@@ -2214,9 +2378,11 @@ export async function enrichTranscript(
       setTokenCacheSemantics(nextTokens, {
         ...prevSemantics,
         ...(upgradedCacheVolumes ? { cacheScope: 'session' as const } : {}),
-        ...(inputFromTranscript && mainRecordCount > 0
-          ? { inputIncludesCache: allMainInclusive }
-          : {}),
+        ...(replaceContextTotals
+          ? { inputIncludesCache: true }
+          : inputFromTranscript && mainRecordCount > 0
+            ? { inputIncludesCache: allMainInclusive }
+            : {}),
         ...(upgradedCacheVolumes && mainCacheTotalInput > 0
           ? { sessionCacheTotalInput: mainCacheTotalInput }
           : {}),

@@ -2709,8 +2709,8 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
       terminalWidth: 120,
       now: t0 + 10 * 60_000,
     });
-    expect(res.status.tokens).toMatchObject({ input: 50, output: 4_000, total: 509_050 });
-    expect(res.plain).toContain('in 50');
+    expect(res.status.tokens).toMatchObject({ input: 505_050, output: 4_000, total: 509_050 });
+    expect(res.plain).toContain('in 505k');
     expect(res.plain).toContain('out 4k');
     expect(res.plain).toContain('509k');
     expect(res.plain).not.toContain('50.5k');

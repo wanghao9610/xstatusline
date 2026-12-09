@@ -381,6 +381,10 @@ export function parseCodexPayload(
     cacheScope: hasSessionCache ? 'session' : hasTurnCache ? 'turn' : 'session',
     inputIncludesCache: true,
     ...(hasTurnUsage ? { turnInputIncludesCache: true } : {}),
+    // `thread.usage.total` is the thread's own cumulative usage (child threads excluded).
+    ...(totalBucket.input !== undefined || totalBucket.output !== undefined
+      ? { totalsScope: 'session' as const }
+      : {}),
   });
 
   // Prompt cache hit ratio: Codex `total_input_tokens`/`input_tokens` are INCLUSIVE of cache_read + cache_write + other_input_tokens

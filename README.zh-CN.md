@@ -257,10 +257,10 @@ xsl uninstall all
 | `context-window` | Context Window Size | 模型最大上下文窗口容量（如 `200k`、`1M`；支持环境变量覆盖与 `[1m]` 推断） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `numberFormat`, `rawValue` |
 | `exceeds-200k` | >200k Alert | 上下文超过 200k Token 时的高可见度告警徽标 | 🟢 | 🟢 | ⚫ | ⚫ | `style`: `badge` \| `text`, `rawValue` |
 | `compaction-count` | Compaction Counter | 基于 Transcript `compact_boundary` 解析的压缩次数、触发类型与回收 Token 数 | 🔵 | 🔵 | 🔵 | ⚫ | `metric`: `count` \| `auto` \| `manual` \| `unknown` \| `reclaimed`, `showTriggers` (`false`), `showReclaimed` (`false`), `hideWhenZero` (`true`) |
-| `tokens-input` | Input Tokens | 输入 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话的非缓存输入） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-output` | Output Tokens | 输出 Token 计数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-input` | Input Tokens | 会话输入 Token，含缓存（非缓存输入 + 缓存读取 + 缓存写入，满足 `in + out = tot`）并包含 subagent：Claude Code 2.1+ / AGY 汇总主会话与 subagent transcript，Codex 在原生线程总量上加上子线程 rollout，Grok 原生账本已包含 subagent | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-output` | Output Tokens | 会话输出 Token，含 subagent（Claude Code / AGY transcript、Codex 子线程 rollout、Grok 原生账本） | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
 | `tokens-cached` | Cached Tokens | Prompt Cache 读写命中 Token 计数（`💾 12.4k`） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-total` | Total Tokens | 输入、输出与缓存汇总总 Token 数（Claude Code 2.1+：从 transcript 汇总整个会话） | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-total` | Total Tokens | 会话总 Token（含缓存的输入 + 输出），含 subagent | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `hideWhenZero`, `numberFormat`, `rawValue` |
 | `token-speed` | Token Speed | Token 吞吐率（`⚡ 48.2 tok/s`，支持 API 耗时 / Transcript 滚动窗口 / Codex MCP 增量） | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-rate` | Cache Hit Rate | 精确按各宿主语义计算的 Prompt Cache 命中率（`🔥 93% (4m)` / `🧊 74%`） | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt Cache 温/冷状态与剩余 TTL（兼容数字及 `"5m"`/`"1h"` 与 Transcript 锚点降级） | 🟢 | ⚫ | ⚫ | ⚫ | `showRecacheCost` (`false`), `showTtl`, `fallbackTtl`, `hideWhenZero` |

@@ -16,6 +16,7 @@ import {
   readClaudeLocalGlobalConfig,
 } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
+import { enrichCodexSubagentTokens } from '../enrichers/codex-subagents.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import {
   enrichGrokSessionClock,
@@ -480,6 +481,14 @@ export async function runPipeline(
         ...(trVal.speed ? { speed: trVal.speed } : {}),
         contextWindow: trVal.contextWindow,
       };
+    }
+
+    if (needSessionTokens && status.harness.id === 'codex') {
+      status = await enrichCodexSubagentTokens(status, {
+        now,
+        ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+        ...(options?.env ? { env: options.env } : {}),
+      });
     }
 
     if (activeWidgets.has('session-name') && !status.session.name) {
