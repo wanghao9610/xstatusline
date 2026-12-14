@@ -1,0 +1,384 @@
+/* ==========================================================================
+   Global Base, Telemetry Backdrop & Shared Primitives
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  position: relative;
+  overflow-x: clip;
+  transition:
+    background-color 240ms var(--ease-optical),
+    color 240ms var(--ease-optical);
+}
+
+/* Masked 24px optical telemetry dot-grid backdrop */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  pointer-events: none;
+  background-image: radial-gradient(var(--dot-grid-color) 1px, transparent 1px);
+  background-size: 24px 24px;
+  -webkit-mask-image: radial-gradient(
+    ellipse 86% 64% at 50% 18%,
+    rgba(0, 0, 0, 0.9) 0%,
+    rgba(0, 0, 0, 0.36) 58%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    ellipse 86% 64% at 50% 18%,
+    rgba(0, 0, 0, 0.9) 0%,
+    rgba(0, 0, 0, 0.36) 58%,
+    transparent 100%
+  );
+}
+
+/* Subtle top optical horizon wash */
+body::after {
+  content: '';
+  position: fixed;
+  top: -160px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(1240px, 100vw);
+  height: 440px;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 70% 55% at 50% 30%,
+    rgba(56, 189, 248, 0.085) 0%,
+    rgba(129, 140, 248, 0.055) 42%,
+    rgba(217, 119, 242, 0.025) 70%,
+    transparent 100%
+  );
+}
+
+[data-theme='light'] body::after {
+  background: radial-gradient(
+    ellipse 70% 55% at 50% 30%,
+    rgba(2, 132, 199, 0.065) 0%,
+    rgba(79, 70, 229, 0.04) 46%,
+    transparent 100%
+  );
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+figure,
+ul,
+ol,
+pre {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+img,
+svg {
+  display: block;
+}
+
+::selection {
+  background: rgba(56, 189, 248, 0.28);
+  color: var(--text-primary);
+}
+
+/* Accessible focus outlines */
+:focus-visible {
+  outline: 2px solid var(--accent-aurora-1);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Skip to main content link */
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 200;
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-chassis);
+  border: 1px solid var(--accent-aurora-1);
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 500;
+  box-shadow: var(--shadow-card);
+  transition: top 160ms var(--ease-optical);
+}
+
+.skip-link:focus {
+  top: 14px;
+}
+
+/* ==========================================================================
+   Shared Layout & Section Primitives (Used by hero-ui & sections-ui)
+   ========================================================================== */
+
+.container {
+  width: 100%;
+  max-width: var(--container-max);
+  margin: 0 auto;
+  padding-inline: 24px;
+}
+
+.section {
+  position: relative;
+  padding-block: 88px;
+  scroll-margin-top: 72px;
+}
+
+.section + .section::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(calc(100% - 48px), var(--container-max));
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--border-subtle) 15%,
+    var(--border-default) 50%,
+    var(--border-subtle) 85%,
+    transparent 100%
+  );
+}
+
+.section-header {
+  margin-bottom: 36px;
+}
+
+.section-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+  color: var(--accent-aurora-1);
+  margin-bottom: 12px;
+}
+
+.section-eyebrow::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--accent-aurora-1), var(--accent-aurora-3));
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.55);
+  flex-shrink: 0;
+}
+
+.section-title {
+  font-family: var(--font-display);
+  font-size: clamp(1.68rem, 3vw, 2.35rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  color: var(--text-primary);
+  margin-bottom: 12px;
+}
+
+.section-desc {
+  font-size: 0.98rem;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  max-width: 66ch;
+}
+
+/* --- Typography Utility --- */
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Tactile Card Surface --- */
+.card {
+  background: var(--bg-chassis);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--highlight-top), var(--shadow-card);
+  transition:
+    border-color 200ms var(--ease-optical),
+    background-color 200ms var(--ease-optical),
+    transform 200ms var(--ease-optical);
+}
+
+/* --- Button Primitives --- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: var(--radius-md);
+  font-size: 0.84rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  border: 1px solid var(--border-default);
+  background: var(--bg-interactive);
+  color: var(--text-primary);
+  box-shadow: var(--highlight-top);
+  transition:
+    background-color 160ms var(--ease-optical),
+    border-color 160ms var(--ease-optical),
+    color 160ms var(--ease-optical),
+    transform 120ms var(--ease-optical),
+    box-shadow 180ms var(--ease-optical);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, var(--accent-aurora-1) 0%, var(--accent-aurora-2) 100%);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #060a12;
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    0 6px 20px -6px rgba(56, 189, 248, 0.5);
+}
+
+[data-theme='light'] .btn-primary {
+  color: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    0 8px 20px -6px rgba(2, 132, 199, 0.42);
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  border-color: rgba(255, 255, 255, 0.26);
+  background: linear-gradient(135deg, var(--accent-aurora-1) 0%, var(--accent-aurora-2) 100%);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg-interactive);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+/* --- Hardware Keycap Badge --- */
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--kbd-bg);
+  box-shadow: var(--kbd-shadow);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-secondary);
+  vertical-align: middle;
+}
+
+/* --- Responsive Breakpoints --- */
+@media (max-width: 1119px) {
+  .section {
+    padding-block: 72px;
+  }
+}
+
+@media (max-width: 767px) {
+  .container {
+    padding-inline: 16px;
+  }
+
+  .section {
+    padding-block: 56px;
+  }
+
+  .section-header {
+    margin-bottom: 26px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

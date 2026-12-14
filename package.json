@@ -8,7 +8,7 @@
     "type": "git",
     "url": "git+https://github.com/wanghao9610/xstatusline.git"
   },
-  "homepage": "https://github.com/wanghao9610/xstatusline#readme",
+  "homepage": "https://wanghao9610.github.io/xstatusline/",
   "bugs": {
     "url": "https://github.com/wanghao9610/xstatusline/issues"
   },
@@ -53,6 +53,10 @@
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:watch": "vitest",
+    "site:dev": "pnpm --dir site dev",
+    "site:build": "pnpm --dir site build",
+    "site:preview": "pnpm --dir site preview",
+    "site:typecheck": "pnpm --dir site typecheck",
     "prepack": "pnpm build",
     "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm build && pnpm test:unit"
   },

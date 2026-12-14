@@ -1,0 +1,146 @@
+/* ==========================================================================
+   Obsidian Telemetry — Precision Optical Design System Tokens
+   Shared contract consumed by hero-ui and sections-ui across Dark & Light.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- Core Obsidian Surfaces --- */
+  --bg-canvas: #070a11;
+  --bg-chassis: #0d121d;
+  --bg-elevated: #131a29;
+  --bg-interactive: #192235;
+  --bg-hover: #212d45;
+  --bg-code: #0a0e18;
+
+  /* --- Optical Hairline Borders & Elevation --- */
+  --border-subtle: rgba(148, 163, 184, 0.1);
+  --border-default: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.26);
+  --shadow-chassis:
+    0 32px 84px -26px rgba(0, 0, 0, 0.82),
+    0 8px 24px -10px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(148, 163, 184, 0.11);
+  --shadow-card: 0 14px 36px -18px rgba(0, 0, 0, 0.6);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+
+  /* --- Typography Ink Hierarchy --- */
+  --text-primary: #edf2f9;
+  --text-secondary: #98a8be;
+  --text-muted: #71839c;
+
+  /* --- Global Scope: Aurora Prism --- */
+  --accent-aurora-1: #38bdf8;
+  --accent-aurora-2: #818cf8;
+  --accent-aurora-3: #d977f2;
+  --accent-aurora-4: #f472b6;
+
+  /* --- Harness Override Scope: Solar Amber --- */
+  --accent-amber-1: #fde68a;
+  --accent-amber-2: #fbbf24;
+  --accent-amber-3: #fb923c;
+
+  /* --- Semantic Telemetry States --- */
+  --accent-success: #34d399;
+  --accent-warn: #fbbf24;
+  --accent-danger: #fb7185;
+
+  /* --- Harness Signature Hues --- */
+  --harness-claude: #f4a261;
+  --harness-agy: #6bd5ee;
+  --harness-grok: #cbd5e1;
+  --harness-codex: #6ee7a8;
+
+  /* --- Typography Families --- */
+  --font-display:
+    'Space Grotesk', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', system-ui, -apple-system,
+    sans-serif;
+  --font-sans:
+    'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', system-ui, -apple-system,
+    sans-serif;
+  --font-mono:
+    'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
+
+  /* --- Radii & Layout Scale --- */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --container-max: 1180px;
+
+  /* --- Motion & Surface Glass Helpers --- */
+  --ease-optical: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-scope: 380ms;
+  --glass-nav: rgba(7, 10, 17, 0.78);
+  --dot-grid-color: rgba(148, 163, 184, 0.13);
+  --kbd-bg: #151e30;
+  --kbd-shadow: 0 1px 0 rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --aurora-soft-bg: rgba(56, 189, 248, 0.1);
+  --aurora-soft-border: rgba(56, 189, 248, 0.28);
+  --amber-soft-bg: rgba(251, 191, 36, 0.11);
+  --amber-soft-border: rgba(251, 191, 36, 0.32);
+}
+
+/* ==========================================================================
+   Studio Alabaster Light Mode — Crisp Swiss Paper + Dark Terminal Specimen
+   ========================================================================== */
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f6fa;
+  --bg-chassis: #ffffff;
+  --bg-elevated: #f8fafd;
+  --bg-interactive: #edf1f7;
+  --bg-hover: #e2e8f2;
+  --bg-code: #ebeef5;
+
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-default: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.22);
+  --shadow-chassis:
+    0 26px 68px -22px rgba(15, 23, 42, 0.16),
+    0 6px 18px -6px rgba(15, 23, 42, 0.07),
+    0 0 0 1px rgba(15, 23, 42, 0.08);
+  --shadow-card: 0 10px 28px -14px rgba(15, 23, 42, 0.1);
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  /* Calibrated deeper prism stops matching banner-light.svg for crisp contrast on paper */
+  --accent-aurora-1: #0284c7;
+  --accent-aurora-2: #4f46e5;
+  --accent-aurora-3: #9333ea;
+  --accent-aurora-4: #db2777;
+
+  --accent-amber-1: #f59e0b;
+  --accent-amber-2: #d97706;
+  --accent-amber-3: #ea580c;
+
+  --accent-success: #059669;
+  --accent-warn: #d97706;
+  --accent-danger: #e11d48;
+
+  --harness-claude: #d97736;
+  --harness-agy: #0284c7;
+  --harness-grok: #475569;
+  --harness-codex: #059669;
+
+  --glass-nav: rgba(244, 246, 250, 0.84);
+  --dot-grid-color: rgba(15, 23, 42, 0.09);
+  --kbd-bg: #ffffff;
+  --kbd-shadow: 0 1px 0 rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --aurora-soft-bg: rgba(2, 132, 199, 0.08);
+  --aurora-soft-border: rgba(2, 132, 199, 0.24);
+  --amber-soft-bg: rgba(217, 119, 6, 0.09);
+  --amber-soft-border: rgba(217, 119, 6, 0.28);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-scope: 0ms;
+  }
+}

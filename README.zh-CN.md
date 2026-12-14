@@ -18,6 +18,7 @@
 </p>
 
 <p>
+  <a href="https://wanghao9610.github.io/xstatusline/"><img src="https://img.shields.io/badge/Website-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C%E5%8F%B0-22d3ee?style=flat-square&logo=githubpages&logoColor=white&labelColor=1e293b" alt="在线体验台 / Website" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
   <a href="#支持的宿主-cli"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="支持的宿主 CLI" /></a>
@@ -26,6 +27,7 @@
 </p>
 
 <p>
+  <a href="https://wanghao9610.github.io/xstatusline/"><strong>在线体验台</strong></a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#支持的宿主-cli">支持的宿主</a> ·
   <a href="#快速上手">快速上手</a> ·

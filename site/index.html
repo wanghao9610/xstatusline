@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>xstatusline (xsl) — Cross-CLI Multi-Harness Statusline &amp; Live Playground</title>
+    <meta
+      name="description"
+      content="One unified statusline engine &amp; interactive live playground for Claude Code, Antigravity CLI (agy), Grok CLI, and Codex CLI. 75 widgets, 11 WCAG-AA themes, 15 OKLab gradients, <50ms hot path. 面向 Claude Code、Antigravity (agy)、Grok CLI 与 Codex CLI 的跨 CLI 多宿主状态栏引擎。"
+    />
+    <meta name="theme-color" content="#070a11" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://wanghao9610.github.io/xstatusline/" />
+    <meta
+      property="og:title"
+      content="xstatusline (xsl) — Cross-CLI Multi-Harness Statusline &amp; Live Playground"
+    />
+    <meta
+      property="og:description"
+      content="Configure once, render natively across Claude Code, Antigravity (agy), Grok CLI &amp; Codex CLI. 75 widgets, 11 WCAG-AA themes, 15 OKLab gradients, and real xsl1: share codes."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="xstatusline (xsl) — Cross-CLI Multi-Harness Statusline"
+    />
+    <meta
+      name="twitter:description"
+      content="75 widgets, 11 WCAG-AA themes, 15 OKLab gradients, 4+ coding agent harnesses, live browser playground."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23a5f3fc'/%3E%3Cstop offset='50%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23818cf8'/%3E%3C/linearGradient%3E%3Cfilter id='b' x='-30%25' y='-30%25' width='160%25' height='160%25'%3E%3CfeGaussianBlur stdDeviation='2' result='s'/%3E%3CfeMerge%3E%3CfeMergeNode in='s'/%3E%3CfeMergeNode in='SourceGraphic'/%3E%3C/feMerge%3E%3C/filter%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='%23070a11'/%3E%3Crect x='1' y='1' width='62' height='62' rx='13' fill='none' stroke='%2338bdf8' stroke-opacity='0.28'/%3E%3Cg fill='url(%23g)' filter='url(%23b)'%3E%3Crect x='12' y='12' width='8' height='8' rx='1.5'/%3E%3Crect x='44' y='12' width='8' height='8' rx='1.5'/%3E%3Crect x='20' y='20' width='8' height='8' rx='1.5'/%3E%3Crect x='36' y='20' width='8' height='8' rx='1.5'/%3E%3Crect x='28' y='28' width='8' height='8' rx='1.5'/%3E%3Crect x='20' y='36' width='8' height='8' rx='1.5'/%3E%3Crect x='36' y='36' width='8' height='8' rx='1.5'/%3E%3Crect x='12' y='44' width='8' height='8' rx='1.5'/%3E%3Crect x='44' y='44' width='8' height='8' rx='1.5'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        if (typeof globalThis.process === 'undefined') {
+          globalThis.process = {
+            env: {},
+            platform: 'darwin',
+            pid: 1,
+            ppid: 0,
+            cwd: function () {
+              return '/Users/dev/projects/xstatusline';
+            },
+            stdout: {},
+            stderr: {},
+          };
+        }
+        try {
+          var savedTheme = localStorage.getItem('xsl-theme');
+          var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.style.colorScheme = theme;
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', theme === 'light' ? '#f4f6fa' : '#070a11');
+          }
+        } catch (_e) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+        try {
+          var savedLocale = localStorage.getItem('xsl-locale');
+          var locale =
+            savedLocale === 'en' || savedLocale === 'zh-CN'
+              ? savedLocale
+              : typeof navigator !== 'undefined' &&
+                  navigator.language &&
+                  navigator.language.toLowerCase().indexOf('zh') === 0
+                ? 'zh-CN'
+                : 'en';
+          document.documentElement.lang = locale;
+          document.documentElement.dataset.locale = locale;
+        } catch (_e) {
+          document.documentElement.lang = 'en';
+          document.documentElement.dataset.locale = 'en';
+        }
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

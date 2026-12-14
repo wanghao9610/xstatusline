@@ -18,6 +18,7 @@
 </p>
 
 <p>
+  <a href="https://wanghao9610.github.io/xstatusline/"><img src="https://img.shields.io/badge/Website-Live%20Playground-22d3ee?style=flat-square&logo=githubpages&logoColor=white&labelColor=1e293b" alt="Website & Live Playground" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20-38bdf8?style=flat-square&logo=node.js&logoColor=white&labelColor=1e293b" alt="Node.js >=20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.x-818cf8?style=flat-square&logo=typescript&logoColor=white&labelColor=1e293b" alt="TypeScript 5.x" /></a>
   <a href="#supported-harnesses"><img src="https://img.shields.io/badge/Harnesses-Claude%20%7C%20AGY%20%7C%20Grok%20%7C%20Codex-a78bfa?style=flat-square&labelColor=1e293b" alt="Supported Harnesses" /></a>
@@ -26,6 +27,7 @@
 </p>
 
 <p>
+  <a href="https://wanghao9610.github.io/xstatusline/"><strong>Live Playground</strong></a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#supported-harnesses">Harnesses</a> ·
   <a href="#quick-start">Quick Start</a> ·
