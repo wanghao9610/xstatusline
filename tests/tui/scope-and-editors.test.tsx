@@ -27,7 +27,11 @@ import {
 import { createInitialTuiState, tuiReducer } from '../../src/tui/state/store.js';
 import { getLayoutTokens } from '../../src/tui/style/layout.js';
 
-const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 25): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 describe('TUI Layout Tokens, Store & Scope Helpers', () => {
   it('switches between comfortable (>=26 rows) and compact (<26 rows) spacing tokens', () => {

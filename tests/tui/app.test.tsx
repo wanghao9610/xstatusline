@@ -11,7 +11,11 @@ import { InstallMenu } from '../../src/tui/components/InstallMenu.js';
 import { InputLockProvider } from '../../src/tui/hooks/useSafeInput.js';
 import type { ToastMessage } from '../../src/tui/state/store.js';
 
-const tick = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 40): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 const tempDirs: string[] = [];
 

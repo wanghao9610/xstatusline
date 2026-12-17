@@ -21,7 +21,11 @@ import { TransferMenu, type TransferImportMeta } from '../../src/tui/components/
 import { InputLockProvider } from '../../src/tui/hooks/useSafeInput.js';
 import type { ToastMessage } from '../../src/tui/state/store.js';
 
-const tick = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 50): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 const tempDirs: string[] = [];
 

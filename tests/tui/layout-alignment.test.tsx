@@ -54,7 +54,11 @@ import {
   resolveHeroRows,
 } from '../../src/tui/style/layout.js';
 
-const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 60): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 async function waitForFrame(
   getFrame: () => string | undefined,

@@ -2,7 +2,7 @@ import React, {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -86,10 +86,14 @@ export function useInputLock(): InputLockContextValue {
 /**
  * Acquire a ref-counted global input lock for the lifetime of an active text/search/hex/confirm
  * modal so global hotkeys (`Tab`, `v`, `w`, `1-4`) do not intercept typed characters.
+ *
+ * Uses `useLayoutEffect` so lock acquisition and release settle synchronously during commit
+ * before Ink's passive `useInput` effects run — preventing a 2-hop passive-effect gap where
+ * closing a modal could drop immediate follow-up keystrokes or opening a modal could leak keys.
  */
 export function useAcquireInputLock(active: boolean): void {
   const { acquireLock, releaseLock } = useInputLock();
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) {
       return undefined;
     }

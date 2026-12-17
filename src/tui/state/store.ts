@@ -225,6 +225,9 @@ export function tuiReducer(state: TuiState, action: TuiAction): TuiState {
     }
 
     case 'SET_INPUT_LOCKED': {
+      if (state.inputLocked === action.locked) {
+        return state;
+      }
       return {
         ...state,
         inputLocked: action.locked,

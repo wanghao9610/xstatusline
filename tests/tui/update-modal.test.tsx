@@ -13,7 +13,11 @@ import { InputLockProvider } from '../../src/tui/hooks/useSafeInput.js';
 import { getLayoutTokens } from '../../src/tui/style/layout.js';
 import type { UpdateCheckResult, UpdateExecutionResult } from '../../src/update/updater.js';
 
-const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 60): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 const MOCK_CHECK_AVAILABLE: UpdateCheckResult = {
   currentVersion: '0.1.0',

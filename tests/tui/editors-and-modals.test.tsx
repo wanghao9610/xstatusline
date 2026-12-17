@@ -47,7 +47,11 @@ import {
 import { useTerminalSize } from '../../src/tui/hooks/useTerminalSize.js';
 import { configsEqual } from '../../src/tui/state/store.js';
 
-const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+const tick = async (ms = 30): Promise<void> => {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 const EMPTY_KEY = {
   upArrow: false,
@@ -153,6 +157,89 @@ describe('TUI Hooks, State Equality & Input Utilities', () => {
     stdin.write('v');
     await tick();
     expect(globalSpy).not.toHaveBeenCalled();
+
+    unmount();
+  });
+
+  it('transitions input lock synchronously on modal open/close so follow-up keys are never dropped after a single passive flush', async () => {
+    const parentSpy = vi.fn();
+    const globalSpy = vi.fn();
+
+    function GlobalWatcher() {
+      useSafeInput((input) => {
+        globalSpy(input);
+      });
+      return null;
+    }
+
+    function LockingModal({ onClose }: { onClose: () => void }) {
+      useAcquireInputLock(true);
+      useSafeInput(
+        (_input, key) => {
+          if (key.return) {
+            onClose();
+          }
+        },
+        { isActive: true, allowWhenLocked: true },
+      );
+      return <Text>modal</Text>;
+    }
+
+    function EditorScreen() {
+      const [modalOpen, setModalOpen] = useState(false);
+
+      // Simulate a >5ms render (above React Scheduler's 5ms yield threshold) when returning to list mode
+      if (!modalOpen) {
+        const end = Date.now() + 8;
+        while (Date.now() < end) {
+          // intentional spin
+        }
+      }
+
+      useSafeInput(
+        (input) => {
+          if (input === 'a') {
+            setModalOpen(true);
+            return;
+          }
+          parentSpy(input);
+        },
+        { isActive: !modalOpen },
+      );
+
+      if (modalOpen) {
+        return <LockingModal onClose={() => setModalOpen(false)} />;
+      }
+      return <Text>list</Text>;
+    }
+
+    function Harness() {
+      const [locked, setLocked] = useState(false);
+      return (
+        <InputLockProvider inputLocked={locked} setInputLocked={setLocked}>
+          <GlobalWatcher />
+          <EditorScreen />
+        </InputLockProvider>
+      );
+    }
+
+    const { stdin, unmount } = render(<Harness />);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    // Open modal -> global hotkeys must be locked within a single setImmediate
+    stdin.write('a');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    globalSpy.mockClear();
+    stdin.write('v');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(globalSpy).not.toHaveBeenCalled();
+
+    // Close modal -> parent useSafeInput must re-attach within a single setImmediate (no 2-hop drop)
+    stdin.write('\r');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    stdin.write('m');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(parentSpy).toHaveBeenCalledWith('m');
 
     unmount();
   });
