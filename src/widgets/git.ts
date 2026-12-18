@@ -143,10 +143,11 @@ export const gitChangesWidget: WidgetDefinition = {
     showCounts: false,
     part: 'all',
     showClean: false,
+    untrackedFiles: 'auto',
   },
   render(widgetConfig, ctx) {
     const vcs = ctx.status.vcs;
-    if (!vcs) {
+    if (!vcs || vcs.statusUnavailable === true) {
       return null;
     }
 

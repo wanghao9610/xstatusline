@@ -1,9 +1,11 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Box, Text } from 'ink';
 import {
+  GIT_UNTRACKED_MODES,
   MERGE_MODES,
   NUMBER_STYLES,
   normalizeMergeMode,
+  type GitUntrackedMode,
   type MergeMode,
   type NumberStyle,
   type WidgetConfig,
@@ -1709,6 +1711,14 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       key: 'showCounts',
       label: 'Show File Counts',
       defaultValue: false,
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'untrackedFiles',
+      label: 'Untracked Files',
+      options: GIT_UNTRACKED_MODES.map((m) => ({ value: m, display: m })),
+      getValue: (w) => w.untrackedFiles ?? 'auto',
+      setValue: (w, val) => ({ ...w, untrackedFiles: val as GitUntrackedMode }),
     });
   } else if (widget.type === 'git-ci-status') {
     fields.push({

@@ -157,6 +157,18 @@ export interface CodexSessionStateInfo {
   turnCount?: number;
 }
 
+export type GitUntrackedMode = 'auto' | 'normal' | 'no';
+
+export interface GitProbeRequirements {
+  head: boolean;
+  status: boolean;
+  diffStat: boolean;
+  remotes: boolean;
+  untracked: GitUntrackedMode;
+}
+
+export type GitExecutionMode = 'oneshot' | 'daemon';
+
 export interface NormalizedStatusContext {
   harness: {
     id: HarnessId;
@@ -275,6 +287,11 @@ export interface NormalizedStatusContext {
     deletions?: number;
     sha?: string;
     conflicts?: number;
+    /**
+     * Set when git status could not be probed and no stale positive cache exists,
+     * so `git-changes` suppresses output instead of falsely displaying clean `✓`.
+     */
+    statusUnavailable?: boolean;
     remoteHost?: string;
     remoteOwner?: string;
     remoteRepo?: string;
@@ -430,6 +447,12 @@ export interface RenderPipelineOptions {
    * `.git/HEAD` fallback immediately while the full git probe finishes in the background.
    */
   gitSoftTimeoutMs?: number;
+  /**
+   * Execution mode for git probing: `'oneshot'` for short-lived CLI render invocations
+   * that abort & SIGKILL past `gitSoftTimeoutMs`, or `'daemon'` for long-lived servers
+   * like Codex MCP that continue warming in-process.
+   */
+  gitExecutionMode?: GitExecutionMode;
   /** Whether `custom-command` widgets may execute shell commands (defaults to `true`). */
   allowCustomCommands?: boolean;
 }

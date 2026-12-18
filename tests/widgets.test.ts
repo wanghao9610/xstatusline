@@ -6,7 +6,12 @@ import { parseClaudePayload } from '../src/adapters/claude.js';
 import { parsePayload } from '../src/adapters/registry.js';
 import { setTokenCacheSemantics } from '../src/adapters/shared.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
-import { WIDGET_TYPES, type LineConfig, type WidgetConfig } from '../src/config/schema.js';
+import {
+  WIDGET_TYPES,
+  WidgetConfigSchema,
+  type LineConfig,
+  type WidgetConfig,
+} from '../src/config/schema.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
 import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
 import { ICON_STYLES, QUICK_EMOJIS, getIconSet, getTheme } from '../src/render/themes.js';
@@ -4365,5 +4370,127 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
     expect(
       await evalOne({ id: 'rl-none', type: 'rate-limit-5h' }, makeCtx({ quotas: undefined })),
     ).toBeNull();
+  });
+
+  it('suppresses git-changes when vcs.statusUnavailable is true while keeping other git widgets intact and validates untrackedFiles schema', async () => {
+    const unavailableCtx = makeCtx({
+      workspace: {
+        cwd: '/Users/dev/repos/mega-monorepo/packages/app',
+        repoRoot: '/Users/dev/repos/mega-monorepo',
+      },
+      vcs: {
+        type: 'git',
+        branch: 'feat/git-resilience',
+        sha: 'abcdef1234567890',
+        worktree: 'wt-resilience',
+        dirty: false,
+        statusUnavailable: true,
+      },
+    });
+
+    // git-changes ALWAYS returns null when statusUnavailable is true, even with showClean: true
+    expect(
+      await evalOne({ id: 'gc-unavail-all', type: 'git-changes', showClean: true }, unavailableCtx),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'gc-unavail-all-explicit', type: 'git-changes', part: 'all', showClean: true },
+        unavailableCtx,
+      ),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'gc-unavail-status', type: 'git-changes', part: 'status', showClean: true },
+        unavailableCtx,
+      ),
+    ).toBeNull();
+    for (const part of [
+      'insertions',
+      'deletions',
+      'staged',
+      'unstaged',
+      'untracked',
+      'conflicts',
+      'ahead-behind',
+    ] as const) {
+      expect(
+        await evalOne(
+          { id: `gc-unavail-${part}`, type: 'git-changes', part, showClean: true },
+          unavailableCtx,
+        ),
+      ).toBeNull();
+    }
+
+    // Even if partial/dirty counters were present, statusUnavailable: true forces null
+    const unavailableWithCountersCtx = makeCtx({
+      vcs: {
+        type: 'git',
+        branch: 'feat/git-resilience',
+        dirty: true,
+        staged: 1,
+        insertions: 10,
+        ahead: 2,
+        statusUnavailable: true,
+      },
+    });
+    expect(
+      await evalOne(
+        { id: 'gc-unavail-dirty-all', type: 'git-changes', showClean: true },
+        unavailableWithCountersCtx,
+      ),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'gc-unavail-dirty-status', type: 'git-changes', part: 'status' },
+        unavailableWithCountersCtx,
+      ),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'gc-unavail-dirty-ins', type: 'git-changes', part: 'insertions' },
+        unavailableWithCountersCtx,
+      ),
+    ).toBeNull();
+
+    // Other git widgets still render normally when statusUnavailable is true
+    expect((await evalOne({ id: 'gb-unavail', type: 'git-branch' }, unavailableCtx))?.text).toBe(
+      '🌿 feat/git-resilience',
+    );
+    expect((await evalOne({ id: 'gs-unavail', type: 'git-sha' }, unavailableCtx))?.text).toBe(
+      '🔖 abcdef1',
+    );
+    expect((await evalOne({ id: 'gw-unavail', type: 'git-worktree' }, unavailableCtx))?.text).toBe(
+      '🌳 wt-resilience',
+    );
+    expect((await evalOne({ id: 'gr-unavail', type: 'git-root-dir' }, unavailableCtx))?.text).toBe(
+      '🏠 mega-monorepo',
+    );
+
+    // git-changes defaultOptions includes untrackedFiles: 'auto'
+    expect(WIDGET_REGISTRY['git-changes'].defaultOptions?.untrackedFiles).toBe('auto');
+
+    // WidgetConfigSchema validates untrackedFiles enum values and rejects invalid strings
+    for (const mode of ['auto', 'normal', 'no'] as const) {
+      const parsed = WidgetConfigSchema.parse({
+        id: `gc-mode-${mode}`,
+        type: 'git-changes',
+        untrackedFiles: mode,
+      });
+      expect(parsed.untrackedFiles).toBe(mode);
+    }
+    expect(
+      WidgetConfigSchema.safeParse({
+        id: 'gc-mode-invalid',
+        type: 'git-changes',
+        untrackedFiles: 'all',
+      }).success,
+    ).toBe(false);
+    expect(
+      WidgetConfigSchema.safeParse({
+        id: 'gc-mode-bad',
+        type: 'git-changes',
+        untrackedFiles: 'invalid',
+      }).success,
+    ).toBe(false);
   });
 });

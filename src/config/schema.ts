@@ -180,6 +180,10 @@ export function resolveUpdateSettings(update?: UpdateSettings): ResolvedUpdateSe
 export const DimModeSchema = z.union([z.boolean(), z.literal('parens')]);
 export type DimMode = z.infer<typeof DimModeSchema>;
 
+export const GIT_UNTRACKED_MODES = ['auto', 'normal', 'no'] as const;
+export const GitUntrackedModeSchema = z.enum(GIT_UNTRACKED_MODES);
+export type GitUntrackedMode = z.infer<typeof GitUntrackedModeSchema>;
+
 export const WidgetConfigSchema = z.looseObject({
   id: z.string().min(1),
   type: WidgetTypeSchema,
@@ -258,6 +262,7 @@ export const WidgetConfigSchema = z.looseObject({
   showHistory: z.boolean().optional(),
   showDate: z.boolean().optional(),
   showClean: z.boolean().optional(),
+  untrackedFiles: GitUntrackedModeSchema.optional(),
   hoursOnly: z.boolean().optional(),
   ownerOnlyIfFork: z.boolean().optional(),
   hideWhenZero: z.boolean().optional(),
