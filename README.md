@@ -293,7 +293,7 @@ Legend: **🟢 Native** (emitted directly by the host CLI) · **🔵 Enriched** 
 | `added-dirs` | Added Directories | Count of extra workspace directories added to a Claude Code session (`+2 dirs`) | 🟢 | ⚫ | ⚫ | ⚫ | `hideWhenZero` (`true`), `showIcon` (`false`) |
 | `git-root-dir` | Repo Root Dir | Git / Jujutsu repository root directory basename with optional clickable editor link | 🔵 | 🔵 | 🟢 | 🔵 | `clickable`: `false` \| `true` \| `file` \| `vscode` \| `cursor` \| `zed`, `showIcon` (`true`) |
 | `git-branch` | Git Branch | Active Git branch, detached HEAD `(sha)`, or Jujutsu bookmarks with optional fish abbreviation & clickable URL | 🔵 | 🟢 | 🟢 | 🔵 | `showIcon` (`true`), `fishStyle` (`false`), `clickable` (`false`) |
-| `git-changes` | Git Changes | Dirty flag `*`, conflicts `!N`, ahead/behind `↑↓`, `+ins -del` diff stats, or single-part split mode (Git & JJ) | 🔵 | 🔵 | 🔵 | 🔵 | `part`: `all` \| `status` \| `insertions` \| `deletions` \| `staged` \| `unstaged` \| `untracked` \| `conflicts` \| `ahead-behind`, `showAheadBehind` (`true`), `showDiffStat` (`true`), `showCounts` (`false`), `showClean` (`false`) |
+| `git-changes` | Git Changes | Dirty flag `*`, conflicts `!N`, ahead/behind `↑↓`, `+ins -del` diff stats, or single-part split mode (Git & JJ) | 🔵 | 🔵 | 🔵 | 🔵 | `part`: `all` \| `status` \| `insertions` \| `deletions` \| `staged` \| `unstaged` \| `untracked` \| `conflicts` \| `ahead-behind`, `showAheadBehind` (`true`), `showDiffStat` (`true`), `showCounts` (`false`), `showClean` (`false`), `untrackedFiles`: `auto` \| `normal` \| `no` (`auto`) |
 | `git-sha` | Git Commit SHA | Short or full commit hash of the active Git HEAD | 🔵 | 🔵 | 🔵 | 🔵 | `length` (`7` \| `full`), `showIcon` (`true`) |
 | `git-worktree` | Git Worktree | Linked git worktree (or JJ workspace) name, mode badge, branch, or original branch | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `name` \| `mode` \| `branch` \| `original-branch`, `fishStyle` (`false`), `rawValue` |
 | `git-remote` | Git Remote | Repository `owner/repo`, `owner`, or `repo` with clickable HTTPS link (`dev/xstatusline`) | 🟢 | 🔵 | 🟢 | 🔵 | `format`: `owner/repo` \| `owner` \| `repo`, `ownerOnlyIfFork` (`false`), `clickable` (`true`), `showIcon` |
@@ -507,6 +507,7 @@ Configuration path resolution order:
 | `DISABLE_AUTO_COMPACT` | Set to `1` / `true` / `yes` / `on` to treat 100% of Claude's context window as usable in `context-usable` (also honors `DISABLE_COMPACT`) |
 | `GROK_HOME` | Custom Grok CLI home directory (`$GROK_HOME/config.toml` & `.usage-cache.json`) |
 | `XSTATUSLINE_NO_NETWORK` | Set to `1` / `true` / `yes` to disable **all** network enrichers and update checks (`grok usage --json`, `claude-status`, `pr-status`/`git-ci-status` `gh`/`glab` lookups, and `xsl update` checks) |
+| `XSTATUSLINE_GIT_MODE` | Control Git probing mode: `auto` (default, adaptive fast-path + slow-repo background refresh), `head-only` (zero subprocesses; direct `.git/HEAD` & `commondir` read only), or `off` (skip Git probing completely) |
 | `XSTATUSLINE_NO_UPDATE_CHECK` | Set to `1` / `true` / `yes` to disable automatic background update checks (also auto-disabled under `CI=1`) |
 | `XSTATUSLINE_UPDATE_REGISTRY` | Custom npm registry URL (`https://` or loopback `http://`) for `xsl update` checks and installs |
 | `XSTATUSLINE_REVIEW_HOSTS` | Comma-separated opt-in allowlist of self-hosted/enterprise GitHub or GitLab hostnames for `pr-status` & `git-ci-status` (e.g. `gitlab.corp.example,github:git.internal`; defaults to exact `github.com` and `gitlab.com` only) |
@@ -616,6 +617,12 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 
 <a id="changelog"></a>
 ## ◈ Changelog
+
+### v0.5.0
+
+- **Git & JJ Subprocess Hardening, Single-Flight Locks & Adaptive Background Refresh**: Replaced `execFile` with detached process-group `SIGKILL` + pipe cleanup (`bounded-spawn.ts`) and cross-process single-flight locks (`proc-lock.ts`, tracking `workerPid` and live/D-state `childPids`) shared across Claude, AGY, Grok, and Codex MCP. One-shot `render` now enforces a 300ms soft budget and automatically transitions slow repos to zero-blocking foreground rendering backed by a single lock-protected detached `__git-refresh` worker.
+- **On-Demand Capability Probing, `-uno` Self-Healing & Exponential Backoff**: Active widgets now drive exact Git probe capabilities (zero subprocesses for branch/sha/worktree/root-dir, direct `.git/config` remote parsing, `probedCapabilities` cache isolation). Added `git-changes.untrackedFiles` (`auto` | `normal` | `no`), replaced the 2s degraded cap with `15s → 300s` exponential backoff (early-breaking on `.git/HEAD` / `.git/index` / `.jj` mtime changes), added `XSTATUSLINE_GIT_MODE=auto|head-only|off`, and suppressed false clean `✓` via `statusUnavailable: true`.
+- **Bilingual Website, Live Playground & TUI Fix**: Shipped the interactive bilingual site/playground (`site/`) and synchronized TUI input lock transitions.
 
 ### v0.4.0
 

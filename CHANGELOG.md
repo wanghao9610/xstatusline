@@ -4,6 +4,27 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-18
+
+### Added
+
+- **Adaptive Single-Flight Git Refresh & Bounded Process-Group Subprocess Primitives**:
+  - Added shared bounded process-group execution (`src/utils/bounded-spawn.ts`) and cross-process single-flight locks (`src/utils/proc-lock.ts`) using `flag: "wx"` + ownership tokens, active lease & `childPids` tracking (with Linux `/proc/<pid>/cmdline` verification), and orphan PID retention so hung or D-state `git`/`jj` processes cannot trigger stampedes or hang the Node event loop.
+  - Added a 300ms foreground soft budget for one-shot `render` invocations: fast repos still return live data in-process with zero extra startup overhead, while slow repos SIGKILL the timed-out process group, record `slowRepo: true` with exponential backoff, flush `.git/HEAD`/stale fallback output, and exit cleanly. Subsequent cache misses on `slowRepo: true` return immediately and spawn a single lock-protected detached hidden worker (`__git-refresh`, 3000ms budget).
+- **On-Demand Git Capability Probing & `untrackedFiles` Control**:
+  - Replaced coarse VCS detection with per-widget `GitProbeRequirements` (`head`, `status`, `diffStat`, `remotes`, `untracked`) and persisted `probedCapabilities` in disk cache so narrower harnesses never poison broader ones.
+  - Zero-subprocess fast path for `git-branch` (non-clickable), `git-sha`, `git-worktree`, `git-root-dir`, and `vcs-revision`, plus direct `.git/config` remote parsing (with fallback to `git remote get-url` for includes/aliases).
+  - Added `untrackedFiles?: "auto" | "normal" | "no"` option on `git-changes` (schema + `WidgetConfigModal`). Under `"auto"`, repos marked `slowRepo: true` skip full untracked scans directly to `--untracked-files=no --ignore-submodules=dirty` and self-heal via a single-flight `--untracked-files=normal` probe after consecutive fast successes and a 10-minute cooldown.
+- **`XSTATUSLINE_GIT_MODE` Escape Hatch & Accurate Degraded UI**:
+  - Added `XSTATUSLINE_GIT_MODE=auto|head-only|off` (`head-only` forces zero-subprocess `.git/HEAD` + `commondir` reads; `off` skips Git probing completely).
+  - Tagged unprobed/cold-timed-out status with `vcs.statusUnavailable: true` so `git-changes` renders `null` instead of falsely displaying a clean `✓` even when `showClean: true`.
+- **Flagship Bilingual Website & Live Playground**: Added the interactive bilingual landing page, live multi-harness playground, preset showcase, and GitHub Pages deployment workflow (`site/`).
+
+### Fixed
+
+- **Git & JJ Timeout Storms & 2s Degraded-Cache Thrashing**: Replaced `promisify(execFile)` (`SIGTERM`-only) in both `git.ts` and `jj.ts` with detached process-group `SIGKILL` + pipe destruction + `.unref()`, removed the 2s degraded TTL cap, and persisted exponential backoff (`15s → 30s → 60s → 120s → 300s`) across both finite TTLs (`max(ttl, backoff)`) and `gitTtlSeconds: 0` (mtime-only), with early backoff break on `.git/HEAD`/`.git/index`/`.jj` mtime changes and clean reset after full success. Codex MCP now shares the same cross-process lock and backoff cache with one-shot harnesses.
+- **TUI Input Lock Synchronization**: Synchronized input lock transitions in the interactive TUI and fixed GitHub Pages workflow permissions.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

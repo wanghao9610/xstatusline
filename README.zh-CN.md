@@ -293,7 +293,7 @@ xsl uninstall all
 | `added-dirs` | Added Directories | Claude Code 会话中额外挂载的工作区目录数（`+2 dirs`） | 🟢 | ⚫ | ⚫ | ⚫ | `hideWhenZero` (`true`), `showIcon` (`false`) |
 | `git-root-dir` | Repo Root Dir | Git / Jujutsu 仓库根目录名，支持可点击编辑器链接 | 🔵 | 🔵 | 🟢 | 🔵 | `clickable`: `false` \| `true` \| `file` \| `vscode` \| `cursor` \| `zed`, `showIcon` (`true`) |
 | `git-branch` | Git Branch | 当前 Git 分支、detached HEAD `(sha)` 或 Jujutsu bookmarks，支持 fish 缩写与直达链接 | 🔵 | 🟢 | 🟢 | 🔵 | `showIcon` (`true`), `fishStyle` (`false`), `clickable` (`false`) |
-| `git-changes` | Git Changes | 脏状态 `*`、合并冲突 `!N`、领先/落后 `↑↓`、`+ins -del` 统计，或单项拆分过滤（兼容 Git & JJ） | 🔵 | 🔵 | 🔵 | 🔵 | `part`: `all` \| `status` \| `insertions` \| `deletions` \| `staged` \| `unstaged` \| `untracked` \| `conflicts` \| `ahead-behind`, `showAheadBehind` (`true`), `showDiffStat` (`true`), `showCounts` (`false`), `showClean` (`false`) |
+| `git-changes` | Git Changes | 脏状态 `*`、合并冲突 `!N`、领先/落后 `↑↓`、`+ins -del` 统计，或单项拆分过滤（兼容 Git & JJ） | 🔵 | 🔵 | 🔵 | 🔵 | `part`: `all` \| `status` \| `insertions` \| `deletions` \| `staged` \| `unstaged` \| `untracked` \| `conflicts` \| `ahead-behind`, `showAheadBehind` (`true`), `showDiffStat` (`true`), `showCounts` (`false`), `showClean` (`false`), `untrackedFiles`: `auto` \| `normal` \| `no` (`auto`) |
 | `git-sha` | Git Commit SHA | 当前 Git HEAD 短哈希或完整提交哈希 | 🔵 | 🔵 | 🔵 | 🔵 | `length`（默认 `7` \| `full`）, `showIcon` (`true`) |
 | `git-worktree` | Git Worktree | 关联 Git Worktree（或 JJ workspace）名称、模式标记、分支或原分支 | 🟢 | 🔵 | 🟢 | 🔵 | `mode`: `name` \| `mode` \| `branch` \| `original-branch`, `fishStyle` (`false`), `rawValue` |
 | `git-remote` | Git Remote | 远程仓库 `owner/repo`、`owner` 或 `repo` 及可点击 HTTPS 链接（`dev/xstatusline`） | 🟢 | 🔵 | 🟢 | 🔵 | `format`: `owner/repo` \| `owner` \| `repo`, `ownerOnlyIfFork` (`false`), `clickable` (`true`), `showIcon` |
@@ -507,6 +507,7 @@ xsl import --from ccstatusline --path ./ccstatusline.json --merge --force
 | `DISABLE_AUTO_COMPACT` | 设为 `1` / `true` / `yes` / `on` 时将 Claude 100% 上下文视为可用（同时兼容 `DISABLE_COMPACT`） |
 | `GROK_HOME` | 自定义 Grok CLI 数据目录（`$GROK_HOME/config.toml` 与 `.usage-cache.json`） |
 | `XSTATUSLINE_NO_NETWORK` | 设为 `1` / `true` / `yes` 以完全禁用**全部**联网增强器与更新检查（`grok usage --json`、`claude-status`、`pr-status`/`git-ci-status` `gh`/`glab` 查询以及 `xsl update` 检查） |
+| `XSTATUSLINE_GIT_MODE` | 控制 Git 探测模式：`auto`（默认，自适应快路径 + 慢仓库后台单飞刷新）、`head-only`（零子进程，仅直读 `.git/HEAD` 与 `commondir`）或 `off`（完全跳过 Git 探测） |
 | `XSTATUSLINE_NO_UPDATE_CHECK` | 设为 `1` / `true` / `yes` 以关闭自动后台更新检查（在 `CI=1` 环境下同样自动跳过） |
 | `XSTATUSLINE_UPDATE_REGISTRY` | 为 `xsl update` 指定自定义 npm Registry 地址（仅允许 `https://` 或本机回环 `http://`） |
 | `XSTATUSLINE_REVIEW_HOSTS` | 逗号分隔的 `pr-status` 与 `git-ci-status` 自托管/企业版 GitHub 或 GitLab 主机白名单（如 `gitlab.corp.example,github:git.internal`；默认仅精确匹配 `github.com` 与 `gitlab.com`） |
@@ -616,6 +617,12 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
+
+### v0.5.0
+
+- **Git 与 JJ 子进程加固、跨进程单飞锁与自适应后台刷新**：以独立进程组 `SIGKILL` + 管道销毁（`bounded-spawn.ts`）和跨进程单飞锁（`proc-lock.ts`，追踪 `workerPid` 与存活/D 状态 `childPids`）替代 `execFile`，并在 Claude、AGY、Grok 与 Codex MCP 间共享。一次渲染热路径默认启用 300ms 软预算，慢仓库自动切换为前台零阻塞降级 + 单个受锁保护的后台 `__git-refresh` 刷新。
+- **按需能力探测、`-uno` 自愈与指数退避**：按活跃组件精细推导 Git 探测能力（仅分支/SHA/worktree/根目录时零子进程、优先直读 `.git/config`、磁盘缓存记录 `probedCapabilities` 防跨宿主误命中）；新增 `git-changes.untrackedFiles`（`auto` | `normal` | `no`），以 `15s → 300s` 指数退避替代 2s 截断（`.git/HEAD`/`.git/index`/`.jj` mtime 变更可提前解除），新增 `XSTATUSLINE_GIT_MODE=auto|head-only|off`，并通过 `statusUnavailable: true` 避免 `showClean: true` 误报绿色 `✓`。
+- **双语官网、在线演练场与 TUI 修复**：上线双语项目官网与实时配置演练场（`site/`），修复 TUI 输入锁切换同步问题。
 
 ### v0.4.0
 
