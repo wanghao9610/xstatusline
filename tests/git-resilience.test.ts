@@ -1386,4 +1386,147 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       }
     },
   );
+
+  it('Scenario 7: double-checks disk cache after acquiring proc-lock across oneshot, blocking, daemon, and jj modes to close TOCTOU races', async () => {
+    const repoDir = initGitRepo('main');
+    const seedCacheDir = createTempDir('xsl-scen7-seed-');
+    const now = 200_000;
+    const requirements = {
+      head: true,
+      status: true,
+      diffStat: false,
+      remotes: false,
+      untracked: 'auto' as const,
+    };
+
+    const seeded = await probeGitStatus(repoDir, {
+      cacheDir: seedCacheDir,
+      cacheTtlSeconds: 60,
+      now,
+      requirements,
+      execGit: async () =>
+        '# branch.oid 1234567890abcdef1234567890abcdef12345678\n# branch.head main\n1 .M N... 100644 100644 100644 1111111 2222222 README.md\n',
+    });
+    expect(seeded?.dirty).toBe(true);
+    expect(seeded?.unstaged).toBe(1);
+
+    const seedJsonFile = fs.readdirSync(seedCacheDir).find((name) => name.endsWith('.json'));
+    expect(seedJsonFile).toBeDefined();
+    const seedJsonRaw = fs.readFileSync(path.join(seedCacheDir, seedJsonFile!), 'utf8');
+
+    const modes: Array<{
+      name: string;
+      extraOpts: Parameters<typeof probeGitStatus>[1];
+    }> = [
+      { name: 'oneshot', extraOpts: { executionMode: 'oneshot', softTimeoutMs: 300 } },
+      { name: 'blocking', extraOpts: {} },
+      { name: 'daemon', extraOpts: { executionMode: 'daemon', softTimeoutMs: 300 } },
+    ];
+
+    for (const mode of modes) {
+      const targetCacheDir = createTempDir(`xsl-scen7-${mode.name}-`);
+      const targetLockPath = getProcLockPath('git', path.resolve(repoDir), {
+        cacheDir: targetCacheDir,
+      });
+      const targetCachePath = path.join(targetCacheDir, seedJsonFile!);
+
+      const realWriteFileSync = fs.writeFileSync.bind(fs);
+      let injected = false;
+      const writeSpy = vi.spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+        const result = realWriteFileSync(...args);
+        if (!injected && String(args[0]) === targetLockPath) {
+          injected = true;
+          // Simulate peer process finishing writeCache + releaseProcLock between our initial
+          // cache miss and acquiring the lock.
+          realWriteFileSync(targetCachePath, seedJsonRaw, { encoding: 'utf8', mode: 0o600 });
+        }
+        return result;
+      });
+
+      const execGitSpy = vi.fn<GitCommandRunner>(async () => {
+        throw new Error(`git must not be spawned in ${mode.name} mode after post-lock cache hit`);
+      });
+
+      try {
+        const res = await probeGitStatus(repoDir, {
+          cacheDir: targetCacheDir,
+          cacheTtlSeconds: 60,
+          now: now + 50,
+          requirements,
+          execGit: execGitSpy,
+          ...mode.extraOpts,
+        });
+        expect(injected).toBe(true);
+        expect(execGitSpy).not.toHaveBeenCalled();
+        expect(res?.branch).toBe('main');
+        expect(res?.dirty).toBe(true);
+        expect(res?.unstaged).toBe(1);
+        expect(fs.existsSync(targetLockPath)).toBe(false);
+      } finally {
+        writeSpy.mockRestore();
+      }
+    }
+
+    // Same TOCTOU double-check guarantee for jj enricher
+    const jjRepoDir = createTempDir('xsl-scen7-jj-repo-');
+    fs.mkdirSync(path.join(jjRepoDir, '.jj', 'repo', 'op_heads', 'heads'), { recursive: true });
+    const jjSeedCacheDir = createTempDir('xsl-scen7-jj-seed-');
+    const jjSeeded = await probeJjStatus(jjRepoDir, {
+      cacheDir: jjSeedCacheDir,
+      cacheTtlSeconds: 60,
+      now,
+      execCommand: async (_cmd, args) => {
+        if (args.includes('log')) {
+          return {
+            ok: true,
+            stdout:
+              'change_id:abcd9999\nbookmarks:feat/double-check\nworkspaces:default@\nempty:true\ndescription:ok\n',
+          };
+        }
+        return { ok: true, stdout: '' };
+      },
+    });
+    expect(jjSeeded?.branch).toBe('feat/double-check');
+
+    const jjSeedJsonFile = fs.readdirSync(jjSeedCacheDir).find((name) => name.endsWith('.json'));
+    expect(jjSeedJsonFile).toBeDefined();
+    const jjSeedJsonRaw = fs.readFileSync(path.join(jjSeedCacheDir, jjSeedJsonFile!), 'utf8');
+
+    const jjTargetCacheDir = createTempDir('xsl-scen7-jj-target-');
+    const jjTargetLockPath = getProcLockPath('jj', path.resolve(jjRepoDir), {
+      cacheDir: jjTargetCacheDir,
+    });
+    const jjTargetCachePath = path.join(jjTargetCacheDir, jjSeedJsonFile!);
+
+    const realWriteFileSync = fs.writeFileSync.bind(fs);
+    let jjInjected = false;
+    const jjWriteSpy = vi.spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+      const result = realWriteFileSync(...args);
+      if (!jjInjected && String(args[0]) === jjTargetLockPath) {
+        jjInjected = true;
+        realWriteFileSync(jjTargetCachePath, jjSeedJsonRaw, { encoding: 'utf8', mode: 0o600 });
+      }
+      return result;
+    });
+
+    const execJjSpy = vi.fn(async () => {
+      throw new Error('jj must not be spawned after post-lock cache hit');
+    });
+
+    try {
+      const jjRes = await probeJjStatus(jjRepoDir, {
+        cacheDir: jjTargetCacheDir,
+        cacheTtlSeconds: 60,
+        now: now + 50,
+        execCommand: execJjSpy,
+      });
+      expect(jjInjected).toBe(true);
+      expect(execJjSpy).not.toHaveBeenCalled();
+      expect(jjRes?.branch).toBe('feat/double-check');
+      expect(jjRes?.jjChangeId).toBe('abcd9999');
+      expect(fs.existsSync(jjTargetLockPath)).toBe(false);
+    } finally {
+      jjWriteSpy.mockRestore();
+    }
+  });
 });

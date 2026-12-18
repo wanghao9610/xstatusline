@@ -2760,95 +2760,136 @@ async function probeGitStatusInternal(
     const softKey = `${resolvedCacheDirForKey}::${cacheKey}`;
 
     const cacheReadTtlMs = Math.max(effectiveTtlMs, STALE_FALLBACK_TTL_MS);
-    const diskEntry = !bypassCache
-      ? readCacheEntry<CachedGitProbe>('git', cacheKey, cacheReadTtlMs, {
-          cacheDir: effectiveCacheDir,
-          now,
-          allowExpired: true,
-        })
-      : null;
-    const cachedVal = diskEntry?.value ?? null;
-    const notBackwardSkewed =
-      diskEntry !== null && now >= diskEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
-    const isEntryFresh =
-      diskEntry !== null &&
-      notBackwardSkewed &&
-      now <= diskEntry.expiresAt &&
-      now - diskEntry.createdAt <= effectiveTtlMs;
-    const prevForSameGitDir =
-      cachedVal &&
-      cachedVal.isRepo === true &&
-      currentFingerprint !== null &&
-      cachedVal.fingerprint?.gitDir === currentFingerprint.gitDir
-        ? cachedVal
-        : null;
+    const evaluateDiskCache = (
+      checkNow: number,
+    ): {
+      hit: { result: GitProbeResult | null; degraded: boolean } | null;
+      cachedVal: CachedGitProbe | null;
+      isEntryFresh: boolean;
+      prevForSameGitDir: CachedGitProbe | null;
+    } => {
+      if (bypassCache) {
+        return { hit: null, cachedVal: null, isEntryFresh: false, prevForSameGitDir: null };
+      }
 
-    if (!bypassCache && cachedVal) {
-      if (!cachedVal.isRepo) {
-        // Self-heal poisoned negative cache entries whenever `.git` actually exists on disk.
-        if (
-          isEntryFresh &&
-          fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
-          currentFingerprint === null
-        ) {
-          return { result: null, degraded: false };
-        }
-      } else {
-        // 1. Fresh cache hit covering all requested capabilities
-        if (
-          cachedVal.backoffUntil === undefined &&
-          isEntryFresh &&
-          fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
-          cachedVal.data !== undefined &&
-          cacheCoversRequirements(cachedVal, requirements)
-        ) {
-          return { result: cachedVal.data, degraded: cachedVal.degraded === true };
-        }
+      const diskEntry = readCacheEntry<CachedGitProbe>('git', cacheKey, cacheReadTtlMs, {
+        cacheDir: effectiveCacheDir,
+        now: checkNow,
+        allowExpired: true,
+      });
+      const cachedVal = diskEntry?.value ?? null;
+      const notBackwardSkewed =
+        diskEntry !== null && checkNow >= diskEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
+      const isEntryFresh =
+        diskEntry !== null &&
+        notBackwardSkewed &&
+        checkNow <= diskEntry.expiresAt &&
+        checkNow - diskEntry.createdAt <= effectiveTtlMs;
+      const prevForSameGitDir =
+        cachedVal &&
+        cachedVal.isRepo === true &&
+        currentFingerprint !== null &&
+        cachedVal.fingerprint?.gitDir === currentFingerprint.gitDir
+          ? cachedVal
+          : null;
 
-        // 2. Active exponential backoff window with unchanged core `.git` mtimes:
-        // return cached/fallback data immediately without spawning git or background workers.
-        const inActiveBackoff =
-          typeof cachedVal.backoffUntil === 'number' &&
-          notBackwardSkewed &&
-          now < cachedVal.backoffUntil;
-        if (inActiveBackoff && coreFingerprintsMatch(cachedVal.fingerprint, currentFingerprint)) {
-          const backoffData =
-            cachedVal.data ??
-            buildZeroSubprocessFallback(
-              cacheKey,
-              softKey,
-              gitLocation,
-              currentFingerprint,
-              bypassCache,
-              effectiveCacheDir,
-              now,
-              requirements,
-            );
+      if (cachedVal) {
+        if (!cachedVal.isRepo) {
+          // Self-heal poisoned negative cache entries whenever `.git` actually exists on disk.
           if (
-            backoffData &&
-            requirements.remotes &&
-            !backoffData.remoteHost &&
-            currentFingerprint
+            isEntryFresh &&
+            fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
+            currentFingerprint === null
           ) {
-            const configRemotes = readGitRemotesFromConfig(
-              currentFingerprint.gitDir,
-              backoffData.branch,
-            );
-            if (configRemotes.readable) {
-              const enriched = { ...backoffData };
-              applyRemoteFields(
-                enriched,
-                configRemotes.parsedRemote,
-                configRemotes.parsedUpstream,
-                configRemotes.isFork,
-              );
-              return { result: enriched, degraded: cachedVal.degraded !== false };
-            }
+            return {
+              hit: { result: null, degraded: false },
+              cachedVal,
+              isEntryFresh,
+              prevForSameGitDir,
+            };
           }
-          return { result: backoffData, degraded: cachedVal.degraded !== false };
+        } else {
+          // 1. Fresh cache hit covering all requested capabilities
+          if (
+            cachedVal.backoffUntil === undefined &&
+            isEntryFresh &&
+            fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
+            cachedVal.data !== undefined &&
+            cacheCoversRequirements(cachedVal, requirements)
+          ) {
+            return {
+              hit: { result: cachedVal.data, degraded: cachedVal.degraded === true },
+              cachedVal,
+              isEntryFresh,
+              prevForSameGitDir,
+            };
+          }
+
+          // 2. Active exponential backoff window with unchanged core `.git` mtimes:
+          // return cached/fallback data immediately without spawning git or background workers.
+          const inActiveBackoff =
+            typeof cachedVal.backoffUntil === 'number' &&
+            notBackwardSkewed &&
+            checkNow < cachedVal.backoffUntil;
+          if (inActiveBackoff && coreFingerprintsMatch(cachedVal.fingerprint, currentFingerprint)) {
+            const backoffData =
+              cachedVal.data ??
+              buildZeroSubprocessFallback(
+                cacheKey,
+                softKey,
+                gitLocation,
+                currentFingerprint,
+                bypassCache,
+                effectiveCacheDir,
+                checkNow,
+                requirements,
+              );
+            if (
+              backoffData &&
+              requirements.remotes &&
+              !backoffData.remoteHost &&
+              currentFingerprint
+            ) {
+              const configRemotes = readGitRemotesFromConfig(
+                currentFingerprint.gitDir,
+                backoffData.branch,
+              );
+              if (configRemotes.readable) {
+                const enriched = { ...backoffData };
+                applyRemoteFields(
+                  enriched,
+                  configRemotes.parsedRemote,
+                  configRemotes.parsedUpstream,
+                  configRemotes.isFork,
+                );
+                return {
+                  hit: { result: enriched, degraded: cachedVal.degraded !== false },
+                  cachedVal,
+                  isEntryFresh,
+                  prevForSameGitDir,
+                };
+              }
+            }
+            return {
+              hit: { result: backoffData, degraded: cachedVal.degraded !== false },
+              cachedVal,
+              isEntryFresh,
+              prevForSameGitDir,
+            };
+          }
         }
       }
+
+      return { hit: null, cachedVal, isEntryFresh, prevForSameGitDir };
+    };
+
+    const initialCacheEval = evaluateDiskCache(now);
+    if (initialCacheEval.hit) {
+      return initialCacheEval.hit;
     }
+    const cachedVal = initialCacheEval.cachedVal;
+    let isEntryFresh = initialCacheEval.isEntryFresh;
+    let prevForSameGitDir = initialCacheEval.prevForSameGitDir;
 
     // 3. Pure zero-subprocess fast path when neither `status` nor `diffStat` is requested.
     if (!requirements.status && !requirements.diffStat) {
@@ -2955,6 +2996,16 @@ async function probeGitStatusInternal(
             expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
           });
           if (preSpawnLock.status === 'acquired') {
+            // Double-check disk cache after acquiring the lock in case a peer refresh worker
+            // just wrote fresh cache/backoff and released the lock before we acquired it.
+            const postLockEval = evaluateDiskCache(getNow());
+            if (postLockEval.hit) {
+              releaseProcLock(preSpawnLock.handle, {
+                expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+                now: getNow(),
+              });
+              return postLockEval.hit;
+            }
             const refreshRequest: GitBackgroundRefreshRequest = {
               cwd: normalizedCwd,
               capabilities: requirements,
@@ -3012,6 +3063,19 @@ async function probeGitStatusInternal(
         }
         if (lockRes.status === 'acquired') {
           oneshotLockHandle = lockRes.handle;
+          // Double-check disk cache after acquiring the cross-process lock to close the TOCTOU
+          // window where a peer process populated fresh cache/backoff and released the lock
+          // between our initial read and `acquireOrSupersedeLock`.
+          const postLockEval = evaluateDiskCache(getNow());
+          if (postLockEval.hit) {
+            releaseProcLock(oneshotLockHandle, {
+              expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+              now: getNow(),
+            });
+            return postLockEval.hit;
+          }
+          isEntryFresh = postLockEval.isEntryFresh;
+          prevForSameGitDir = postLockEval.prevForSameGitDir;
         }
       }
 
@@ -3191,6 +3255,16 @@ async function probeGitStatusInternal(
         }
         if (lockRes.status === 'acquired') {
           ownLockHandle = lockRes.handle;
+          const postLockEval = evaluateDiskCache(getNow());
+          if (postLockEval.hit) {
+            releaseProcLock(ownLockHandle, {
+              expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+              now: getNow(),
+            });
+            return postLockEval.hit;
+          }
+          isEntryFresh = postLockEval.isEntryFresh;
+          prevForSameGitDir = postLockEval.prevForSameGitDir;
           setBoundedMapEntry(inProcessGitLocks, softKey, {
             fingerprint: currentFingerprint,
             handle: ownLockHandle,
@@ -3330,6 +3404,18 @@ async function probeGitStatusInternal(
         }
 
         const daemonLockHandle = daemonLockRes.status === 'acquired' ? daemonLockRes.handle : null;
+        if (daemonLockHandle) {
+          const postLockEval = evaluateDiskCache(getNow());
+          if (postLockEval.hit) {
+            releaseProcLock(daemonLockHandle, {
+              expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+              now: getNow(),
+            });
+            return postLockEval.hit;
+          }
+          isEntryFresh = postLockEval.isEntryFresh;
+          prevForSameGitDir = postLockEval.prevForSameGitDir;
+        }
         const abortController = new AbortController();
         const abandonedChildPids = new Set<number>();
         partialLive = {};
