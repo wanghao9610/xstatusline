@@ -616,6 +616,51 @@ function readStalePositiveJjCache(
   return extractStalePositiveJjEntry(entry, currentFingerprint, now)?.data ?? null;
 }
 
+function evaluateJjDiskCache(
+  cacheKey: string,
+  cacheTtlMs: number,
+  currentFingerprint: JjMtimeFingerprint | null,
+  options: JjEnrichOptions | undefined,
+  now: number,
+): InternalJjProbeOutcome | null {
+  if (cacheTtlMs <= 0) {
+    return null;
+  }
+  const cachedEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, now);
+  if (cachedEntry === null) {
+    return null;
+  }
+  const cached = cachedEntry.value;
+  const fingerprintMatches = jjFingerprintsMatch(cached.fingerprint, currentFingerprint);
+  const notBackwardSkewed = now >= cachedEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
+
+  if (cached.backoffUntil !== undefined && notBackwardSkewed && now < cached.backoffUntil) {
+    if (fingerprintMatches) {
+      return {
+        result: cached.ok ? (cached.data ?? null) : null,
+        degraded: cached.degraded === true || !cached.ok,
+      };
+    }
+    // `.jj` fingerprint changed during backoff: break backoff early and allow a lock-protected probe.
+    return null;
+  }
+
+  if (
+    cached.backoffUntil === undefined &&
+    fingerprintMatches &&
+    notBackwardSkewed &&
+    now <= cachedEntry.expiresAt &&
+    now - cachedEntry.createdAt <= cacheTtlMs
+  ) {
+    return {
+      result: cached.ok ? (cached.data ?? null) : null,
+      degraded: cached.degraded === true,
+    };
+  }
+
+  return null;
+}
+
 async function executeJjProbe(
   cwd: string,
   cacheKey: string,
@@ -654,6 +699,20 @@ async function executeJjProbe(
   const abandonedChildPids = new Set<number>();
 
   try {
+    // Double-check disk cache after acquiring the cross-process lock to close the TOCTOU window
+    // where a peer process wrote fresh cache/backoff and released the lock right before we acquired it.
+    if (activeLock && cacheTtlMs > 0) {
+      const postLockHit = evaluateJjDiskCache(
+        cacheKey,
+        cacheTtlMs,
+        currentFingerprint,
+        options,
+        options?.now ?? Date.now(),
+      );
+      if (postLockHit !== null) {
+        return postLockHit;
+      }
+    }
     const exec = options?.execCommand ?? defaultExecCommand;
     const effectiveEnv: NodeJS.ProcessEnv = {
       ...(options?.env ?? process.env),
@@ -851,34 +910,15 @@ async function probeJjStatusInternal(
   const currentFingerprint = readJjMtimeFingerprint(detectedRoot);
   const now = options?.now ?? Date.now();
 
-  if (cacheTtlMs > 0) {
-    const cachedEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, now);
-    if (cachedEntry !== null) {
-      const cached = cachedEntry.value;
-      const fingerprintMatches = jjFingerprintsMatch(cached.fingerprint, currentFingerprint);
-      const notBackwardSkewed = now >= cachedEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
-
-      if (cached.backoffUntil !== undefined && notBackwardSkewed && now < cached.backoffUntil) {
-        if (fingerprintMatches) {
-          return {
-            result: cached.ok ? (cached.data ?? null) : null,
-            degraded: cached.degraded === true || !cached.ok,
-          };
-        }
-        // `.jj` fingerprint changed during backoff: break backoff early and allow a lock-protected probe.
-      } else if (
-        cached.backoffUntil === undefined &&
-        fingerprintMatches &&
-        notBackwardSkewed &&
-        now <= cachedEntry.expiresAt &&
-        now - cachedEntry.createdAt <= cacheTtlMs
-      ) {
-        return {
-          result: cached.ok ? (cached.data ?? null) : null,
-          degraded: cached.degraded === true,
-        };
-      }
-    }
+  const initialCacheHit = evaluateJjDiskCache(
+    cacheKey,
+    cacheTtlMs,
+    currentFingerprint,
+    options,
+    now,
+  );
+  if (initialCacheHit !== null) {
+    return initialCacheHit;
   }
 
   const softTimeoutMs =
