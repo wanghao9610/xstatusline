@@ -4,6 +4,13 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-18
+
+### Fixed
+
+- **Grok Turn Count Without Transcript**: Added `enrichGrokTurnCount` so the `turn-count` widget counts Grok CLI sessions accurately even when Grok's stdin payload omits `transcript_path`. Combines `$GROK_HOME/sessions/<cwd>/prompt_history.jsonl` (filtering by `session_id` and skipping bash/slash commands) with stateful per-session `turn.started_at_ms` / `prompt_id` cache tracking that avoids double-counting on `refresh_interval` replays.
+- **Git & JJ Post-Lock Cache TOCTOU Race**: Re-evaluate the disk cache immediately after acquiring the cross-process `proc-lock` across `git` (`oneshot`, `blocking`, `daemon`, and background refresh) and `jj` probe paths so a peer process's newly written cache or backoff entry is reused instead of spawning a redundant subprocess.
+
 ## [0.5.0] - 2026-12-18
 
 ### Added
