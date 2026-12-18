@@ -290,6 +290,7 @@ const MAX_GIT_CONFIG_BYTES = 256 * 1024;
 const MAX_PACKED_REFS_BYTES = 2 * 1024 * 1024;
 const MAX_WALK_UP_DEPTH = 64;
 const MAX_SOFT_CACHE_ENTRIES = 64;
+const MAX_BACKWARD_CLOCK_SKEW_MS = 60_000;
 const GIT_EXPECTED_CHILD_COMMANDS = ['git'] as const;
 
 interface ResolvedGitLocation {
@@ -1091,10 +1092,13 @@ function resolveGitCacheStrategy(options?: GitEnrichOptions): {
 function resolveEffectiveCacheDir(options?: GitEnrichOptions): string | undefined {
   const explicit = options?.cacheDir?.trim();
   if (explicit) {
-    return explicit;
+    return path.resolve(explicit);
   }
   if (options?.env && options.env !== process.env) {
-    return getDefaultCacheDir(options.env);
+    const envCacheDir = getDefaultCacheDir(options.env);
+    if (envCacheDir !== getDefaultCacheDir(process.env)) {
+      return envCacheDir;
+    }
   }
   return undefined;
 }
@@ -1487,6 +1491,9 @@ function mergeStaleGitData(
   const nextWorktree = live?.worktree ?? staleData.worktree ?? inferred.worktree;
   const nextRepoRoot = live?.repoRoot ?? staleData.repoRoot ?? inferred.repoRoot;
 
+  const hasLiveDiffEvidence = Boolean(
+    liveDiff && (liveDiff.insertions > 0 || liveDiff.deletions > 0),
+  );
   const merged: GitProbeResult = {
     ...staleData,
     branch: nextBranch,
@@ -1495,7 +1502,11 @@ function mergeStaleGitData(
     dirty,
     ...(headChanged ? { staged: 0, unstaged: 0, untracked: 0, conflicts: 0 } : {}),
   };
-  delete merged.statusUnavailable;
+  if (headChanged && !hasLiveDiffEvidence) {
+    merged.statusUnavailable = true;
+  } else {
+    delete merged.statusUnavailable;
+  }
 
   if (nextSha) {
     merged.sha = nextSha;
@@ -1795,17 +1806,18 @@ function defaultSpawnGitRefreshWorker(
       env: req.env,
       windowsHide: true,
     });
+    child.on('error', () => {
+      releaseProcLock(lockHandle);
+    });
     const childPid =
       typeof child.pid === 'number' && Number.isInteger(child.pid) && child.pid > 0
         ? child.pid
         : undefined;
     if (childPid === undefined) {
+      child.unref();
       return false;
     }
     updateProcLock(lockHandle, { workerPid: childPid });
-    child.on('error', () => {
-      releaseProcLock(lockHandle);
-    });
     child.unref();
     return true;
   } catch {
@@ -2218,15 +2230,22 @@ async function executeGitProbe(
       (needRemoteSubprocess || needRevParse || needDiff) &&
       (!prevIsRicherFresh || merged.capabilities.status || merged.capabilities.diffStat)
     ) {
+      const nowAtWrite = getNow();
+      const hasSameGitDirPrev =
+        prevCached !== null && prevCached.fingerprint?.gitDir === currentFingerprint?.gitDir;
+      const preserveActiveBackoff =
+        hasSameGitDirPrev &&
+        typeof prevCached.backoffUntil === 'number' &&
+        prevCached.backoffUntil > nowAtWrite;
       wroteDiskCache = writeCache<CachedGitProbe>(
         'git',
         cacheKey,
         {
-          ...(prevCached && prevCached.fingerprint?.gitDir === currentFingerprint?.gitDir
+          ...(hasSameGitDirPrev
             ? {
                 consecutiveTimeouts: prevCached.consecutiveTimeouts,
                 slowRepo: prevCached.slowRepo,
-                backoffUntil: prevCached.backoffUntil,
+                ...(preserveActiveBackoff ? { backoffUntil: prevCached.backoffUntil } : {}),
                 lastFullUntrackedAttemptAt: prevCached.lastFullUntrackedAttemptAt,
                 consecutiveFastUnoSuccesses: prevCached.consecutiveFastUnoSuccesses,
               }
@@ -2234,12 +2253,13 @@ async function executeGitProbe(
           isRepo: true,
           fingerprint: currentFingerprint,
           data: merged.data,
+          ...(preserveActiveBackoff ? { degraded: prevCached.degraded ?? true } : {}),
           probedCapabilities: merged.capabilities,
         },
         effectiveTtlMs,
         {
           cacheDir: effectiveCacheDir,
-          now: getNow(),
+          now: nowAtWrite,
         },
       );
     }
@@ -2398,10 +2418,11 @@ async function executeGitProbe(
         applyRemoteFields(tier3Result, parsedRemote, parsedUpstream, isFork);
       }
 
+      const hasMergedStaleStatus = mergedStalePositive && tier3Result.statusUnavailable !== true;
       const tier3Caps: ProbedGitCapabilities = {
         head: true,
-        status: mergedStalePositive,
-        diffStat: Boolean(liveDiff) || mergedStalePositive,
+        status: hasMergedStaleStatus,
+        diffStat: Boolean(liveDiff) || hasMergedStaleStatus,
         remotes: Boolean(
           requirements.remotes &&
           ((configRemotes && !configRemotes.needsFallback) ||
@@ -2747,8 +2768,11 @@ async function probeGitStatusInternal(
         })
       : null;
     const cachedVal = diskEntry?.value ?? null;
+    const notBackwardSkewed =
+      diskEntry !== null && now >= diskEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
     const isEntryFresh =
       diskEntry !== null &&
+      notBackwardSkewed &&
       now <= diskEntry.expiresAt &&
       now - diskEntry.createdAt <= effectiveTtlMs;
     const prevForSameGitDir =
@@ -2772,6 +2796,7 @@ async function probeGitStatusInternal(
       } else {
         // 1. Fresh cache hit covering all requested capabilities
         if (
+          cachedVal.backoffUntil === undefined &&
           isEntryFresh &&
           fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
           cachedVal.data !== undefined &&
@@ -2783,7 +2808,9 @@ async function probeGitStatusInternal(
         // 2. Active exponential backoff window with unchanged core `.git` mtimes:
         // return cached/fallback data immediately without spawning git or background workers.
         const inActiveBackoff =
-          typeof cachedVal.backoffUntil === 'number' && now < cachedVal.backoffUntil;
+          typeof cachedVal.backoffUntil === 'number' &&
+          notBackwardSkewed &&
+          now < cachedVal.backoffUntil;
         if (inActiveBackoff && coreFingerprintsMatch(cachedVal.fingerprint, currentFingerprint)) {
           const backoffData =
             cachedVal.data ??
@@ -3175,6 +3202,10 @@ async function probeGitStatusInternal(
 
       const activeLockHandle = adoptedLockHandle ?? ownLockHandle;
       try {
+        const step5FallbackTimeoutMs =
+          adoptedLockHandle || env.XSTATUSLINE_GIT_REFRESH_WORKER === '1'
+            ? BACKGROUND_FALLBACK_STATUS_TIMEOUT_MS
+            : FALLBACK_STATUS_TIMEOUT_MS;
         const outcome = await executeGitProbe(
           normalizedCwd,
           cacheKey,
@@ -3185,7 +3216,7 @@ async function probeGitStatusInternal(
           prevForSameGitDir,
           isEntryFresh,
           timeoutMs,
-          FALLBACK_STATUS_TIMEOUT_MS,
+          step5FallbackTimeoutMs,
           effectiveTtlMs,
           bypassCache,
           effectiveCacheDir,

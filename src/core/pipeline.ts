@@ -449,9 +449,13 @@ export async function runPipeline(
         : undefined;
     const softDeadlineMs = softBudgetMs !== undefined ? startMs + softBudgetMs : undefined;
     const explicitCacheDir = options?.cacheDir?.trim() || undefined;
+    const envCacheDir =
+      !explicitCacheDir && options?.env && options.env !== process.env
+        ? getDefaultCacheDir(options.env)
+        : undefined;
     const effectiveCacheDir =
       explicitCacheDir ??
-      (options?.env && options.env !== process.env ? getDefaultCacheDir(options.env) : undefined);
+      (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
     const gitRequirements = resolveGitProbeRequirements(resolvedConfig);
     const needVcs = gitRequirements !== null;
     const needTurns = activeWidgets.has('turn-count');

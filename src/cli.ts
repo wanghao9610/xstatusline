@@ -894,6 +894,7 @@ export async function runCli(argv: string[], runtime?: RunCliRuntimeOptions): Pr
 }
 
 function flushStdoutAndExit(code: number): void {
+  process.exitCode = code;
   const doExit = (): void => {
     process.exit(code);
   };

@@ -548,8 +548,18 @@ function pickWorkspaceName(workspaces: string[], repoRoot: string | undefined): 
   return workspaces[0];
 }
 
-function resolveExplicitCacheDir(options?: JjEnrichOptions): string | undefined {
-  return options?.cacheDir ? path.resolve(options.cacheDir) : undefined;
+function resolveEffectiveJjCacheDir(options?: JjEnrichOptions): string | undefined {
+  const explicit = options?.cacheDir?.trim();
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+  if (options?.env && options.env !== process.env) {
+    const envCacheDir = getDefaultCacheDir(options.env);
+    if (envCacheDir !== getDefaultCacheDir(process.env)) {
+      return envCacheDir;
+    }
+  }
+  return undefined;
 }
 
 function readJjCacheEntry(
@@ -567,7 +577,7 @@ function readJjCacheEntry(
     cacheKey,
     Math.max(cacheTtlMs, STALE_JJ_FALLBACK_MAX_AGE_MS),
     {
-      cacheDir: resolveExplicitCacheDir(options),
+      cacheDir: resolveEffectiveJjCacheDir(options),
       now,
       allowExpired: true,
     },
@@ -615,7 +625,7 @@ async function executeJjProbe(
   cacheTtlMs: number,
   options?: JjEnrichOptions,
 ): Promise<InternalJjProbeOutcome> {
-  const resolvedCacheDir = resolveExplicitCacheDir(options);
+  const resolvedCacheDir = resolveEffectiveJjCacheDir(options);
   const startNow = options?.now ?? Date.now();
   const safeTimeoutMs =
     Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
