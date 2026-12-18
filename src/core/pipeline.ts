@@ -21,6 +21,7 @@ import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import {
   enrichGrokSessionClock,
   enrichGrokSpeed,
+  enrichGrokTurnCount,
   enrichGrokUsage,
 } from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
@@ -637,6 +638,14 @@ export async function runPipeline(
 
     if (status.harness.id === 'grok' && !status.speed && activeWidgets.has('token-speed')) {
       status = enrichGrokSpeed(status, { now, cacheDir: effectiveCacheDir });
+    }
+
+    if (status.harness.id === 'grok' && needTurns && status.session.turnCount === undefined) {
+      status = enrichGrokTurnCount(status, {
+        now,
+        cacheDir: effectiveCacheDir,
+        ...(options?.env ? { env: options.env } : {}),
+      });
     }
 
     const needSessionDuration =

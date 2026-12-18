@@ -15,6 +15,7 @@ import {
   GROK_USAGE_CACHE_TTL_S,
   enrichGrokSessionClock,
   enrichGrokSpeed,
+  enrichGrokTurnCount,
   enrichGrokUsage,
   parseGrokCliUsageResponse,
   type GrokCliRunner,
@@ -1484,5 +1485,125 @@ describe('Grok quota widget, preview fixture, and pipeline integration', () => {
       allowNetwork: false,
     });
     expect(noPayg.quotas?.extra?.['on-demand']).toBeUndefined();
+  });
+});
+
+describe('Grok turn count enricher (enrichGrokTurnCount)', () => {
+  it('counts session turns from prompt_history.jsonl while skipping other sessions, bash, and slash commands', () => {
+    const grokHomeDir = createTempDir('xsl-grok-turns-history-');
+    const cacheDir = createTempDir('xsl-grok-turns-cache-');
+    const workspaceDir = '/Users/dev/my-repo';
+    const sessionDir = path.join(grokHomeDir, 'sessions', encodeURIComponent(workspaceDir));
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionDir, 'prompt_history.jsonl'),
+      [
+        JSON.stringify({ session_id: 'other-sess', prompt: 'ignore me', is_bash: false }),
+        JSON.stringify({ session_id: 'grok-sess-1', prompt: 'first prompt', is_bash: false }),
+        JSON.stringify({ session_id: 'grok-sess-1', prompt: '!ls', is_bash: true }),
+        JSON.stringify({ session_id: 'grok-sess-1', prompt: '/clear', is_bash: false }),
+        JSON.stringify({ session_id: 'grok-sess-1', prompt: 'second prompt', is_bash: false }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const status = makeGrokStatus({
+      cwd: workspaceDir,
+      session_id: 'grok-sess-1',
+    });
+    const enriched = enrichGrokTurnCount(status, { grokHomeDir, cacheDir, now: NOW });
+    expect(enriched.session.turnCount).toBe(2);
+  });
+
+  it('tracks live turns via turn.started_at_ms and prompt_id without double-counting on refresh_interval replays', () => {
+    const grokHomeDir = createTempDir('xsl-grok-turns-empty-');
+    const cacheDir = createTempDir('xsl-grok-turns-live-');
+
+    // Turn 1 starts
+    const t1 = enrichGrokTurnCount(
+      makeGrokStatus(
+        { session_id: 'live-sess', prompt_id: 'p1', turn: { started_at_ms: NOW - 1000 } },
+        NOW,
+      ),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(t1.session.turnCount).toBe(1);
+
+    // refresh_interval replay of Turn 1 does not double-count
+    const t1Replay = enrichGrokTurnCount(
+      makeGrokStatus(
+        {
+          session_id: 'live-sess',
+          trigger: 'refresh_interval',
+          prompt_id: 'p1',
+          turn: { started_at_ms: NOW - 1000 },
+        },
+        NOW + 3_000,
+      ),
+      { grokHomeDir, cacheDir, now: NOW + 3_000 },
+    );
+    expect(t1Replay.session.turnCount).toBe(1);
+
+    // Idle between turns preserves count
+    const idle = enrichGrokTurnCount(
+      makeGrokStatus({ session_id: 'live-sess', trigger: 'state' }, NOW + 10_000),
+      { grokHomeDir, cacheDir, now: NOW + 10_000 },
+    );
+    expect(idle.session.turnCount).toBe(1);
+
+    // Turn 2 starts with new started_at_ms and prompt_id
+    const t2 = enrichGrokTurnCount(
+      makeGrokStatus(
+        { session_id: 'live-sess', prompt_id: 'p2', turn: { started_at_ms: NOW + 15_000 } },
+        NOW + 15_500,
+      ),
+      { grokHomeDir, cacheDir, now: NOW + 15_500 },
+    );
+    expect(t2.session.turnCount).toBe(2);
+  });
+
+  it('preserves existing session.turnCount and integrates with runPipeline for turn-count widget', async () => {
+    const grokHomeDir = createTempDir('xsl-grok-turns-pipe-');
+    const cacheDir = createTempDir('xsl-grok-turns-pipe-cache-');
+    const workspaceDir = '/Users/dev/pipe-repo';
+    const sessionDir = path.join(grokHomeDir, 'sessions', encodeURIComponent(workspaceDir));
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionDir, 'prompt_history.jsonl'),
+      [
+        JSON.stringify({ session_id: 'pipe-sess', prompt: 'turn 1', is_bash: false }),
+        JSON.stringify({ session_id: 'pipe-sess', prompt: 'turn 2', is_bash: false }),
+        JSON.stringify({ session_id: 'pipe-sess', prompt: 'turn 3', is_bash: false }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Existing turnCount is never overwritten
+    const prefilled = makeGrokStatus({ cwd: workspaceDir, session_id: 'pipe-sess' });
+    prefilled.session.turnCount = 7;
+    const kept = enrichGrokTurnCount(prefilled, { grokHomeDir, cacheDir, now: NOW });
+    expect(kept.session.turnCount).toBe(7);
+
+    // Pipeline renders turn-count widget for Grok without transcript_path
+    const cfg = createDefaultConfig();
+    cfg.lines = [[{ id: 'turns', type: 'turn-count' }]];
+    const result = await runPipeline(
+      JSON.stringify({
+        schema_version: 1,
+        version: '2.0.7',
+        cwd: workspaceDir,
+        session_id: 'pipe-sess',
+        trigger: 'state',
+        model: { id: 'grok-4.7', display_name: 'Grok 4.7' },
+      }),
+      {
+        config: cfg,
+        cacheDir,
+        now: NOW,
+        env: { ...process.env, GROK_HOME: grokHomeDir, XSTATUSLINE_NO_NETWORK: '1' },
+      },
+    );
+    expect(result.status.session.turnCount).toBe(3);
+    expect(result.plain).toContain('3 turns');
   });
 });

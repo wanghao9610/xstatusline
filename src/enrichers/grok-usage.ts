@@ -23,6 +23,11 @@ export const GROK_SPEED_CACHE_NAMESPACE = 'grok-speed';
 export const GROK_SPEED_CACHE_TTL_MS = 10 * 60 * 1_000;
 export const GROK_CLOCK_CACHE_NAMESPACE = 'grok-clock';
 export const GROK_CLOCK_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+export const GROK_TURNS_CACHE_NAMESPACE = 'grok-turns';
+export const GROK_TURNS_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+const GROK_TURNS_CACHE_VERSION = 1;
+const GROK_PROMPT_HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+const GROK_LOCAL_SLASH_COMMAND_RE = /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/;
 const GROK_CLOCK_HEARTBEAT_MS = 5 * 60 * 1_000;
 const GROK_CLOCK_DRIFT_REWRITE_MS = 500;
 const GROK_CLOCK_CACHE_VERSION = 1;
@@ -1593,6 +1598,202 @@ export function enrichGrokSessionClock(
 
     return status;
   } catch {
+    return status;
+  }
+}
+
+export interface GrokTurnsEnrichOptions {
+  /** Override Grok home directory (default `$GROK_HOME` or `~/.grok`). */
+  grokHomeDir?: string;
+  /** Override user home directory when resolving `~/.grok` (ignores `$GROK_HOME`). */
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  cacheDir?: string;
+  now?: number;
+}
+
+interface GrokTurnsCacheEntry {
+  v: number;
+  turnCount: number;
+  lastTurnStartedAtMs?: number;
+  lastPromptId?: string;
+}
+
+function countGrokPromptHistoryTurns(
+  sessionId: string,
+  workspaceDirs: string[],
+  grokHomeDir: string,
+): number {
+  let maxCount = 0;
+  const seenFiles = new Set<string>();
+
+  for (const dir of workspaceDirs) {
+    const trimmedDir = dir.trim();
+    if (!trimmedDir) continue;
+    const historyPath = path.join(
+      grokHomeDir,
+      'sessions',
+      encodeURIComponent(trimmedDir),
+      'prompt_history.jsonl',
+    );
+    if (seenFiles.has(historyPath)) continue;
+    seenFiles.add(historyPath);
+
+    try {
+      const stat = fs.statSync(historyPath);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > GROK_PROMPT_HISTORY_MAX_BYTES) {
+        continue;
+      }
+      const raw = fs.readFileSync(historyPath, 'utf8');
+      if (!raw.includes(sessionId)) {
+        continue;
+      }
+      let count = 0;
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || !line.includes(sessionId)) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!isRecord(parsed) || parsed.session_id !== sessionId) {
+          continue;
+        }
+        if (parsed.is_bash === true) {
+          continue;
+        }
+        if (
+          typeof parsed.prompt === 'string' &&
+          GROK_LOCAL_SLASH_COMMAND_RE.test(parsed.prompt.trim())
+        ) {
+          continue;
+        }
+        count += 1;
+      }
+      if (count > maxCount) {
+        maxCount = count;
+      }
+    } catch {
+      // Ignore unreadable/missing history files
+    }
+  }
+
+  return maxCount;
+}
+
+/**
+ * Enrich Grok's `session.turnCount` when no transcript JSONL file is available.
+ *
+ * Combines two complementary sources:
+ * 1. Grok CLI's `$GROK_HOME/sessions/<encodeURIComponent(cwd)>/prompt_history.jsonl`,
+ *    which records every user prompt with `session_id` (accurate even on resumed sessions).
+ * 2. Stateful per-session tracking of unique `turn.started_at_ms` / `prompt_id` signals
+ *    in the local cache so live turns count immediately even before history flushes or when
+ *    `prompt_history.jsonl` is absent.
+ */
+export function enrichGrokTurnCount(
+  status: NormalizedStatusContext,
+  options?: GrokTurnsEnrichOptions,
+): NormalizedStatusContext {
+  if (status.harness.id !== 'grok' || status.session.turnCount !== undefined) {
+    return status;
+  }
+
+  const sessionId = status.session.id?.trim();
+  if (!sessionId) {
+    return status;
+  }
+
+  const now = options?.now ?? Date.now();
+  if (!Number.isFinite(now)) {
+    return status;
+  }
+
+  const grokHomeDir = resolveGrokHomeDir(options);
+  const workspaceDirs = [
+    status.workspace.cwd,
+    status.workspace.projectDir ?? '',
+    status.workspace.repoRoot ?? '',
+  ];
+  const historyCount = countGrokPromptHistoryTurns(sessionId, workspaceDirs, grokHomeDir);
+
+  const turnStartedAtMs = extractGrokTurnStartedAtMs(status, now);
+  const promptId = status.session.promptId;
+  const cacheOpts = options?.cacheDir ? { cacheDir: options.cacheDir, now } : { now };
+
+  try {
+    const rawPrev = readCache<GrokTurnsCacheEntry>(
+      GROK_TURNS_CACHE_NAMESPACE,
+      sessionId,
+      GROK_TURNS_CACHE_TTL_MS,
+      cacheOpts,
+    );
+    const prev =
+      rawPrev &&
+      rawPrev.v === GROK_TURNS_CACHE_VERSION &&
+      typeof rawPrev.turnCount === 'number' &&
+      Number.isFinite(rawPrev.turnCount) &&
+      rawPrev.turnCount >= 0
+        ? rawPrev
+        : null;
+
+    const isSameTurn =
+      prev !== null &&
+      ((turnStartedAtMs !== undefined && prev.lastTurnStartedAtMs === turnStartedAtMs) ||
+        (promptId !== undefined && prev.lastPromptId === promptId));
+    const hasTurnSignal = turnStartedAtMs !== undefined || promptId !== undefined;
+    const isNewTurn = hasTurnSignal && !isSameTurn;
+
+    const trackedCount = (prev?.turnCount ?? 0) + (isNewTurn ? 1 : 0);
+    const finalCount = Math.max(historyCount, trackedCount);
+
+    if (finalCount <= 0) {
+      return status;
+    }
+
+    const nextLastTurnStartedAtMs = turnStartedAtMs ?? prev?.lastTurnStartedAtMs;
+    const nextLastPromptId = promptId ?? prev?.lastPromptId;
+    const shouldWrite =
+      !prev ||
+      prev.turnCount !== finalCount ||
+      prev.lastTurnStartedAtMs !== nextLastTurnStartedAtMs ||
+      prev.lastPromptId !== nextLastPromptId;
+
+    if (shouldWrite) {
+      writeCache<GrokTurnsCacheEntry>(
+        GROK_TURNS_CACHE_NAMESPACE,
+        sessionId,
+        {
+          v: GROK_TURNS_CACHE_VERSION,
+          turnCount: finalCount,
+          ...(nextLastTurnStartedAtMs !== undefined
+            ? { lastTurnStartedAtMs: nextLastTurnStartedAtMs }
+            : {}),
+          ...(nextLastPromptId !== undefined ? { lastPromptId: nextLastPromptId } : {}),
+        },
+        GROK_TURNS_CACHE_TTL_MS,
+        cacheOpts,
+      );
+    }
+
+    return {
+      ...status,
+      session: {
+        ...status.session,
+        turnCount: finalCount,
+      },
+    };
+  } catch {
+    if (historyCount > 0) {
+      return {
+        ...status,
+        session: {
+          ...status.session,
+          turnCount: historyCount,
+        },
+      };
+    }
     return status;
   }
 }
