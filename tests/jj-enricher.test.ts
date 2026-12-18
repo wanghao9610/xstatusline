@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1066,6 +1066,7 @@ describe('JJ enricher: hardening (exponential backoff, proc-lock, boundedSpawn S
       fakeJjPath,
       [
         '#!/bin/sh',
+        'if [ "${FAKE_JJ_WARMUP:-0}" = "1" ]; then exit 0; fi',
         'trap "" TERM',
         'echo "$$" >> "$FAKE_JJ_PID_LOG"',
         'sleep 30 &',
@@ -1076,6 +1077,12 @@ describe('JJ enricher: hardening (exponential backoff, proc-lock, boundedSpawn S
       { encoding: 'utf8', mode: 0o755 },
     );
     fs.chmodSync(fakeJjPath, 0o755);
+    // Pre-warm macOS EndpointSecurity/syspolicyd exec cache for freshly written scripts so
+    // first-exec OS scanning (~250-400ms under parallel test load) never preempts timeoutMs.
+    spawnSync(fakeJjPath, [], {
+      env: { ...process.env, FAKE_JJ_WARMUP: '1' },
+      stdio: 'ignore',
+    });
 
     // Seed positive cache first so we also verify stale fallback + backoff after real SIGKILL timeout
     const seeded = await probeJjStatus(repoRoot, {
@@ -1109,7 +1116,7 @@ describe('JJ enricher: hardening (exponential backoff, proc-lock, boundedSpawn S
     const timedOutResult = await probeJjStatus(repoRoot, {
       cacheDir,
       now: 110_000,
-      timeoutMs: 350,
+      timeoutMs: 500,
       env: envWithFakeJj,
     });
     const elapsedMs = Date.now() - startMs;

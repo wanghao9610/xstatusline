@@ -15,8 +15,8 @@
   "packageManager": "pnpm@10.34.9",
   "type": "module",
   "bin": {
-    "xstatusline": "./dist/cli.js",
-    "xsl": "./dist/cli.js"
+    "xstatusline": "dist/cli.js",
+    "xsl": "dist/cli.js"
   },
   "files": [
     "dist/**/*.js",
