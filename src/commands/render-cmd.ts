@@ -10,6 +10,7 @@ import { renderJsonDebug } from '../render/plain.js';
 import { maybeScheduleBackgroundUpdate } from '../update/updater.js';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS = 300;
 
 export interface RenderCommandOptions {
   harness?: HarnessId;
@@ -24,6 +25,10 @@ export interface RenderCommandOptions {
   config?: StatuslineConfig;
   skipEnrichers?: boolean;
   now?: number;
+  /** Soft timeout (ms) for one-shot git probing (defaults to `DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS`). */
+  gitSoftTimeoutMs?: number;
+  /** Callback invoked when abandoned child processes require immediate CLI process exit. */
+  onForceExitNeeded?: () => void;
 }
 
 export async function readStreamToString(
@@ -130,8 +135,14 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       ...(options.env ? { env: options.env } : {}),
       configWarnings,
       skipEnrichers: options.skipEnrichers,
+      gitSoftTimeoutMs: options.gitSoftTimeoutMs ?? DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS,
+      gitExecutionMode: 'oneshot',
       now: options.now,
     });
+
+    if (result.hasAbandonedChildren) {
+      options.onForceExitNeeded?.();
+    }
 
     let output: string;
     if (format === 'json') {

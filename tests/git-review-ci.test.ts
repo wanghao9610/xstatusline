@@ -3,20 +3,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runCli } from '../src/cli.js';
+import { runGitRefreshCommand } from '../src/commands/git-refresh-cmd.js';
 import { parsePayload } from '../src/adapters/registry.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
-import { runPipeline } from '../src/core/pipeline.js';
+import { resolveGitProbeRequirements, runPipeline } from '../src/core/pipeline.js';
 import { writeCache } from '../src/enrichers/cache.js';
 import { CLAUDE_STATUS_SUMMARY_URL, enrichClaudeStatus } from '../src/enrichers/claude-status.js';
 import {
   DEFAULT_GIT_TIMEOUT_MS,
+  GIT_BACKOFF_SCHEDULE_MS,
+  SELF_HEAL_UNTRACKED_INTERVAL_MS,
+  computeGitBackoffMs,
   enrichGit,
   probeGitStatus,
   readGitHeadFallback,
   readGitMtimeFingerprint,
+  readGitRemotesFromConfig,
   resolveGitDir,
   resolveWorkspaceCwd,
+  type GitBackgroundRefreshRequest,
 } from '../src/enrichers/git.js';
+import { acquireProcLock, isProcLockBusy, releaseProcLock } from '../src/utils/proc-lock.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
 import { customCommandWidget } from '../src/widgets/custom.js';
 import {
@@ -392,11 +400,15 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     const cacheDir = createTempDir('xsl-git-poison-cache-');
     const seenTimeouts: number[] = [];
 
-    // 1. Default timeout when omitted must be >= 1500ms (never 200ms)
+    // 1. Default timeout when omitted must be >= 1500ms (never 200ms); on a real repo with
+    // readable `.git/config` (no includes), only `status` and `diff` subprocesses are spawned
+    // (skipping `rev-parse` and `remote get-url`).
+    const seenArgs: string[][] = [];
     await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlMs: 0,
       execGit: async (args, _cwd, timeoutMs) => {
+        seenArgs.push(args);
         seenTimeouts.push(timeoutMs);
         if (args.includes('status')) {
           return '# branch.oid 1234567890abcdef\n# branch.head main\n';
@@ -408,7 +420,9 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
       },
     });
     expect(DEFAULT_GIT_TIMEOUT_MS).toBeGreaterThanOrEqual(1500);
-    expect(seenTimeouts.length).toBeGreaterThanOrEqual(5);
+    expect(seenTimeouts).toHaveLength(2);
+    expect(seenArgs.some((a) => a.includes('rev-parse'))).toBe(false);
+    expect(seenArgs.some((a) => a.includes('remote'))).toBe(false);
     for (const t of seenTimeouts) {
       expect(t).toBe(DEFAULT_GIT_TIMEOUT_MS);
     }
@@ -479,9 +493,10 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     expect(plainAttempts).toBeGreaterThanOrEqual(10);
   });
 
-  it('falls back to Tier-2 tracked-only status on timeout/maxBuffer and caps its cache TTL under cacheTtlSeconds=0', async () => {
+  it('falls back to Tier-2 tracked-only status on timeout/maxBuffer, applies exponential backoff, and self-heals under cacheTtlSeconds=0', async () => {
     const repoDir = initGitRepo('main');
     const cacheDir = createTempDir('xsl-git-tier2-cache-');
+    const gitDir = resolveGitDir(repoDir)!;
     const t0 = 1_796_510_000_000;
     let fullStatusAttempts = 0;
     let tier2Attempts = 0;
@@ -536,22 +551,48 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     expect(degraded?.ahead).toBe(14);
     expect(degraded?.untracked).toBe(0);
 
-    // Within 2s short cap, serves degraded cache without re-running git
-    const withinShortCap = await probeGitStatus(repoDir, {
+    // Within 15s backoff window (unchanged mtimes), serves degraded cache without re-running git
+    const withinBackoff = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 0,
-      now: t0 + 1_000,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] - 5_000,
       execGit,
     });
     expect(fullStatusAttempts).toBe(1);
-    expect(withinShortCap?.branch).toBe('main');
+    expect(tier2Attempts).toBe(1);
+    expect(withinBackoff?.branch).toBe('main');
 
-    // Past 2s short cap (even with cacheTtlSeconds=0 and unchanged mtimes), retries full probe and recovers untracked!
+    // Past 15s backoff on a known slowRepo under `untracked: 'auto'`, skips wasted full status
+    // and runs direct `-uno` (fast `-uno` success #1).
     shouldTimeoutFullStatus = false;
+    const directUno1 = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 1_000,
+      execGit,
+    });
+    expect(fullStatusAttempts).toBe(1);
+    expect(tier2Attempts).toBe(2);
+    expect(directUno1?.untracked).toBe(0);
+
+    // Index mtime change triggers fast `-uno` success #2
+    bumpMtime(path.join(gitDir, 'index'), 5);
+    const directUno2 = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 0,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 5_000,
+      execGit,
+    });
+    expect(fullStatusAttempts).toBe(1);
+    expect(tier2Attempts).toBe(3);
+    expect(directUno2?.untracked).toBe(0);
+
+    // After >= 2 fast `-uno` successes AND SELF_HEAL_UNTRACKED_INTERVAL_MS (10m) since last
+    // full untracked attempt, attempts ONE full `--untracked-files=normal` self-heal probe!
     const recovered = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 0,
-      now: t0 + 3_000,
+      now: t0 + SELF_HEAL_UNTRACKED_INTERVAL_MS + GIT_BACKOFF_SCHEDULE_MS[0] + 6_000,
       execGit,
     });
     expect(fullStatusAttempts).toBe(2);
@@ -602,13 +643,27 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     expect(coldFallback?.dirty).toBe(true);
     expect(coldFallback?.insertions).toBe(842);
     expect(coldFallback?.deletions).toBe(534);
-    expect(coldFallback?.repoRoot).toBe(path.resolve(repoDir));
+    expect(coldFallback?.repoRoot).toBe(fs.realpathSync(repoDir));
 
-    // 2. Next call succeeds cleanly (proving cold Tier-3 did NOT poison cache) and seeds positive cache
-    const warmOk = await probeGitStatus(repoDir, {
+    // 2. Within initial 15s backoff (unchanged mtimes), serves fallback without re-spawning git;
+    // once backoff elapses, retries cleanly and seeds positive cache.
+    let backoffSpyCalls = 0;
+    const duringBackoff = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 2,
       now: t0 + 100,
+      execGit: async () => {
+        backoffSpyCalls += 1;
+        throw new Error('must not spawn during active backoff');
+      },
+    });
+    expect(backoffSpyCalls).toBe(0);
+    expect(duringBackoff?.branch).toBe('main');
+
+    const warmOk = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 1_000,
       execGit: async (args) => {
         if (args.includes('status')) {
           return `# branch.oid ${headSha}\n# branch.head main\n# branch.ab +14 -0\n1 .M N... 100644 100644 100644 111 222 README.md\n`;
@@ -629,7 +684,7 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     const staleServed = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 2,
-      now: t0 + 10_000,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 10_000,
       execGit: async (args) => {
         if (args.includes('status')) {
           throw timeoutErr;
@@ -646,12 +701,15 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     expect(staleServed?.deletions).toBe(40);
     expect(staleServed?.dirty).toBe(true);
 
-    // 4. Branch switched on disk + double-timeout -> stale fallback updates branch from .git/HEAD and clears old branch's ahead/behind/diff stats
+    // 4. Branch switched on disk (breaks backoff early) + double-timeout -> stale fallback updates
+    // branch from .git/HEAD, clears old branch's ahead/behind/diff stats, and merges live remote
+    // metadata (including via `git remote get-url` fallback when `.git/config` has `[include]`).
+    fs.appendFileSync(path.join(gitDir, 'config'), '\n[include]\n\tpath = extra.gitconfig\n');
     execFileSync('git', ['checkout', '-b', 'feat/switched'], { cwd: repoDir, stdio: 'ignore' });
     const switchedFallback = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 2,
-      now: t0 + 15_000,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 15_000,
       execGit: async (args) => {
         if (args.includes('origin')) {
           return 'git@github.com:liveorg/liverepo.git\n';
@@ -685,7 +743,7 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     const afterCommitFallback = await probeGitStatus(repoDir, {
       cacheDir,
       cacheTtlSeconds: 2,
-      now: t0 + 20_000,
+      now: t0 + GIT_BACKOFF_SCHEDULE_MS[0] + 20_000,
       execGit: async () => {
         throw timeoutErr;
       },
@@ -812,7 +870,7 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
       },
     });
     expect(dubiousRes?.branch).toBe('main');
-    expect(dubiousRes?.repoRoot).toBe(path.resolve(repoDir));
+    expect(dubiousRes?.repoRoot).toBe(fs.realpathSync(repoDir));
 
     // 3. Packed-refs mtime invalidation under cacheTtlSeconds=0
     execFileSync('git', ['pack-refs', '--all'], { cwd: repoDir });
@@ -847,7 +905,7 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     });
     expect(renamedWtFallback?.branch).toBe('wt-renamed-branch');
     expect(renamedWtFallback?.worktree).toBe('renamed-wt');
-    expect(renamedWtFallback?.repoRoot).toBe(path.resolve(renamedWtDir));
+    expect(renamedWtFallback?.repoRoot).toBe(fs.realpathSync(renamedWtDir));
 
     // Submodule (.git file pointing to modules dir without commondir) -> repoRoot set, worktree omitted
     const subParent = createTempDir('xsl-git-submod-');
@@ -866,7 +924,7 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
     });
     expect(subFallback?.branch).toBe('sub-main');
     expect(subFallback?.worktree).toBeUndefined();
-    expect(subFallback?.repoRoot).toBe(path.resolve(subWorkDir));
+    expect(subFallback?.repoRoot).toBe(fs.realpathSync(subWorkDir));
 
     // 5. AGY native `dirty: false` + Tier-3 live `insertions > 0` still renders `*+42` in git-changes widget
     const agyCtx = parsePayload(
@@ -1399,6 +1457,358 @@ describe('Git enricher: lock safety, mtime cache invalidation, worktrees, repoRo
       expect(res.status.vcs?.insertions, `${harness} insertions`).toBe(2);
       expect(res.plain, `${harness} plain`).toContain('main');
       expect(res.plain, `${harness} plain diff`).toContain('*+2');
+    }
+  });
+
+  it('supports XSTATUSLINE_GIT_MODE=off|head-only, zero-subprocess .git/config remotes, and widget-driven resolveGitProbeRequirements', async () => {
+    const repoDir = initGitRepo('feat/config-remotes');
+    const cacheDir = createTempDir('xsl-git-mode-cache-');
+    const gitDir = resolveGitDir(repoDir)!;
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:alice/demo.git'], {
+      cwd: repoDir,
+    });
+    execFileSync('git', ['remote', 'add', 'upstream', 'https://github.com/org/demo.git'], {
+      cwd: repoDir,
+    });
+
+    // 1. Direct `.git/config` remote parser resolves origin, upstream, fork, includes, and unparseable aliases
+    const parsed = readGitRemotesFromConfig(gitDir, 'feat/config-remotes');
+    expect(parsed.readable).toBe(true);
+    expect(parsed.hasIncludes).toBe(false);
+    expect(parsed.needsFallback).toBe(false);
+    expect(parsed.parsedRemote).toEqual({ host: 'github.com', owner: 'alice', repo: 'demo' });
+    expect(parsed.parsedUpstream).toEqual({ host: 'github.com', owner: 'org', repo: 'demo' });
+    expect(parsed.isFork).toBe(true);
+
+    // 2. XSTATUSLINE_GIT_MODE=off skips probing completely
+    let execCalls = 0;
+    const failIfSpawned = async (): Promise<string> => {
+      execCalls += 1;
+      throw new Error('must not spawn git');
+    };
+    const offRes = await probeGitStatus(repoDir, {
+      cacheDir,
+      env: { ...process.env, XSTATUSLINE_GIT_MODE: 'OFF' },
+      execGit: failIfSpawned,
+    });
+    expect(offRes).toBeNull();
+    expect(execCalls).toBe(0);
+
+    // 3. XSTATUSLINE_GIT_MODE=head-only uses zero subprocesses, reads HEAD + .git/config remotes, and sets statusUnavailable
+    const headOnlyRes = await probeGitStatus(repoDir, {
+      cacheDir,
+      env: { ...process.env, XSTATUSLINE_GIT_MODE: 'Head-Only' },
+      execGit: failIfSpawned,
+    });
+    expect(execCalls).toBe(0);
+    expect(headOnlyRes?.branch).toBe('feat/config-remotes');
+    expect(headOnlyRes?.remoteOwner).toBe('alice');
+    expect(headOnlyRes?.isFork).toBe(true);
+    expect(headOnlyRes?.statusUnavailable).toBe(true);
+
+    const headOnlyCtx = await enrichGit(parsePayload({ cwd: repoDir }, { harness: 'claude' }), {
+      cacheDir,
+      env: { ...process.env, XSTATUSLINE_GIT_MODE: 'head-only' },
+      execGit: failIfSpawned,
+    });
+    expect(headOnlyCtx.vcs?.statusUnavailable).toBe(true);
+
+    // 4. resolveGitProbeRequirements inspects active widgets precisely
+    const baseCfg = { ...createDefaultConfig(), activeHarness: 'claude' as const };
+    expect(
+      resolveGitProbeRequirements({
+        ...baseCfg,
+        lines: [[{ id: '1', type: 'model' }]],
+      }),
+    ).toBeNull();
+    expect(
+      resolveGitProbeRequirements({
+        ...baseCfg,
+        lines: [
+          [
+            { id: '1', type: 'git-branch' },
+            { id: '2', type: 'git-sha' },
+          ],
+        ],
+      }),
+    ).toEqual({
+      head: true,
+      status: false,
+      diffStat: false,
+      remotes: false,
+      untracked: 'auto',
+    });
+    expect(
+      resolveGitProbeRequirements({
+        ...baseCfg,
+        lines: [[{ id: '1', type: 'git-branch', clickable: true }]],
+      }),
+    ).toEqual({
+      head: true,
+      status: false,
+      diffStat: false,
+      remotes: true,
+      untracked: 'auto',
+    });
+    expect(
+      resolveGitProbeRequirements({
+        ...baseCfg,
+        lines: [[{ id: '1', type: 'git-changes', showDiffStat: false, untrackedFiles: 'no' }]],
+      }),
+    ).toEqual({
+      head: true,
+      status: true,
+      diffStat: false,
+      remotes: false,
+      untracked: 'no',
+    });
+    expect(
+      resolveGitProbeRequirements({
+        ...baseCfg,
+        lines: [
+          [
+            { id: '1', type: 'git-changes', part: 'status', untrackedFiles: 'no' },
+            { id: '2', type: 'git-changes', part: 'insertions', untrackedFiles: 'normal' },
+          ],
+        ],
+      }),
+    ).toEqual({
+      head: true,
+      status: true,
+      diffStat: true,
+      remotes: false,
+      untracked: 'normal',
+    });
+
+    // 5. Head-only capability fast path spawns ZERO subprocesses and never clobbers a richer disk cache entry
+    const fullSeed = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 1_796_700_000_000,
+    });
+    expect(fullSeed?.statusUnavailable).toBeUndefined();
+    const headFastHit = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: 1_796_700_000_500,
+      requirements: {
+        head: true,
+        status: false,
+        diffStat: false,
+        remotes: false,
+        untracked: 'auto',
+      },
+      execGit: failIfSpawned,
+    });
+    expect(execCalls).toBe(0);
+    expect(headFastHit?.branch).toBe('feat/config-remotes');
+    expect(headFastHit?.statusUnavailable).toBeUndefined();
+  });
+
+  it('enforces exponential backoff progression, cross-process single-flight locking, adaptive oneshot mode, and hidden __git-refresh worker', async () => {
+    expect(computeGitBackoffMs(1)).toBe(15_000);
+    expect(computeGitBackoffMs(2)).toBe(30_000);
+    expect(computeGitBackoffMs(3)).toBe(60_000);
+    expect(computeGitBackoffMs(4)).toBe(120_000);
+    expect(computeGitBackoffMs(5)).toBe(300_000);
+    expect(computeGitBackoffMs(99)).toBe(300_000);
+
+    const repoDir = initGitRepo('main');
+    const cacheDir = createTempDir('xsl-git-oneshot-cache-');
+    const gitDir = resolveGitDir(repoDir)!;
+    const t0 = 1_796_800_000_000;
+
+    // 1. External active proc-lock skips git spawning immediately and returns `.git/HEAD` fallback
+    const heldLock = acquireProcLock('git', path.resolve(repoDir), { cacheDir, now: t0 });
+    expect(heldLock.status).toBe('acquired');
+    let lockedExecCalls = 0;
+    try {
+      const busyRes = await probeGitStatus(repoDir, {
+        cacheDir,
+        cacheTtlSeconds: 60,
+        now: t0,
+        execGit: async () => {
+          lockedExecCalls += 1;
+          throw new Error('must not run while locked');
+        },
+      });
+      expect(lockedExecCalls).toBe(0);
+      expect(busyRes?.branch).toBe('main');
+      expect(busyRes?.statusUnavailable).toBe(true);
+    } finally {
+      if (heldLock.status === 'acquired') {
+        releaseProcLock(heldLock.handle);
+      }
+    }
+
+    // 2. Oneshot mode on a slow cold repo aborts at softTimeoutMs, persists slowRepo + 15s backoff,
+    // and marks statusUnavailable when no stale positive status exists.
+    let oneshotTimeoutNotified = false;
+    let slowAttempts = 0;
+    const oneshotCold = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0,
+      executionMode: 'oneshot',
+      softTimeoutMs: 30,
+      onOneshotTimeout: () => {
+        oneshotTimeoutNotified = true;
+      },
+      execGit: async (_args, _cwd, _timeoutMs, runOpts) => {
+        slowAttempts += 1;
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 500);
+          timer.unref?.();
+          runOpts?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(Object.assign(new Error('aborted'), { code: 'ABORT_ERR', aborted: true }));
+            },
+            { once: true },
+          );
+        });
+        return '';
+      },
+    });
+    expect(oneshotTimeoutNotified).toBe(true);
+    expect(slowAttempts).toBeGreaterThanOrEqual(1);
+    expect(oneshotCold?.branch).toBe('main');
+    expect(oneshotCold?.statusUnavailable).toBe(true);
+
+    // 3. Within 15s backoff (unchanged core mtimes), spawns neither git nor background refresh worker
+    const spawnedRequests: GitBackgroundRefreshRequest[] = [];
+    const duringBackoff = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 5_000,
+      executionMode: 'oneshot',
+      softTimeoutMs: 30,
+      spawnBackgroundRefresh: (req) => {
+        spawnedRequests.push(req);
+        return true;
+      },
+      execGit: async () => {
+        throw new Error('must not spawn git during active backoff');
+      },
+    });
+    expect(spawnedRequests).toHaveLength(0);
+    expect(duringBackoff?.branch).toBe('main');
+
+    // 4. Breaking backoff early via `.git/index` mtime change on known slowRepo returns immediate
+    // zero-subprocess fallback and spawns ONE lock-protected background refresh worker.
+    bumpMtime(path.join(gitDir, 'index'), 5);
+    const afterMtime = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 6_000,
+      executionMode: 'oneshot',
+      softTimeoutMs: 30,
+      spawnBackgroundRefresh: (req) => {
+        spawnedRequests.push(req);
+        return true;
+      },
+      execGit: async () => {
+        throw new Error('foreground must not spawn git on known slowRepo');
+      },
+    });
+    expect(afterMtime?.branch).toBe('main');
+    expect(spawnedRequests).toHaveLength(1);
+    expect(isProcLockBusy('git', path.resolve(repoDir), { cacheDir, now: t0 + 6_000 })).toBe(true);
+
+    // 5. Concurrent foreground render while background worker holds lock spawns ZERO duplicate workers
+    await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 2,
+      now: t0 + 6_100,
+      executionMode: 'oneshot',
+      softTimeoutMs: 30,
+      spawnBackgroundRefresh: (req) => {
+        spawnedRequests.push(req);
+        return true;
+      },
+    });
+    expect(spawnedRequests).toHaveLength(1);
+
+    // 6. Hidden `__git-refresh` worker adopts lock token, runs direct `-uno` on slowRepo,
+    // writes fresh disk cache, and releases lock cleanly.
+    const req = spawnedRequests[0]!;
+    const workerSeenArgs: string[][] = [];
+    const workerCode = await runGitRefreshCommand(
+      [
+        '--cwd',
+        req.cwd,
+        '--capabilities',
+        'head,status,diffStat,remotes',
+        '--untracked',
+        req.capabilities.untracked,
+        '--cache-dir',
+        cacheDir,
+        '--ttl-seconds',
+        '60',
+        '--timeout-ms',
+        '3000',
+        '--lock-token',
+        req.lockToken,
+      ],
+      {
+        now: t0 + 6_200,
+        execGit: async (args) => {
+          workerSeenArgs.push(args);
+          if (args.includes('status')) {
+            return '# branch.oid aabbccdd11223344\n# branch.head main\n# branch.ab +3 -0\n1 .M N... 100644 100644 100644 111 222 README.md\n';
+          }
+          if (args.includes('diff')) {
+            return '12\t3\tREADME.md\n';
+          }
+          throw new Error('unexpected git call');
+        },
+      },
+    );
+    expect(workerCode).toBe(0);
+    expect(workerSeenArgs.some((a) => a.includes('--untracked-files=no'))).toBe(true);
+    expect(workerSeenArgs.some((a) => a.includes('--untracked-files=normal'))).toBe(false);
+    expect(isProcLockBusy('git', path.resolve(repoDir), { cacheDir, now: t0 + 6_200 })).toBe(false);
+
+    // 7. Subsequent foreground oneshot render hits warmed disk cache immediately with full stats!
+    const warmed = await probeGitStatus(repoDir, {
+      cacheDir,
+      cacheTtlSeconds: 60,
+      now: t0 + 6_500,
+      executionMode: 'oneshot',
+      softTimeoutMs: 30,
+      execGit: async () => {
+        throw new Error('must serve warmed cache without spawning git');
+      },
+    });
+    expect(warmed?.branch).toBe('main');
+    expect(warmed?.dirty).toBe(true);
+    expect(warmed?.insertions).toBe(12);
+    expect(warmed?.deletions).toBe(3);
+    expect(warmed?.ahead).toBe(3);
+    expect(warmed?.statusUnavailable).toBeUndefined();
+
+    // 8. `__git-refresh` remains hidden from `--help` and `help __git-refresh`
+    let helpOut = '';
+    let helpErr = '';
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      helpOut += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      helpErr += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      expect(await runCli(['--help'])).toBe(0);
+      expect(helpOut).not.toContain('__git-refresh');
+      expect(await runCli(['help', '__git-refresh'])).toBe(1);
+      expect(helpErr).toContain('Unknown command');
+    } finally {
+      process.stdout.write = origOut;
+      process.stderr.write = origErr;
     }
   });
 });

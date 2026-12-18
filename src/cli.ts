@@ -94,7 +94,7 @@ function formatMainHelp(): string {
   ].join('\n');
 }
 
-async function handleRender(argv: string[]): Promise<number> {
+async function handleRender(argv: string[], onForceExitNeeded?: () => void): Promise<number> {
   let harness: HarnessId | undefined;
   let format: 'ansi' | 'plain' | 'json' = 'ansi';
   let width: number | undefined;
@@ -216,7 +216,17 @@ async function handleRender(argv: string[]): Promise<number> {
   }
 
   const { runRenderCommand } = await import('./commands/render-cmd.js');
-  return runRenderCommand({ harness, format, width, colorLevel, configPath, skipEnrichers });
+  const code = await runRenderCommand({
+    harness,
+    format,
+    width,
+    colorLevel,
+    configPath,
+    skipEnrichers,
+    onForceExitNeeded,
+  });
+  onForceExitNeeded?.();
+  return code;
 }
 
 async function handleTui(argv: string[]): Promise<number> {
@@ -778,8 +788,18 @@ function looksLikeRenderFlags(argv: string[]): boolean {
   );
 }
 
-export async function runCli(argv: string[]): Promise<number> {
+export interface RunCliRuntimeOptions {
+  onForceExitNeeded?: () => void;
+}
+
+export async function runCli(argv: string[], runtime?: RunCliRuntimeOptions): Promise<number> {
   const first = argv[0];
+
+  if (first === '__git-refresh') {
+    runtime?.onForceExitNeeded?.();
+    const { runGitRefreshCommand } = await import('./commands/git-refresh-cmd.js');
+    return runGitRefreshCommand(argv.slice(1));
+  }
 
   if (first === 'help') {
     const target = argv[1]?.toLowerCase();
@@ -823,7 +843,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
     switch (cmd) {
       case 'render':
-        return handleRender(subArgv);
+        return handleRender(subArgv, runtime?.onForceExitNeeded);
       case 'hook':
         return handleHook(subArgv);
       case 'tui':
@@ -866,11 +886,37 @@ export async function runCli(argv: string[]): Promise<number> {
   // No subcommand given:
   // 1) Explicit render flags or non-TTY piped stdin -> hot-path render
   if (looksLikeRenderFlags(argv) || !process.stdin.isTTY) {
-    return handleRender(argv);
+    return handleRender(argv, runtime?.onForceExitNeeded);
   }
 
   // 2) Interactive TTY with no subcommand -> lazy-load Ink TUI
   return handleTui(argv);
+}
+
+function flushStdoutAndExit(code: number): void {
+  const doExit = (): void => {
+    process.exit(code);
+  };
+  if (process.stdout.writableFinished || !process.stdout.writable) {
+    doExit();
+    return;
+  }
+  let exited = false;
+  const finish = (): void => {
+    if (exited) return;
+    exited = true;
+    clearTimeout(safetyTimer);
+    process.stdout.removeListener('error', finish);
+    doExit();
+  };
+  const safetyTimer = setTimeout(finish, 250);
+  safetyTimer.unref();
+  process.stdout.once('error', finish);
+  try {
+    process.stdout.write('', finish);
+  } catch {
+    finish();
+  }
 }
 
 /**
@@ -890,8 +936,17 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
-  void runCli(process.argv.slice(2))
+  let forceExitNeeded = false;
+  void runCli(process.argv.slice(2), {
+    onForceExitNeeded: () => {
+      forceExitNeeded = true;
+    },
+  })
     .then((code) => {
+      if (forceExitNeeded) {
+        flushStdoutAndExit(code);
+        return;
+      }
       if (code !== 0) {
         process.exitCode = code;
       }
@@ -899,6 +954,10 @@ if (isDirectExecution()) {
     .catch((error: unknown) => {
       const msg = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Error: ${msg}\n`);
+      if (forceExitNeeded) {
+        flushStdoutAndExit(1);
+        return;
+      }
       process.exitCode = 1;
     });
 }

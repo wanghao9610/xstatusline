@@ -47,25 +47,15 @@ import { getIconSet, getTheme } from '../render/themes.js';
 import { setFiveHourForecast } from '../widgets/quota.js';
 import { evaluateLines } from '../widgets/registry.js';
 import type {
+  GitExecutionMode,
+  GitProbeRequirements,
+  GitUntrackedMode,
   NormalizedStatusContext,
   PrimaryHarnessId,
   RenderPipelineOptions,
   ResolvedStatuslineConfig,
   WidgetContext,
 } from './types.js';
-
-const VCS_WIDGET_TYPES: readonly WidgetType[] = [
-  'git-branch',
-  'git-changes',
-  'git-sha',
-  'git-worktree',
-  'git-remote',
-  'git-fork',
-  'git-ci-status',
-  'pr-status',
-  'vcs-revision',
-  'git-root-dir',
-];
 
 const CLAUDE_SETTINGS_WIDGET_TYPES: readonly WidgetType[] = [
   'sandbox',
@@ -84,6 +74,7 @@ export interface PipelineResult {
   plain: string;
   durationMs: number;
   configWarnings?: string[];
+  hasAbandonedChildren?: boolean;
 }
 
 export interface PreviewRenderOptions {
@@ -180,6 +171,90 @@ function needsFiveHourForecast(config: ResolvedStatuslineConfig): boolean {
   return false;
 }
 
+/**
+ * Compute minimal on-demand Git probe requirements from the active widgets in `config.lines`.
+ * Returns `null` when no VCS widgets are configured so git probing can be skipped completely.
+ */
+export function resolveGitProbeRequirements(
+  config: ResolvedStatuslineConfig,
+): GitProbeRequirements | null {
+  let hasVcsWidget = false;
+  let head = false;
+  let status = false;
+  let diffStat = false;
+  let remotes = false;
+  let untrackedRank = -1; // -1 = unset, 0 = 'no', 1 = 'auto', 2 = 'normal'
+
+  for (const line of config.lines) {
+    for (const w of line) {
+      switch (w.type) {
+        case 'git-branch':
+          hasVcsWidget = true;
+          head = true;
+          if (w.clickable === true) {
+            remotes = true;
+          }
+          break;
+        case 'git-sha':
+        case 'git-worktree':
+        case 'git-root-dir':
+        case 'vcs-revision':
+          hasVcsWidget = true;
+          head = true;
+          break;
+        case 'git-remote':
+        case 'git-fork':
+        case 'pr-status':
+        case 'git-ci-status':
+          hasVcsWidget = true;
+          head = true;
+          remotes = true;
+          break;
+        case 'git-changes': {
+          hasVcsWidget = true;
+          head = true;
+          status = true;
+          if (
+            ((w.part === undefined || w.part === 'all') && w.showDiffStat !== false) ||
+            w.part === 'insertions' ||
+            w.part === 'deletions'
+          ) {
+            diffStat = true;
+          }
+          const mode: GitUntrackedMode =
+            w.untrackedFiles === 'normal' ||
+            w.untrackedFiles === 'no' ||
+            w.untrackedFiles === 'auto'
+              ? w.untrackedFiles
+              : 'auto';
+          const rank = mode === 'normal' ? 2 : mode === 'auto' ? 1 : 0;
+          if (rank > untrackedRank) {
+            untrackedRank = rank;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  if (!hasVcsWidget) {
+    return null;
+  }
+
+  const untracked: GitUntrackedMode =
+    untrackedRank === 2 ? 'normal' : untrackedRank === 0 ? 'no' : 'auto';
+
+  return {
+    head,
+    status,
+    diffStat,
+    remotes,
+    untracked,
+  };
+}
+
 async function enrichVcs(
   status: NormalizedStatusContext,
   options: {
@@ -188,6 +263,10 @@ async function enrichVcs(
     cacheTtlSeconds?: number;
     env?: NodeJS.ProcessEnv;
     softDeadlineMs?: number;
+    requirements?: GitProbeRequirements;
+    executionMode?: GitExecutionMode;
+    onAbandonedChildPids?: (pids: number[]) => void;
+    onOneshotTimeout?: () => void;
   },
 ): Promise<NormalizedStatusContext> {
   const cwd = resolveWorkspaceCwd(status.workspace);
@@ -224,7 +303,12 @@ async function enrichVcs(
     ...(options.now !== undefined ? { now: options.now } : {}),
     cacheDir: options.cacheDir,
     cacheTtlSeconds: options.cacheTtlSeconds,
+    ...(options.env ? { env: options.env } : {}),
     ...(gitSoftTimeoutMs !== undefined ? { softTimeoutMs: gitSoftTimeoutMs } : {}),
+    ...(options.requirements ? { requirements: options.requirements } : {}),
+    ...(options.executionMode ? { executionMode: options.executionMode } : {}),
+    ...(options.onAbandonedChildPids ? { onAbandonedChildPids: options.onAbandonedChildPids } : {}),
+    ...(options.onOneshotTimeout ? { onOneshotTimeout: options.onOneshotTimeout } : {}),
   });
 }
 
@@ -235,6 +319,7 @@ async function renderFromContext(
   startMs: number,
   allowCustomCommands?: boolean,
   configWarnings?: string[],
+  hasAbandonedChildren?: boolean,
 ): Promise<PipelineResult> {
   const theme = getTheme(resolvedConfig.theme);
   const icons = getIconSet(resolvedConfig.iconStyle);
@@ -271,6 +356,7 @@ async function renderFromContext(
     plain,
     durationMs,
     ...(configWarnings && configWarnings.length > 0 ? { configWarnings } : {}),
+    ...(hasAbandonedChildren ? { hasAbandonedChildren: true } : {}),
   };
 }
 
@@ -352,6 +438,7 @@ export async function runPipeline(
 
   const resolvedConfig = resolveConfigForHarness(rawConfig, status.harness.id);
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
+  let hasAbandonedChildren = false;
 
   if (!options?.skipEnrichers) {
     const softBudgetMs =
@@ -365,7 +452,8 @@ export async function runPipeline(
     const effectiveCacheDir =
       explicitCacheDir ??
       (options?.env && options.env !== process.env ? getDefaultCacheDir(options.env) : undefined);
-    const needVcs = hasAnyWidget(activeWidgets, VCS_WIDGET_TYPES);
+    const gitRequirements = resolveGitProbeRequirements(resolvedConfig);
+    const needVcs = gitRequirements !== null;
     const needTurns = activeWidgets.has('turn-count');
     const needCompactions =
       activeWidgets.has('compaction-count') || activeWidgets.has('turn-count');
@@ -426,6 +514,16 @@ export async function runPipeline(
               cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
               ...(options?.env ? { env: options.env } : {}),
               ...(softDeadlineMs !== undefined ? { softDeadlineMs } : {}),
+              requirements: gitRequirements,
+              ...(options?.gitExecutionMode ? { executionMode: options.gitExecutionMode } : {}),
+              onAbandonedChildPids: (pids) => {
+                if (pids.length > 0) {
+                  hasAbandonedChildren = true;
+                }
+              },
+              onOneshotTimeout: () => {
+                hasAbandonedChildren = true;
+              },
             })
           : Promise.resolve(status),
         enrichTranscript(status, {
@@ -611,6 +709,7 @@ export async function runPipeline(
     startMs,
     options?.allowCustomCommands,
     configWarnings,
+    hasAbandonedChildren,
   );
 }
 

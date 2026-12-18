@@ -165,6 +165,7 @@ export function createCodexMcpRenderFn(
         skipEnrichers: options.skipEnrichers,
         ...(options.now !== undefined ? { now } : {}),
         gitSoftTimeoutMs,
+        gitExecutionMode: 'daemon',
         speed,
         codexSessionState,
       });

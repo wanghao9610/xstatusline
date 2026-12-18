@@ -1,13 +1,44 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import type { NormalizedStatusContext } from '../core/types.js';
-import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
+import { fileURLToPath } from 'node:url';
+import type {
+  GitExecutionMode,
+  GitProbeRequirements,
+  NormalizedStatusContext,
+} from '../core/types.js';
+import {
+  BoundedSpawnError,
+  DEFAULT_MAX_BUFFER_BYTES,
+  boundedExecFile,
+} from '../utils/bounded-spawn.js';
+import {
+  DEFAULT_PROC_LOCK_LEASE_MS,
+  acquireProcLock,
+  adoptProcLock,
+  isExpectedChildAlive,
+  registerProcLockChild,
+  releaseProcLock,
+  updateProcLock,
+  type ProcLockHandle,
+} from '../utils/proc-lock.js';
+import { getDefaultCacheDir, readCacheEntry, writeCache } from './cache.js';
 
-const execFileAsync = promisify(execFile);
+export interface GitCommandRunOptions {
+  signal?: AbortSignal;
+  onSpawn?: (pid: number) => void;
+  onAbandon?: (pid: number) => void;
+  env?: NodeJS.ProcessEnv;
+}
 
-export type GitCommandRunner = (args: string[], cwd: string, timeoutMs: number) => Promise<string>;
+export type GitCommandRunner = (
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  options?: GitCommandRunOptions,
+) => Promise<string>;
+
+export type GitMode = 'auto' | 'head-only' | 'off';
 
 export interface GitMtimeFingerprint {
   gitDir: string;
@@ -18,13 +49,34 @@ export interface GitMtimeFingerprint {
   upstreamRefMtimeMs?: number | null;
 }
 
+export interface ProbedGitCapabilities {
+  head: boolean;
+  status: boolean;
+  diffStat: boolean;
+  remotes: boolean;
+  untracked: boolean;
+}
+
+export interface GitBackgroundRefreshRequest {
+  cwd: string;
+  capabilities: GitProbeRequirements;
+  cacheDir?: string;
+  cacheTtlSeconds?: number;
+  timeoutMs: number;
+  lockToken: string;
+  env: NodeJS.ProcessEnv;
+}
+
 export interface GitEnrichOptions {
   timeoutMs?: number;
   /**
-   * Optional soft timeout (ms) for long-lived daemons (e.g. Codex MCP).
-   * When a cache miss takes longer than `softTimeoutMs`, returns stale positive cache or
-   * zero-subprocess `.git/HEAD` fallback immediately while the full git probe completes in
-   * the background and populates the cache for subsequent polls.
+   * Optional soft timeout (ms) for bounded git probing.
+   * - In `'daemon'` mode (default when `softTimeoutMs` is passed without `executionMode: 'oneshot'`),
+   *   returns stale positive cache or zero-subprocess `.git/HEAD` fallback immediately while the
+   *   full git probe finishes in-process and populates the cache for subsequent polls.
+   * - In `'oneshot'` mode (used by short-lived CLI `render` calls), aborts and SIGKILLs in-flight
+   *   git process groups at `softTimeoutMs`, persists `slowRepo` + exponential backoff, retains any
+   *   abandoned child PIDs in the cross-process lock, and returns immediate fallback.
    */
   softTimeoutMs?: number;
   cacheTtlMs?: number;
@@ -39,6 +91,22 @@ export interface GitEnrichOptions {
   now?: number;
   /** Injectable git command runner for deterministic unit tests. */
   execGit?: GitCommandRunner;
+  /** On-demand capability requirements derived from active statusline widgets. */
+  requirements?: GitProbeRequirements;
+  /** Execution strategy: `'oneshot'` for short-lived CLI renders or `'daemon'` for MCP servers. */
+  executionMode?: GitExecutionMode;
+  /** Environment override for deterministic `XSTATUSLINE_GIT_MODE` / cache / git resolution. */
+  env?: NodeJS.ProcessEnv;
+  /** Pre-acquired cross-process lock token adopted by the detached `__git-refresh` worker. */
+  lockToken?: string;
+  /** Prevent spawning detached `__git-refresh` workers (set inside the refresh worker itself). */
+  skipBackgroundSpawn?: boolean;
+  /** Injectable detached background worker spawner for deterministic unit tests. */
+  spawnBackgroundRefresh?: (args: GitBackgroundRefreshRequest) => boolean;
+  /** Observer invoked whenever git probing SIGKILLs/abandons one or more child PIDs. */
+  onAbandonedChildPids?: (pids: number[]) => void;
+  /** Internal observer invoked when oneshot mode aborts due to `softTimeoutMs` expiry. */
+  onOneshotTimeout?: () => void;
 }
 
 export interface GitProbeResult {
@@ -55,6 +123,12 @@ export interface GitProbeResult {
   behind?: number;
   insertions?: number;
   deletions?: number;
+  /**
+   * Set when git status could not be probed, no stale positive cache was merged,
+   * and there is no live positive diff evidence, so `git-changes` suppresses output
+   * instead of falsely displaying clean `✓`.
+   */
+  statusUnavailable?: boolean;
   remoteHost?: string;
   remoteOwner?: string;
   remoteRepo?: string;
@@ -68,6 +142,60 @@ export interface ParsedGitRemote {
   host: string;
   owner?: string;
   repo: string;
+}
+
+export interface GitConfigRemotesResult {
+  readable: boolean;
+  hasIncludes: boolean;
+  originUrl?: string;
+  upstreamUrl?: string;
+  trackedRemoteName?: string;
+  trackedRemoteUrl?: string;
+  parsedRemote: ParsedGitRemote | null;
+  parsedUpstream: ParsedGitRemote | null;
+  isFork?: boolean;
+  needsFallback: boolean;
+}
+
+export const DEFAULT_GIT_PROBE_REQUIREMENTS: GitProbeRequirements = {
+  head: true,
+  status: true,
+  diffStat: true,
+  remotes: true,
+  untracked: 'auto',
+};
+
+export const GIT_BACKOFF_SCHEDULE_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
+export const SELF_HEAL_UNTRACKED_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * Compute exponential backoff cooldown (ms) from consecutive timeout count:
+ * `1 -> 15s, 2 -> 30s, 3 -> 60s, 4 -> 120s, 5+ -> 300s`.
+ */
+export function computeGitBackoffMs(consecutiveTimeouts: number): number {
+  if (!Number.isFinite(consecutiveTimeouts) || consecutiveTimeouts <= 1) {
+    return GIT_BACKOFF_SCHEDULE_MS[0];
+  }
+  const idx = Math.min(
+    GIT_BACKOFF_SCHEDULE_MS.length - 1,
+    Math.max(0, Math.floor(consecutiveTimeouts) - 1),
+  );
+  return GIT_BACKOFF_SCHEDULE_MS[idx]!;
+}
+
+/**
+ * Resolve the environment escape hatch `XSTATUSLINE_GIT_MODE=auto|head-only|off`
+ * (case-insensitive, defaults to `'auto'`).
+ */
+export function resolveGitMode(env: NodeJS.ProcessEnv = process.env): GitMode {
+  const raw = env.XSTATUSLINE_GIT_MODE?.trim().toLowerCase();
+  if (raw === 'off') {
+    return 'off';
+  }
+  if (raw === 'head-only') {
+    return 'head-only';
+  }
+  return 'auto';
 }
 
 /**
@@ -132,14 +260,21 @@ export function parseGitRemoteUrl(remoteUrl: string | null | undefined): ParsedG
   };
 }
 
-interface CachedGitProbe {
+export interface CachedGitProbe {
   isRepo: boolean;
   fingerprint?: GitMtimeFingerprint | null;
   data?: GitProbeResult;
   degraded?: boolean;
+  probedCapabilities?: ProbedGitCapabilities;
+  consecutiveTimeouts?: number;
+  slowRepo?: boolean;
+  backoffUntil?: number;
+  lastFullUntrackedAttemptAt?: number;
+  consecutiveFastUnoSuccesses?: number;
 }
 
 export const DEFAULT_GIT_TIMEOUT_MS = 1_500;
+const DEFAULT_ONESHOT_SOFT_TIMEOUT_MS = 300;
 const BACKGROUND_GIT_TIMEOUT_MS = 3_000;
 const FALLBACK_STATUS_TIMEOUT_MS = 800;
 const BACKGROUND_FALLBACK_STATUS_TIMEOUT_MS = 1_500;
@@ -150,12 +285,12 @@ const STALE_FALLBACK_TTL_MS = 10 * 60 * 1000;
  * cleanly in JSON (`Infinity` serializes to `null`) and invalidate strictly via mtime.
  */
 const MTIME_ONLY_CACHE_TTL_MS = 1000 * 365 * 24 * 60 * 60 * 1000;
-const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const MAX_GITDIR_FILE_BYTES = 8192;
 const MAX_GIT_CONFIG_BYTES = 256 * 1024;
 const MAX_PACKED_REFS_BYTES = 2 * 1024 * 1024;
 const MAX_WALK_UP_DEPTH = 64;
 const MAX_SOFT_CACHE_ENTRIES = 64;
+const GIT_EXPECTED_CHILD_COMMANDS = ['git'] as const;
 
 interface ResolvedGitLocation {
   gitDir: string;
@@ -166,6 +301,8 @@ interface InternalProbeOutcome {
   result: GitProbeResult | null;
   wroteDiskCache: boolean;
   degraded: boolean;
+  aborted?: boolean;
+  probedCapabilities?: ProbedGitCapabilities;
 }
 
 interface PartialLiveGitData {
@@ -179,21 +316,32 @@ interface PartialLiveGitData {
 
 interface InFlightGitProbe {
   fingerprint: GitMtimeFingerprint | null;
+  requirements: GitProbeRequirements;
   promise: Promise<InternalProbeOutcome>;
   partialLive: PartialLiveGitData;
+  abortController: AbortController;
 }
 
 interface DaemonFallbackEntry {
   fingerprint: GitMtimeFingerprint | null;
   data: GitProbeResult;
   degraded: boolean;
+  probedCapabilities?: ProbedGitCapabilities;
   createdAt: number;
   expiresAt: number;
+}
+
+interface InProcessGitLock {
+  fingerprint: GitMtimeFingerprint | null;
+  handle: ProcLockHandle;
+  abortController: AbortController;
+  abandonedChildPids: Set<number>;
 }
 
 const inFlightGitProbes = new Map<string, InFlightGitProbe>();
 const daemonFallbackCache = new Map<string, DaemonFallbackEntry>();
 const latestSoftProbeSeq = new Map<string, number>();
+const inProcessGitLocks = new Map<string, InProcessGitLock>();
 let softProbeSeqCounter = 0;
 
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -206,6 +354,76 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
     }
   }
   map.set(key, value);
+}
+
+function normalizeRequirements(raw?: GitProbeRequirements): GitProbeRequirements {
+  if (!raw) {
+    return { ...DEFAULT_GIT_PROBE_REQUIREMENTS };
+  }
+  return {
+    head: raw.head,
+    status: raw.status,
+    diffStat: raw.diffStat,
+    remotes: raw.remotes,
+    untracked:
+      raw.untracked === 'normal' || raw.untracked === 'no' || raw.untracked === 'auto'
+        ? raw.untracked
+        : 'auto',
+  };
+}
+
+function getCachedCapabilities(cached: CachedGitProbe): ProbedGitCapabilities {
+  if (cached.probedCapabilities) {
+    return cached.probedCapabilities;
+  }
+  // Legacy cache entries without `probedCapabilities` default to all covered except `untracked = !degraded`.
+  return {
+    head: true,
+    status: true,
+    diffStat: true,
+    remotes: true,
+    untracked: cached.degraded !== true,
+  };
+}
+
+/**
+ * Determine whether a cached git probe entry satisfies all requested `requirements`.
+ */
+export function cacheCoversRequirements(
+  cached: Pick<CachedGitProbe, 'probedCapabilities' | 'degraded'>,
+  requirements: GitProbeRequirements,
+): boolean {
+  const probed = getCachedCapabilities({ isRepo: true, ...cached });
+  if (requirements.head && !probed.head) return false;
+  if (requirements.status && !probed.status) return false;
+  if (requirements.diffStat && !probed.diffStat) return false;
+  if (requirements.remotes && !probed.remotes) return false;
+  if (requirements.status && requirements.untracked === 'normal' && !probed.untracked) {
+    return false;
+  }
+  return true;
+}
+
+function requirementsCover(existing: GitProbeRequirements, needed: GitProbeRequirements): boolean {
+  if (needed.head && !existing.head) return false;
+  if (needed.status && !existing.status) return false;
+  if (needed.diffStat && !existing.diffStat) return false;
+  if (needed.remotes && !existing.remotes) return false;
+  if (needed.status && needed.untracked === 'normal' && existing.untracked !== 'normal') {
+    return false;
+  }
+  if (needed.status && needed.untracked === 'auto' && existing.untracked === 'no') {
+    return false;
+  }
+  return true;
+}
+
+function canonicalizePath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
 }
 
 /**
@@ -472,6 +690,215 @@ function readRefMtimeMs(
   return statMtimeMs(path.join(commonDir ?? gitDir, 'packed-refs'));
 }
 
+function stripGitConfigComment(raw: string): string {
+  let inQuote = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inQuote) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote && (ch === '#' || ch === ';')) {
+      return raw.slice(0, i);
+    }
+  }
+  return raw;
+}
+
+function parseGitConfigValue(rawVal: string): string {
+  const cleaned = stripGitConfigComment(rawVal).trim();
+  if (!cleaned) {
+    return '';
+  }
+  if (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) {
+    return cleaned.slice(1, -1).replace(/\\(.)/g, '$1');
+  }
+  return cleaned;
+}
+
+/**
+ * Zero-subprocess parser for `.git/config` (`path.join(commonDir ?? gitDir, 'config')`, bounded
+ * by `MAX_GIT_CONFIG_BYTES`). Parses `[remote "origin"]`, `[remote "upstream"]`, and the tracked
+ * branch remote's `url = ...`, and detects `[include]` / `[includeIf ...]` / `[url ...]` /
+ * `config.worktree` sections so callers know when to fall back to `git remote get-url`.
+ */
+export function readGitRemotesFromConfig(
+  gitDir: string,
+  branchName?: string,
+): GitConfigRemotesResult {
+  const commonDir = resolveCommonGitDir(gitDir);
+  const configDir = commonDir ?? gitDir;
+  const configPath = path.join(configDir, 'config');
+
+  let hasWorktreeConfig = false;
+  if (commonDir && canonicalizePath(commonDir) !== canonicalizePath(gitDir)) {
+    try {
+      hasWorktreeConfig = fs.statSync(path.join(gitDir, 'config.worktree')).isFile();
+    } catch {
+      hasWorktreeConfig = false;
+    }
+  }
+
+  let content: string;
+  try {
+    const stat = fs.statSync(configPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_GIT_CONFIG_BYTES) {
+      return {
+        readable: false,
+        hasIncludes: false,
+        parsedRemote: null,
+        parsedUpstream: null,
+        needsFallback: true,
+      };
+    }
+    content = fs.readFileSync(configPath, 'utf8');
+  } catch {
+    return {
+      readable: false,
+      hasIncludes: false,
+      parsedRemote: null,
+      parsedUpstream: null,
+      needsFallback: true,
+    };
+  }
+
+  let hasIncludes = false;
+  let hasUrlRewrite = false;
+  let currentRemote: string | null = null;
+  let inTargetBranch = false;
+  let trackedRemoteName: string | undefined;
+  const remoteUrls = new Map<string, string>();
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      continue;
+    }
+
+    if (trimmed.startsWith('[')) {
+      currentRemote = null;
+      inTargetBranch = false;
+      const header = stripGitConfigComment(trimmed).trim();
+
+      if (/^\[include(?:if)?(?:\s|$|\])/i.test(header)) {
+        hasIncludes = true;
+        continue;
+      }
+      if (/^\[url(?:\s|$|\])/i.test(header)) {
+        hasUrlRewrite = true;
+        continue;
+      }
+
+      const remoteMatch = /^\[remote\s+"((?:\\.|[^"\\])+)"\]$/i.exec(header);
+      if (remoteMatch) {
+        currentRemote = remoteMatch[1]!.replace(/\\(.)/g, '$1');
+        continue;
+      }
+
+      const legacyRemoteMatch = /^\[remote\.([^\]\s]+)\]$/i.exec(header);
+      if (legacyRemoteMatch) {
+        currentRemote = legacyRemoteMatch[1]!;
+        continue;
+      }
+
+      if (branchName) {
+        const branchMatch = /^\[branch\s+"((?:\\.|[^"\\])+)"\]$/i.exec(header);
+        if (branchMatch) {
+          const parsedName = branchMatch[1]!.replace(/\\(.)/g, '$1');
+          inTargetBranch = parsedName === branchName;
+        }
+      }
+      continue;
+    }
+
+    if (!currentRemote && !inTargetBranch) {
+      continue;
+    }
+
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) {
+      continue;
+    }
+
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const val = parseGitConfigValue(trimmed.slice(eqIdx + 1));
+    if (!val) {
+      continue;
+    }
+
+    if (currentRemote && key === 'url') {
+      if (!remoteUrls.has(currentRemote)) {
+        remoteUrls.set(currentRemote, val);
+      }
+    } else if (inTargetBranch && key === 'remote') {
+      if (val !== '.' && !val.includes('..') && !val.includes('\0')) {
+        trackedRemoteName = val;
+      }
+    }
+  }
+
+  const originUrl = remoteUrls.get('origin');
+  const upstreamUrl = remoteUrls.get('upstream');
+  const trackedRemoteUrl = trackedRemoteName ? remoteUrls.get(trackedRemoteName) : undefined;
+
+  const parsedOrigin = originUrl ? parseGitRemoteUrl(originUrl) : null;
+  const parsedUpstream = upstreamUrl ? parseGitRemoteUrl(upstreamUrl) : null;
+
+  let parsedRemote = parsedOrigin;
+  let trackedFallbackNeeded = false;
+  if (!parsedRemote && trackedRemoteName && trackedRemoteName !== 'origin') {
+    if (trackedRemoteName === 'upstream') {
+      parsedRemote = parsedUpstream;
+    } else if (trackedRemoteUrl) {
+      parsedRemote = parseGitRemoteUrl(trackedRemoteUrl);
+      if (!parsedRemote) {
+        trackedFallbackNeeded = true;
+      }
+    } else {
+      trackedFallbackNeeded = true;
+    }
+  }
+
+  const primaryRemote = parsedOrigin ?? parsedRemote;
+  const isFork = parsedUpstream
+    ? primaryRemote
+      ? remotesDiffer(primaryRemote, parsedUpstream)
+      : false
+    : undefined;
+
+  const originUnparseable = originUrl !== undefined && !parsedOrigin;
+  const upstreamUnparseable = upstreamUrl !== undefined && !parsedUpstream;
+  const needsFallback =
+    hasIncludes ||
+    hasUrlRewrite ||
+    hasWorktreeConfig ||
+    originUnparseable ||
+    upstreamUnparseable ||
+    trackedFallbackNeeded;
+
+  return {
+    readable: true,
+    hasIncludes,
+    ...(originUrl !== undefined ? { originUrl } : {}),
+    ...(upstreamUrl !== undefined ? { upstreamUrl } : {}),
+    ...(trackedRemoteName !== undefined ? { trackedRemoteName } : {}),
+    ...(trackedRemoteUrl !== undefined ? { trackedRemoteUrl } : {}),
+    parsedRemote,
+    parsedUpstream,
+    ...(isFork !== undefined ? { isFork } : {}),
+    needsFallback,
+  };
+}
+
 function resolveBranchUpstreamTrackingRef(configDir: string, branchName: string): string | null {
   try {
     const configPath = path.join(configDir, 'config');
@@ -493,9 +920,10 @@ function resolveBranchUpstreamTrackingRef(configDir: string, branchName: string)
         if (inTargetBranch) {
           break;
         }
-        const sectionMatch = /^\[branch\s+"((?:\\.|[^"\\])+)"\]$/i.exec(trimmed);
+        const header = stripGitConfigComment(trimmed).trim();
+        const sectionMatch = /^\[branch\s+"((?:\\.|[^"\\])+)"\]$/i.exec(header);
         if (sectionMatch) {
-          const parsedName = sectionMatch[1].replace(/\\(.)/g, '$1');
+          const parsedName = sectionMatch[1]!.replace(/\\(.)/g, '$1');
           inTargetBranch = parsedName === branchName;
         } else {
           inTargetBranch = false;
@@ -510,11 +938,7 @@ function resolveBranchUpstreamTrackingRef(configDir: string, branchName: string)
         continue;
       }
       const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
-      const val = trimmed
-        .slice(eqIdx + 1)
-        .replace(/\s+[#;].*$/, '')
-        .trim()
-        .replace(/^"(.*)"$/, '$1');
+      const val = parseGitConfigValue(trimmed.slice(eqIdx + 1));
       if (key === 'remote' && val) {
         remote = val;
       } else if (key === 'merge' && val) {
@@ -619,6 +1043,25 @@ function fingerprintsMatch(
   );
 }
 
+/**
+ * Compare core local `.git` mtimes (`gitDir`, `HEAD`, `index`, active branch ref)
+ * used to decide whether an active backoff window should break early.
+ */
+function coreFingerprintsMatch(
+  cached: GitMtimeFingerprint | null | undefined,
+  current: GitMtimeFingerprint | null,
+): boolean {
+  if (!cached || !current) {
+    return false;
+  }
+  return (
+    cached.gitDir === current.gitDir &&
+    cached.headMtimeMs === current.headMtimeMs &&
+    cached.indexMtimeMs === current.indexMtimeMs &&
+    (cached.refMtimeMs ?? null) === (current.refMtimeMs ?? null)
+  );
+}
+
 function resolveGitCacheStrategy(options?: GitEnrichOptions): {
   effectiveTtlMs: number;
   bypassCache: boolean;
@@ -645,6 +1088,17 @@ function resolveGitCacheStrategy(options?: GitEnrichOptions): {
   return { effectiveTtlMs: DEFAULT_CACHE_TTL_MS, bypassCache: false };
 }
 
+function resolveEffectiveCacheDir(options?: GitEnrichOptions): string | undefined {
+  const explicit = options?.cacheDir?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  if (options?.env && options.env !== process.env) {
+    return getDefaultCacheDir(options.env);
+  }
+  return undefined;
+}
+
 function remotesDiffer(a: ParsedGitRemote, b: ParsedGitRemote): boolean {
   return (
     a.host.toLowerCase() !== b.host.toLowerCase() ||
@@ -653,14 +1107,22 @@ function remotesDiffer(a: ParsedGitRemote, b: ParsedGitRemote): boolean {
   );
 }
 
-async function defaultRunGit(args: string[], cwd: string, timeoutMs: number): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
+async function defaultRunGit(
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+  runOptions?: GitCommandRunOptions,
+): Promise<string> {
+  const baseEnv = runOptions?.env ?? process.env;
+  const { stdout } = await boundedExecFile('git', args, {
     cwd,
-    timeout: timeoutMs,
-    maxBuffer: MAX_BUFFER_BYTES,
-    windowsHide: true,
+    timeoutMs,
+    maxBufferBytes: DEFAULT_MAX_BUFFER_BYTES,
+    signal: runOptions?.signal,
+    onSpawn: runOptions?.onSpawn,
+    onAbandon: runOptions?.onAbandon,
     env: {
-      ...process.env,
+      ...baseEnv,
       GIT_OPTIONAL_LOCKS: '0',
       GIT_TERMINAL_PROMPT: '0',
       LC_ALL: 'C',
@@ -669,9 +1131,23 @@ async function defaultRunGit(args: string[], cwd: string, timeoutMs: number): Pr
   return stdout;
 }
 
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  if (err instanceof BoundedSpawnError && err.aborted) {
+    return true;
+  }
+  const rec = err as { aborted?: unknown; code?: unknown; name?: unknown };
+  return rec.aborted === true || rec.code === 'ABORT_ERR' || rec.name === 'AbortError';
+}
+
 function isTimeoutOrBufferError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
     return false;
+  }
+  if (err instanceof BoundedSpawnError) {
+    return err.timedOut === true || err.aborted === true || err.maxBufferExceeded === true;
   }
   const rec = err as {
     killed?: unknown;
@@ -679,14 +1155,24 @@ function isTimeoutOrBufferError(err: unknown): boolean {
     code?: unknown;
     name?: unknown;
     message?: unknown;
+    timedOut?: unknown;
+    aborted?: unknown;
+    maxBufferExceeded?: unknown;
   };
+  if (rec.timedOut === true || rec.aborted === true || rec.maxBufferExceeded === true) {
+    return true;
+  }
   if (rec.killed === true) {
     return true;
   }
   if (rec.signal === 'SIGTERM' || rec.signal === 'SIGKILL') {
     return true;
   }
-  if (rec.code === 'ETIMEDOUT' || rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+  if (
+    rec.code === 'ETIMEDOUT' ||
+    rec.code === 'ABORT_ERR' ||
+    rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+  ) {
     return true;
   }
   if (rec.name === 'TimeoutError' || rec.name === 'AbortError') {
@@ -735,9 +1221,10 @@ function runGit(
   cwd: string,
   timeoutMs: number,
   runner: GitCommandRunner = defaultRunGit,
+  runOptions?: GitCommandRunOptions,
 ): Promise<string> {
   const safeArgs = args[0] === '--no-optional-locks' ? args : ['--no-optional-locks', ...args];
-  return runner(safeArgs, cwd, timeoutMs);
+  return runner(safeArgs, cwd, timeoutMs, runOptions);
 }
 
 function parsePorcelainV2Status(stdout: string): {
@@ -796,8 +1283,8 @@ function parsePorcelainV2Status(stdout: string): {
     if (line.startsWith('# branch.ab ')) {
       const match = /\+(\d+)\s+-(\d+)/.exec(line);
       if (match) {
-        ahead = Number.parseInt(match[1], 10);
-        behind = Number.parseInt(match[2], 10);
+        ahead = Number.parseInt(match[1]!, 10);
+        behind = Number.parseInt(match[2]!, 10);
       }
       continue;
     }
@@ -848,8 +1335,8 @@ function parseNumstat(stdout: string): { insertions: number; deletions: number }
     if (!line) continue;
     const parts = line.split('\t');
     if (parts.length < 2) continue;
-    const added = Number.parseInt(parts[0], 10);
-    const removed = Number.parseInt(parts[1], 10);
+    const added = Number.parseInt(parts[0]!, 10);
+    const removed = Number.parseInt(parts[1]!, 10);
     if (Number.isFinite(added)) insertions += added;
     if (Number.isFinite(removed)) deletions += removed;
   }
@@ -867,8 +1354,8 @@ function parseRevParseOutput(
   if (lines.length < 2) {
     return {};
   }
-  const gitDir = path.resolve(cwd, lines[0]);
-  const commonDir = path.resolve(cwd, lines[1]);
+  const gitDir = path.resolve(cwd, lines[0]!);
+  const commonDir = path.resolve(cwd, lines[1]!);
   const repoRoot = lines[2] ? path.resolve(cwd, lines[2]) : undefined;
   let worktree: string | undefined;
   if (gitDir !== commonDir) {
@@ -880,39 +1367,33 @@ function parseRevParseOutput(
   };
 }
 
-async function resolveWorktreeAndRemotes(
-  cwd: string,
+async function resolveRemotesFromSubprocess(
   timeoutMs: number,
-  runner: GitCommandRunner,
-  worktreeRes: PromiseSettledResult<string>,
-  remoteRes: PromiseSettledResult<string>,
-  upstreamRemoteRes: PromiseSettledResult<string>,
+  runTrackedGit: (args: string[], cmdTimeoutMs: number) => Promise<string>,
+  remoteRes: PromiseSettledResult<string> | undefined,
+  upstreamRemoteRes: PromiseSettledResult<string> | undefined,
   upstreamRemoteName?: string,
+  signal?: AbortSignal,
 ): Promise<{
-  worktree?: string;
-  repoRoot?: string;
   parsedRemote: ParsedGitRemote | null;
   parsedUpstream: ParsedGitRemote | null;
   isFork?: boolean;
 }> {
-  const { worktree, repoRoot } =
-    worktreeRes.status === 'fulfilled' ? parseRevParseOutput(worktreeRes.value, cwd) : {};
-  const parsedOrigin = remoteRes.status === 'fulfilled' ? parseGitRemoteUrl(remoteRes.value) : null;
+  const parsedOrigin =
+    remoteRes?.status === 'fulfilled' ? parseGitRemoteUrl(remoteRes.value) : null;
   const parsedUpstream =
-    upstreamRemoteRes.status === 'fulfilled' ? parseGitRemoteUrl(upstreamRemoteRes.value) : null;
+    upstreamRemoteRes?.status === 'fulfilled' ? parseGitRemoteUrl(upstreamRemoteRes.value) : null;
 
   let parsedRemote = parsedOrigin;
   // Fall back to the active branch's tracked upstream remote when `origin` does not exist.
   if (!parsedRemote && upstreamRemoteName && upstreamRemoteName !== 'origin') {
     if (upstreamRemoteName === 'upstream') {
       parsedRemote = parsedUpstream;
-    } else {
+    } else if (!signal?.aborted) {
       try {
-        const trackedUrl = await runGit(
+        const trackedUrl = await runTrackedGit(
           ['remote', 'get-url', '--', upstreamRemoteName],
-          cwd,
           timeoutMs,
-          runner,
         );
         parsedRemote = parseGitRemoteUrl(trackedUrl);
       } catch {
@@ -928,7 +1409,7 @@ async function resolveWorktreeAndRemotes(
       : false
     : undefined;
 
-  return { worktree, repoRoot, parsedRemote, parsedUpstream, isFork };
+  return { parsedRemote, parsedUpstream, isFork };
 }
 
 function inferWorktreeAndRoot(location: ResolvedGitLocation | null): {
@@ -939,28 +1420,51 @@ function inferWorktreeAndRoot(location: ResolvedGitLocation | null): {
     return {};
   }
   const { gitDir, workTreeRoot } = location;
+  const repoRoot = canonicalizePath(workTreeRoot);
   const commonDir = resolveCommonGitDir(gitDir);
-  if (commonDir) {
+  if (commonDir && canonicalizePath(commonDir) !== canonicalizePath(gitDir)) {
     return {
-      worktree: path.basename(workTreeRoot) || path.basename(gitDir),
-      repoRoot: workTreeRoot,
+      worktree: path.basename(repoRoot) || path.basename(gitDir),
+      repoRoot,
     };
   }
-  return { repoRoot: workTreeRoot };
+  return { repoRoot };
+}
+
+function applyRemoteFields(
+  target: GitProbeResult,
+  parsedRemote?: ParsedGitRemote | null,
+  parsedUpstream?: ParsedGitRemote | null,
+  isFork?: boolean,
+): void {
+  if (parsedRemote) {
+    target.remoteHost = parsedRemote.host;
+    target.remoteRepo = parsedRemote.repo;
+    if (parsedRemote.owner) {
+      target.remoteOwner = parsedRemote.owner;
+    } else {
+      delete target.remoteOwner;
+    }
+  }
+  if (parsedUpstream) {
+    target.upstreamHost = parsedUpstream.host;
+    target.upstreamRepo = parsedUpstream.repo;
+    if (parsedUpstream.owner) {
+      target.upstreamOwner = parsedUpstream.owner;
+    } else {
+      delete target.upstreamOwner;
+    }
+  }
+  if (isFork !== undefined) {
+    target.isFork = isFork;
+  }
 }
 
 function mergeStaleGitData(
   staleData: GitProbeResult,
   headFallback: { branch?: string; sha?: string } | null,
   inferred: { worktree?: string; repoRoot?: string },
-  live?: {
-    diff?: { insertions: number; deletions: number };
-    worktree?: string;
-    repoRoot?: string;
-    parsedRemote?: ParsedGitRemote | null;
-    parsedUpstream?: ParsedGitRemote | null;
-    isFork?: boolean;
-  },
+  live?: PartialLiveGitData,
 ): GitProbeResult {
   const branchChanged = Boolean(
     headFallback?.branch && staleData.branch && headFallback.branch !== staleData.branch,
@@ -991,6 +1495,7 @@ function mergeStaleGitData(
     dirty,
     ...(headChanged ? { staged: 0, unstaged: 0, untracked: 0, conflicts: 0 } : {}),
   };
+  delete merged.statusUnavailable;
 
   if (nextSha) {
     merged.sha = nextSha;
@@ -1011,27 +1516,7 @@ function mergeStaleGitData(
     delete merged.ahead;
     delete merged.behind;
   }
-  if (live?.parsedRemote) {
-    merged.remoteHost = live.parsedRemote.host;
-    merged.remoteRepo = live.parsedRemote.repo;
-    if (live.parsedRemote.owner) {
-      merged.remoteOwner = live.parsedRemote.owner;
-    } else {
-      delete merged.remoteOwner;
-    }
-  }
-  if (live?.parsedUpstream) {
-    merged.upstreamHost = live.parsedUpstream.host;
-    merged.upstreamRepo = live.parsedUpstream.repo;
-    if (live.parsedUpstream.owner) {
-      merged.upstreamOwner = live.parsedUpstream.owner;
-    } else {
-      delete merged.upstreamOwner;
-    }
-  }
-  if (live?.isFork !== undefined) {
-    merged.isFork = live.isFork;
-  }
+  applyRemoteFields(merged, live?.parsedRemote, live?.parsedUpstream, live?.isFork);
   return merged;
 }
 
@@ -1039,14 +1524,15 @@ function readBestStalePositiveData(
   cacheKey: string,
   softKey: string | undefined,
   currentFingerprint: GitMtimeFingerprint | null,
-  options?: GitEnrichOptions,
+  effectiveCacheDir: string | undefined,
+  now: number,
 ): GitProbeResult | null {
   let bestData: GitProbeResult | null = null;
   let bestCreatedAt = -Infinity;
 
   const staleEntry = readCacheEntry<CachedGitProbe>('git', cacheKey, STALE_FALLBACK_TTL_MS, {
-    cacheDir: options?.cacheDir,
-    now: options?.now,
+    cacheDir: effectiveCacheDir,
+    now,
     allowExpired: true,
   });
   const staleVal = staleEntry?.value;
@@ -1054,6 +1540,7 @@ function readBestStalePositiveData(
     staleEntry &&
     staleVal?.isRepo === true &&
     staleVal.data !== undefined &&
+    staleVal.data.statusUnavailable !== true &&
     staleVal.fingerprint?.gitDir === currentFingerprint?.gitDir
   ) {
     bestData = staleVal.data;
@@ -1062,9 +1549,9 @@ function readBestStalePositiveData(
 
   if (softKey) {
     const memEntry = daemonFallbackCache.get(softKey);
-    const now = options?.now ?? Date.now();
     if (
       memEntry &&
+      memEntry.data.statusUnavailable !== true &&
       now - memEntry.createdAt <= STALE_FALLBACK_TTL_MS &&
       memEntry.fingerprint?.gitDir === currentFingerprint?.gitDir &&
       memEntry.createdAt > bestCreatedAt
@@ -1078,67 +1565,318 @@ function readBestStalePositiveData(
 
 function buildZeroSubprocessFallback(
   cacheKey: string,
-  softKey: string,
+  softKey: string | undefined,
   gitLocation: ResolvedGitLocation | null,
   currentFingerprint: GitMtimeFingerprint | null,
   bypassCache: boolean,
-  options?: GitEnrichOptions,
+  effectiveCacheDir: string | undefined,
+  now: number,
+  requirements: GitProbeRequirements,
   live?: PartialLiveGitData,
 ): GitProbeResult | null {
   const headFallback = currentFingerprint ? readGitHeadFallback(currentFingerprint.gitDir) : null;
   const inferred = inferWorktreeAndRoot(gitLocation);
 
-  if (!bypassCache) {
-    const staleData = readBestStalePositiveData(cacheKey, softKey, currentFingerprint, options);
-    if (staleData) {
-      return mergeStaleGitData(staleData, headFallback, inferred, live);
+  let effectiveLive = live;
+  if (requirements.remotes && currentFingerprint && !live?.parsedRemote && !live?.parsedUpstream) {
+    const configRemotes = readGitRemotesFromConfig(currentFingerprint.gitDir, headFallback?.branch);
+    if (configRemotes.readable) {
+      effectiveLive = {
+        ...live,
+        ...(configRemotes.parsedRemote ? { parsedRemote: configRemotes.parsedRemote } : {}),
+        ...(configRemotes.parsedUpstream ? { parsedUpstream: configRemotes.parsedUpstream } : {}),
+        ...(configRemotes.isFork !== undefined ? { isFork: configRemotes.isFork } : {}),
+      };
     }
   }
 
-  if (!headFallback && !live?.diff && !live?.repoRoot && !live?.worktree) {
+  if (!bypassCache) {
+    const staleData = readBestStalePositiveData(
+      cacheKey,
+      softKey,
+      currentFingerprint,
+      effectiveCacheDir,
+      now,
+    );
+    if (staleData) {
+      return mergeStaleGitData(staleData, headFallback, inferred, effectiveLive);
+    }
+  }
+
+  if (
+    !headFallback &&
+    !effectiveLive?.diff &&
+    !effectiveLive?.repoRoot &&
+    !effectiveLive?.worktree
+  ) {
     return null;
   }
 
-  const finalWorktree = live?.worktree ?? inferred.worktree;
-  const finalRepoRoot = live?.repoRoot ?? inferred.repoRoot;
-  const insertions = live?.diff?.insertions;
-  const deletions = live?.diff?.deletions;
+  const finalWorktree = effectiveLive?.worktree ?? inferred.worktree;
+  const finalRepoRoot = effectiveLive?.repoRoot ?? inferred.repoRoot;
+  const insertions = effectiveLive?.diff?.insertions;
+  const deletions = effectiveLive?.diff?.deletions;
+  const hasLiveDiffEvidence = Boolean((insertions ?? 0) > 0 || (deletions ?? 0) > 0);
 
-  return {
+  const fallback: GitProbeResult = {
     branch: headFallback?.branch,
     ...(headFallback?.sha ? { sha: headFallback.sha } : {}),
     worktree: finalWorktree,
     ...(finalRepoRoot ? { repoRoot: finalRepoRoot } : {}),
-    dirty: Boolean((insertions ?? 0) > 0 || (deletions ?? 0) > 0),
+    dirty: hasLiveDiffEvidence,
     staged: 0,
     unstaged: 0,
     untracked: 0,
     conflicts: 0,
     ...(insertions !== undefined ? { insertions } : {}),
     ...(deletions !== undefined ? { deletions } : {}),
-    ...(live?.parsedRemote?.host ? { remoteHost: live.parsedRemote.host } : {}),
-    ...(live?.parsedRemote?.owner ? { remoteOwner: live.parsedRemote.owner } : {}),
-    ...(live?.parsedRemote?.repo ? { remoteRepo: live.parsedRemote.repo } : {}),
-    ...(live?.parsedUpstream?.host ? { upstreamHost: live.parsedUpstream.host } : {}),
-    ...(live?.parsedUpstream?.owner ? { upstreamOwner: live.parsedUpstream.owner } : {}),
-    ...(live?.parsedUpstream?.repo ? { upstreamRepo: live.parsedUpstream.repo } : {}),
-    ...(live?.isFork !== undefined ? { isFork: live.isFork } : {}),
+    ...(!hasLiveDiffEvidence ? { statusUnavailable: true } : {}),
   };
+  applyRemoteFields(
+    fallback,
+    effectiveLive?.parsedRemote,
+    effectiveLive?.parsedUpstream,
+    effectiveLive?.isFork,
+  );
+  return fallback;
+}
+
+function mergePartialCapabilitiesIntoWrite(
+  result: GitProbeResult,
+  probedCapabilities: ProbedGitCapabilities,
+  prevCached: CachedGitProbe | null,
+  isPrevFresh: boolean,
+  currentFingerprint: GitMtimeFingerprint | null,
+  usedDegradedStatus: boolean,
+  usedDirectSlowUno: boolean,
+): { data: GitProbeResult; capabilities: ProbedGitCapabilities } {
+  if (
+    !isPrevFresh ||
+    !prevCached?.isRepo ||
+    !prevCached.data ||
+    !fingerprintsMatch(prevCached.fingerprint, currentFingerprint)
+  ) {
+    return { data: result, capabilities: probedCapabilities };
+  }
+
+  const prevData = prevCached.data;
+  const prevCaps = getCachedCapabilities(prevCached);
+  const mergedData: GitProbeResult = { ...result };
+  const mergedCaps: ProbedGitCapabilities = { ...probedCapabilities };
+
+  if (!mergedCaps.status && prevCaps.status && prevData.statusUnavailable !== true) {
+    mergedData.dirty =
+      prevData.dirty || (mergedData.insertions ?? 0) > 0 || (mergedData.deletions ?? 0) > 0;
+    mergedData.staged = prevData.staged;
+    mergedData.unstaged = prevData.unstaged;
+    mergedData.untracked = prevData.untracked;
+    mergedData.conflicts = prevData.conflicts;
+    if (prevData.ahead !== undefined) mergedData.ahead = prevData.ahead;
+    if (prevData.behind !== undefined) mergedData.behind = prevData.behind;
+    delete mergedData.statusUnavailable;
+    mergedCaps.status = true;
+    if (prevCaps.untracked) {
+      mergedCaps.untracked = true;
+    }
+  }
+
+  if (!mergedCaps.diffStat && prevCaps.diffStat) {
+    if (prevData.insertions !== undefined) mergedData.insertions = prevData.insertions;
+    if (prevData.deletions !== undefined) mergedData.deletions = prevData.deletions;
+    if ((prevData.insertions ?? 0) > 0 || (prevData.deletions ?? 0) > 0) {
+      mergedData.dirty = true;
+    }
+    mergedCaps.diffStat = true;
+  }
+
+  if (!mergedCaps.remotes && prevCaps.remotes) {
+    if (prevData.remoteHost !== undefined) mergedData.remoteHost = prevData.remoteHost;
+    if (prevData.remoteOwner !== undefined) mergedData.remoteOwner = prevData.remoteOwner;
+    if (prevData.remoteRepo !== undefined) mergedData.remoteRepo = prevData.remoteRepo;
+    if (prevData.upstreamHost !== undefined) mergedData.upstreamHost = prevData.upstreamHost;
+    if (prevData.upstreamOwner !== undefined) mergedData.upstreamOwner = prevData.upstreamOwner;
+    if (prevData.upstreamRepo !== undefined) mergedData.upstreamRepo = prevData.upstreamRepo;
+    if (prevData.isFork !== undefined) mergedData.isFork = prevData.isFork;
+    mergedCaps.remotes = true;
+  }
+
+  if (
+    !mergedCaps.untracked &&
+    prevCaps.untracked &&
+    !usedDegradedStatus &&
+    !usedDirectSlowUno &&
+    prevData.statusUnavailable !== true
+  ) {
+    mergedData.untracked = prevData.untracked;
+    if (prevData.untracked > 0) {
+      mergedData.dirty = true;
+    }
+    mergedCaps.untracked = true;
+  }
+
+  return { data: mergedData, capabilities: mergedCaps };
+}
+
+function computeEffectiveCooldownMs(
+  backoffMs: number,
+  effectiveTtlMs: number,
+  options?: GitEnrichOptions,
+): number {
+  return options?.cacheTtlSeconds === 0 ? backoffMs : Math.max(effectiveTtlMs, backoffMs);
+}
+
+function resolveGitRefreshCliEntry(): string | null {
+  try {
+    const thisFile = fileURLToPath(import.meta.url);
+    const dir = path.dirname(thisFile);
+    const directCli = path.join(dir, 'cli.js');
+    if (fs.existsSync(directCli)) {
+      const resolved = fs.realpathSync(directCli);
+      if (resolved.endsWith('.js') || resolved.endsWith('.mjs')) {
+        return resolved;
+      }
+    }
+    const parentCli = path.resolve(dir, '..', 'cli.js');
+    if (fs.existsSync(parentCli)) {
+      const resolved = fs.realpathSync(parentCli);
+      if (resolved.endsWith('.js') || resolved.endsWith('.mjs')) {
+        return resolved;
+      }
+    }
+  } catch {
+    // ignore resolution failures
+  }
+  return null;
+}
+
+function buildGitRefreshCliArgs(cliEntry: string, req: GitBackgroundRefreshRequest): string[] {
+  const capParts: string[] = [];
+  if (req.capabilities.head) capParts.push('head');
+  if (req.capabilities.status) capParts.push('status');
+  if (req.capabilities.diffStat) capParts.push('diffStat');
+  if (req.capabilities.remotes) capParts.push('remotes');
+
+  const args = [
+    cliEntry,
+    '__git-refresh',
+    '--cwd',
+    req.cwd,
+    '--capabilities',
+    capParts.join(',') || 'head',
+    '--untracked',
+    req.capabilities.untracked,
+    '--timeout-ms',
+    String(req.timeoutMs),
+    '--lock-token',
+    req.lockToken,
+  ];
+  if (req.cacheDir) {
+    args.push('--cache-dir', req.cacheDir);
+  }
+  if (req.cacheTtlSeconds !== undefined) {
+    args.push('--ttl-seconds', String(req.cacheTtlSeconds));
+  }
+  return args;
+}
+
+function defaultSpawnGitRefreshWorker(
+  req: GitBackgroundRefreshRequest,
+  lockHandle: ProcLockHandle,
+): boolean {
+  const cliEntry = resolveGitRefreshCliEntry();
+  if (!cliEntry) {
+    return false;
+  }
+  const args = buildGitRefreshCliArgs(cliEntry, req);
+  try {
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: 'ignore',
+      env: req.env,
+      windowsHide: true,
+    });
+    const childPid =
+      typeof child.pid === 'number' && Number.isInteger(child.pid) && child.pid > 0
+        ? child.pid
+        : undefined;
+    if (childPid === undefined) {
+      return false;
+    }
+    updateProcLock(lockHandle, { workerPid: childPid });
+    child.on('error', () => {
+      releaseProcLock(lockHandle);
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireOrSupersedeLock(
+  lockKey: string,
+  cacheKey: string,
+  currentFingerprint: GitMtimeFingerprint | null,
+  options: {
+    cacheDir?: string;
+    env: NodeJS.ProcessEnv;
+    now: number;
+    leaseMs: number;
+  },
+): { status: 'acquired'; handle: ProcLockHandle } | { status: 'busy' } | { status: 'error' } {
+  const first = acquireProcLock('git', cacheKey, {
+    cacheDir: options.cacheDir,
+    env: options.env,
+    now: options.now,
+    leaseMs: options.leaseMs,
+    expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+  });
+  if (first.status !== 'busy') {
+    return first;
+  }
+
+  // If the lock is held by an obsolete in-process probe for an older fingerprint (e.g., branch
+  // switched mid-probe in a daemon or concurrent test), supersede it cleanly unless a live
+  // D-state child process is still running under that lock.
+  const owned = inProcessGitLocks.get(lockKey);
+  if (
+    owned &&
+    first.lock &&
+    first.lock.token === owned.handle.token &&
+    !fingerprintsMatch(owned.fingerprint, currentFingerprint)
+  ) {
+    owned.abortController.abort();
+    const stillAlive = Array.from(owned.abandonedChildPids).some((pid) =>
+      isExpectedChildAlive(pid, GIT_EXPECTED_CHILD_COMMANDS),
+    );
+    if (stillAlive) {
+      return { status: 'busy' };
+    }
+    inProcessGitLocks.delete(lockKey);
+    releaseProcLock(owned.handle, {
+      expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+      now: options.now,
+    });
+    const retry = acquireProcLock('git', cacheKey, {
+      cacheDir: options.cacheDir,
+      env: options.env,
+      now: options.now,
+      leaseMs: options.leaseMs,
+      expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+    });
+    if (retry.status === 'acquired') {
+      return retry;
+    }
+    return retry.status === 'error' ? { status: 'error' } : { status: 'busy' };
+  }
+
+  return { status: 'busy' };
 }
 
 /**
- * Execute a 3-tier git probe for `normalizedCwd` and optionally persist the result to disk cache.
- *
- * Tier 1 runs `git status`, `diff --numstat`, `rev-parse`, and `remote get-url` (`origin`/`upstream`)
- * in parallel under `timeoutMs` (default 1500ms blocking, 3000ms background), streaming settled
- * sub-results into `partialLive` so soft-timeout fallbacks can reuse already-completed metadata.
- * On transient status timeout/buffer errors, Tier 2 retries tracked-only `git status` under
- * `Math.min(timeoutMs, fallbackStatusTimeoutMs)` (800ms blocking, 1500ms background; worst-case
- * cumulative bound `1500+800+1500 = 3800ms` blocking or `3000+1500 = 4500ms` background with
- * fallback remote resolution). If status still fails, Tier 3 merges stale positive cache and/or
- * zero-subprocess `.git/HEAD` data with live partial results without poisoning the cache.
- * Disk persistence is gated by `shouldPersistCache` (monotonic sequence check) and re-verified
- * against the current `.git` mtime fingerprint.
+ * Execute an on-demand 3-tier git probe for `normalizedCwd` using bounded process-group spawning,
+ * zero-subprocess `.git/config` + `inferWorktreeAndRoot` fast paths, adaptive `-uno` + self-heal
+ * on known slow repos, and exponential disk backoff on timeouts.
  */
 async function executeGitProbe(
   normalizedCwd: string,
@@ -1146,115 +1884,390 @@ async function executeGitProbe(
   softKey: string | undefined,
   gitLocation: ResolvedGitLocation | null,
   currentFingerprint: GitMtimeFingerprint | null,
+  requirements: GitProbeRequirements,
+  prevCached: CachedGitProbe | null,
+  isPrevFresh: boolean,
   timeoutMs: number,
   fallbackStatusTimeoutMs: number,
   effectiveTtlMs: number,
   bypassCache: boolean,
+  effectiveCacheDir: string | undefined,
+  env: NodeJS.ProcessEnv,
   runner: GitCommandRunner,
-  options?: GitEnrichOptions,
+  options: GitEnrichOptions | undefined,
+  lockHandle: ProcLockHandle | null,
+  abandonedChildPids: Set<number>,
+  signal?: AbortSignal,
   partialLive?: PartialLiveGitData,
   shouldPersistCache?: () => boolean,
 ): Promise<InternalProbeOutcome> {
-  const statusPromise = runGit(
-    ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
-    normalizedCwd,
-    timeoutMs,
-    runner,
-  );
-  const diffPromise = runGit(
-    ['diff', '--no-ext-diff', '--no-textconv', '--numstat', 'HEAD'],
-    normalizedCwd,
-    timeoutMs,
-    runner,
-  );
-  const worktreePromise = runGit(
-    ['rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'],
-    normalizedCwd,
-    timeoutMs,
-    runner,
-  );
-  const remotePromise = runGit(['remote', 'get-url', 'origin'], normalizedCwd, timeoutMs, runner);
-  const upstreamRemotePromise = runGit(
-    ['remote', 'get-url', 'upstream'],
-    normalizedCwd,
-    timeoutMs,
-    runner,
-  );
+  const getNow = (): number => options?.now ?? Date.now();
+  const hasCustomGitDirEnv = Boolean(env.GIT_DIR?.trim());
+  const needRevParse = gitLocation === null || hasCustomGitDirEnv;
+  const inferred = !needRevParse ? inferWorktreeAndRoot(gitLocation) : {};
+  const headFallback =
+    !needRevParse && currentFingerprint ? readGitHeadFallback(currentFingerprint.gitDir) : null;
 
-  if (partialLive) {
-    let originSettled = false;
-    let parsedOrigin: ParsedGitRemote | null = null;
-    let parsedUpstream: ParsedGitRemote | null = null;
-    const syncRemotes = (): void => {
-      if (parsedOrigin) {
-        partialLive.parsedRemote = parsedOrigin;
-      }
-      if (parsedUpstream) {
-        partialLive.parsedUpstream = parsedUpstream;
-      }
-      if (parsedUpstream && originSettled) {
-        partialLive.isFork = parsedOrigin ? remotesDiffer(parsedOrigin, parsedUpstream) : false;
-      }
-    };
+  const configRemotes =
+    requirements.remotes && !needRevParse && currentFingerprint
+      ? readGitRemotesFromConfig(currentFingerprint.gitDir, headFallback?.branch)
+      : null;
+  const needRemoteSubprocess =
+    requirements.remotes && (configRemotes === null || configRemotes.needsFallback);
 
-    void diffPromise.then(
-      (out) => {
-        partialLive.diff = parseNumstat(out);
-      },
-      () => {},
-    );
-    void worktreePromise.then(
-      (out) => {
-        const parsed = parseRevParseOutput(out, normalizedCwd);
-        if (parsed.worktree) {
-          partialLive.worktree = parsed.worktree;
-        }
-        if (parsed.repoRoot) {
-          partialLive.repoRoot = parsed.repoRoot;
-        }
-      },
-      () => {},
-    );
-    void remotePromise.then(
-      (out) => {
-        parsedOrigin = parseGitRemoteUrl(out);
-        originSettled = true;
-        syncRemotes();
-      },
-      () => {
-        originSettled = true;
-        syncRemotes();
-      },
-    );
-    void upstreamRemotePromise.then(
-      (out) => {
-        parsedUpstream = parseGitRemoteUrl(out);
-        syncRemotes();
-      },
-      () => {},
-    );
+  const isSlowRepo = prevCached?.slowRepo === true;
+  const prevUnoSuccesses = prevCached?.consecutiveFastUnoSuccesses ?? 0;
+  const prevLastFullAttempt = prevCached?.lastFullUntrackedAttemptAt ?? 0;
+
+  type StatusMode =
+    'none' | 'normal' | 'uno-direct-explicit' | 'uno-direct-slow' | 'normal-self-heal';
+  let statusMode: StatusMode;
+  if (!requirements.status) {
+    statusMode = 'none';
+  } else if (requirements.untracked === 'no') {
+    statusMode = 'uno-direct-explicit';
+  } else if (requirements.untracked === 'normal') {
+    statusMode = 'normal';
+  } else if (!isSlowRepo) {
+    statusMode = 'normal';
+  } else if (
+    prevUnoSuccesses >= 2 &&
+    getNow() - prevLastFullAttempt >= SELF_HEAL_UNTRACKED_INTERVAL_MS
+  ) {
+    statusMode = 'normal-self-heal';
+  } else {
+    statusMode = 'uno-direct-slow';
   }
 
-  const [statusRes, diffRes, worktreeRes, remoteRes, upstreamRemoteRes] = await Promise.allSettled([
-    statusPromise,
-    diffPromise,
-    worktreePromise,
-    remotePromise,
-    upstreamRemotePromise,
+  const needDiff = requirements.diffStat;
+
+  const runTrackedGit = async (args: string[], cmdTimeoutMs: number): Promise<string> => {
+    try {
+      return await runGit(args, normalizedCwd, cmdTimeoutMs, runner, {
+        signal,
+        env,
+        onSpawn: (pid) => {
+          if (lockHandle) {
+            registerProcLockChild(lockHandle, pid);
+          }
+        },
+        onAbandon: (pid) => {
+          abandonedChildPids.add(pid);
+        },
+      });
+    } catch (err) {
+      if (err instanceof BoundedSpawnError) {
+        for (const pid of err.abandonedChildPids) {
+          abandonedChildPids.add(pid);
+        }
+      }
+      throw err;
+    }
+  };
+
+  if (partialLive) {
+    if (inferred.worktree) {
+      partialLive.worktree = inferred.worktree;
+    }
+    if (inferred.repoRoot) {
+      partialLive.repoRoot = inferred.repoRoot;
+    }
+    if (configRemotes && !configRemotes.needsFallback) {
+      if (configRemotes.parsedRemote) {
+        partialLive.parsedRemote = configRemotes.parsedRemote;
+      }
+      if (configRemotes.parsedUpstream) {
+        partialLive.parsedUpstream = configRemotes.parsedUpstream;
+      }
+      if (configRemotes.isFork !== undefined) {
+        partialLive.isFork = configRemotes.isFork;
+      }
+    }
+  }
+
+  const statusPromise =
+    statusMode === 'none'
+      ? undefined
+      : runTrackedGit(
+          statusMode === 'uno-direct-explicit' || statusMode === 'uno-direct-slow'
+            ? [
+                'status',
+                '--porcelain=v2',
+                '--branch',
+                '--untracked-files=no',
+                '--ignore-submodules=dirty',
+              ]
+            : ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
+          timeoutMs,
+        );
+
+  const diffPromise = needDiff
+    ? runTrackedGit(['diff', '--no-ext-diff', '--no-textconv', '--numstat', 'HEAD'], timeoutMs)
+    : undefined;
+
+  const worktreePromise = needRevParse
+    ? runTrackedGit(['rev-parse', '--git-dir', '--git-common-dir', '--show-toplevel'], timeoutMs)
+    : undefined;
+
+  const remotePromise = needRemoteSubprocess
+    ? runTrackedGit(['remote', 'get-url', 'origin'], timeoutMs)
+    : undefined;
+  const upstreamRemotePromise = needRemoteSubprocess
+    ? runTrackedGit(['remote', 'get-url', 'upstream'], timeoutMs)
+    : undefined;
+
+  if (partialLive) {
+    if (diffPromise) {
+      void diffPromise.then(
+        (out) => {
+          partialLive.diff = parseNumstat(out);
+        },
+        () => {},
+      );
+    }
+    if (worktreePromise) {
+      void worktreePromise.then(
+        (out) => {
+          const parsed = parseRevParseOutput(out, normalizedCwd);
+          if (parsed.worktree) {
+            partialLive.worktree = parsed.worktree;
+          }
+          if (parsed.repoRoot) {
+            partialLive.repoRoot = parsed.repoRoot;
+          }
+        },
+        () => {},
+      );
+    }
+    if (remotePromise && upstreamRemotePromise) {
+      let originSettled = false;
+      let parsedOrigin: ParsedGitRemote | null = null;
+      let parsedUpstream: ParsedGitRemote | null = null;
+      const syncRemotes = (): void => {
+        if (parsedOrigin) {
+          partialLive.parsedRemote = parsedOrigin;
+        }
+        if (parsedUpstream) {
+          partialLive.parsedUpstream = parsedUpstream;
+        }
+        if (parsedUpstream && originSettled) {
+          partialLive.isFork = parsedOrigin ? remotesDiffer(parsedOrigin, parsedUpstream) : false;
+        }
+      };
+
+      void remotePromise.then(
+        (out) => {
+          parsedOrigin = parseGitRemoteUrl(out);
+          originSettled = true;
+          syncRemotes();
+        },
+        () => {
+          originSettled = true;
+          syncRemotes();
+        },
+      );
+      void upstreamRemotePromise.then(
+        (out) => {
+          parsedUpstream = parseGitRemoteUrl(out);
+          syncRemotes();
+        },
+        () => {},
+      );
+    }
+  }
+
+  const settleOptional = async (
+    p: Promise<string> | undefined,
+  ): Promise<PromiseSettledResult<string> | undefined> => {
+    if (!p) return undefined;
+    const [settled] = await Promise.allSettled([p]);
+    return settled;
+  };
+
+  const [statusRes, diffRes, worktreeRes, remoteRes, upstreamRemoteRes] = await Promise.all([
+    settleOptional(statusPromise),
+    settleOptional(diffPromise),
+    settleOptional(worktreePromise),
+    settleOptional(remotePromise),
+    settleOptional(upstreamRemotePromise),
   ]);
+
+  if (signal?.aborted) {
+    return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+  }
+
+  const resolveWorktreeAndRemotesUnified = async (
+    upstreamRemoteName?: string,
+  ): Promise<{
+    worktree?: string;
+    repoRoot?: string;
+    parsedRemote: ParsedGitRemote | null;
+    parsedUpstream: ParsedGitRemote | null;
+    isFork?: boolean;
+  }> => {
+    const revParsed =
+      worktreeRes?.status === 'fulfilled'
+        ? parseRevParseOutput(worktreeRes.value, normalizedCwd)
+        : {};
+    const worktree = revParsed.worktree ?? inferred.worktree;
+    const repoRoot = revParsed.repoRoot ?? inferred.repoRoot;
+
+    if (!requirements.remotes) {
+      return { worktree, repoRoot, parsedRemote: null, parsedUpstream: null };
+    }
+
+    if (configRemotes && !configRemotes.needsFallback) {
+      let parsedRemote = configRemotes.parsedRemote;
+      const parsedUpstream = configRemotes.parsedUpstream;
+      let isFork = configRemotes.isFork;
+
+      if (!parsedRemote && upstreamRemoteName && upstreamRemoteName !== 'origin') {
+        if (upstreamRemoteName === 'upstream') {
+          parsedRemote = parsedUpstream;
+        } else if (!signal?.aborted) {
+          try {
+            const trackedUrl = await runTrackedGit(
+              ['remote', 'get-url', '--', upstreamRemoteName],
+              timeoutMs,
+            );
+            parsedRemote = parseGitRemoteUrl(trackedUrl);
+          } catch {
+            // ignore missing tracked remote
+          }
+        }
+        if (parsedUpstream) {
+          isFork = parsedRemote ? remotesDiffer(parsedRemote, parsedUpstream) : false;
+        }
+      }
+
+      return { worktree, repoRoot, parsedRemote, parsedUpstream, isFork };
+    }
+
+    const remotes = await resolveRemotesFromSubprocess(
+      timeoutMs,
+      runTrackedGit,
+      remoteRes,
+      upstreamRemoteRes,
+      upstreamRemoteName,
+      signal,
+    );
+    return { worktree, repoRoot, ...remotes };
+  };
+
+  // Non-status probe (e.g. `remotes: true` with `.git/config` include fallback, or `diffStat` only)
+  if (statusMode === 'none') {
+    const liveDiff = diffRes?.status === 'fulfilled' ? parseNumstat(diffRes.value) : undefined;
+    const { worktree, repoRoot, parsedRemote, parsedUpstream, isFork } =
+      await resolveWorktreeAndRemotesUnified();
+    if (signal?.aborted) {
+      return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+    }
+
+    const revParseConfirmed = worktreeRes?.status === 'fulfilled';
+    if (!headFallback && !revParseConfirmed && !liveDiff) {
+      return { result: null, wroteDiskCache: false, degraded: false };
+    }
+
+    const hasLiveDiffEvidence = Boolean(
+      liveDiff && (liveDiff.insertions > 0 || liveDiff.deletions > 0),
+    );
+    const partialResult: GitProbeResult = {
+      branch: headFallback?.branch,
+      ...(headFallback?.sha ? { sha: headFallback.sha } : {}),
+      worktree,
+      ...(repoRoot ? { repoRoot } : {}),
+      dirty: hasLiveDiffEvidence,
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      conflicts: 0,
+      ...(liveDiff ? { insertions: liveDiff.insertions, deletions: liveDiff.deletions } : {}),
+      ...(!hasLiveDiffEvidence ? { statusUnavailable: true } : {}),
+    };
+    applyRemoteFields(partialResult, parsedRemote, parsedUpstream, isFork);
+
+    const probedCaps: ProbedGitCapabilities = {
+      head: true,
+      status: false,
+      diffStat: needDiff && diffRes?.status === 'fulfilled',
+      remotes: requirements.remotes,
+      untracked: false,
+    };
+
+    const merged = mergePartialCapabilitiesIntoWrite(
+      partialResult,
+      probedCaps,
+      prevCached,
+      isPrevFresh,
+      currentFingerprint,
+      false,
+      false,
+    );
+
+    let wroteDiskCache = false;
+    const prevIsRicherFresh =
+      isPrevFresh &&
+      prevCached?.isRepo === true &&
+      prevCached.data !== undefined &&
+      (getCachedCapabilities(prevCached).status || getCachedCapabilities(prevCached).diffStat);
+    // Only write to disk when we actually ran a subprocess AND never downgrade a richer entry.
+    if (
+      !bypassCache &&
+      (!shouldPersistCache || shouldPersistCache()) &&
+      isFingerprintStillCurrent(normalizedCwd, currentFingerprint) &&
+      (needRemoteSubprocess || needRevParse || needDiff) &&
+      (!prevIsRicherFresh || merged.capabilities.status || merged.capabilities.diffStat)
+    ) {
+      wroteDiskCache = writeCache<CachedGitProbe>(
+        'git',
+        cacheKey,
+        {
+          ...(prevCached && prevCached.fingerprint?.gitDir === currentFingerprint?.gitDir
+            ? {
+                consecutiveTimeouts: prevCached.consecutiveTimeouts,
+                slowRepo: prevCached.slowRepo,
+                backoffUntil: prevCached.backoffUntil,
+                lastFullUntrackedAttemptAt: prevCached.lastFullUntrackedAttemptAt,
+                consecutiveFastUnoSuccesses: prevCached.consecutiveFastUnoSuccesses,
+              }
+            : {}),
+          isRepo: true,
+          fingerprint: currentFingerprint,
+          data: merged.data,
+          probedCapabilities: merged.capabilities,
+        },
+        effectiveTtlMs,
+        {
+          cacheDir: effectiveCacheDir,
+          now: getNow(),
+        },
+      );
+    }
+
+    return {
+      result: merged.data,
+      wroteDiskCache,
+      degraded: false,
+      probedCapabilities: merged.capabilities,
+    };
+  }
 
   let statusStdout: string | undefined;
   let usedDegradedStatus = false;
+  const usedDirectSlowUno = statusMode === 'uno-direct-slow';
 
-  if (statusRes.status === 'fulfilled') {
+  if (statusRes?.status === 'fulfilled') {
     statusStdout = statusRes.value;
   } else {
-    const statusErr = statusRes.reason;
+    const statusErr = statusRes?.reason;
+    if (signal?.aborted || isAbortError(statusErr)) {
+      return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+    }
     const isTransient = isTimeoutOrBufferError(statusErr);
     const hasRepoEvidence =
       currentFingerprint !== null ||
-      worktreeRes.status === 'fulfilled' ||
-      diffRes.status === 'fulfilled';
+      worktreeRes?.status === 'fulfilled' ||
+      diffRes?.status === 'fulfilled';
 
     if (!hasRepoEvidence) {
       if (
@@ -1270,8 +2283,8 @@ async function executeGitProbe(
           { isRepo: false, fingerprint: null },
           effectiveTtlMs,
           {
-            cacheDir: options?.cacheDir,
-            now: options?.now,
+            cacheDir: effectiveCacheDir,
+            now: getNow(),
           },
         );
         return { result: null, wroteDiskCache, degraded: false };
@@ -1282,9 +2295,13 @@ async function executeGitProbe(
     // Tier-2 fallback: when full `git status` times out or hits buffer limits on a large/dirty
     // working tree (often due to untracked dirs or submodules), retry tracked-only status so
     // branch, ahead/behind, staged/unstaged, and diff stats still render reliably.
-    if (isTransient) {
+    if (
+      isTransient &&
+      (statusMode === 'normal' || statusMode === 'normal-self-heal') &&
+      !signal?.aborted
+    ) {
       try {
-        statusStdout = await runGit(
+        statusStdout = await runTrackedGit(
           [
             'status',
             '--porcelain=v2',
@@ -1292,95 +2309,151 @@ async function executeGitProbe(
             '--untracked-files=no',
             '--ignore-submodules=dirty',
           ],
-          normalizedCwd,
           Math.min(timeoutMs, fallbackStatusTimeoutMs),
-          runner,
         );
         usedDegradedStatus = true;
-      } catch {
+      } catch (tier2Err) {
+        if (signal?.aborted || isAbortError(tier2Err)) {
+          return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+        }
         statusStdout = undefined;
       }
     }
 
     // Tier-3 fallback: combine stale positive cache (if same gitDir) and/or zero-subprocess
-    // `.git/HEAD` + live `diff`/`rev-parse`/`remote` results without poisoning the cache.
+    // `.git/HEAD` + live `diff`/`rev-parse`/`remote` results, persisting exponential backoff
+    // on transient timeouts so subsequent frames do not keep spawning doomed git processes.
     if (statusStdout === undefined) {
-      const headFallback = currentFingerprint
-        ? readGitHeadFallback(currentFingerprint.gitDir)
-        : null;
+      if (signal?.aborted) {
+        return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+      }
+
       if (
         isNotAGitRepoError(statusErr) &&
         !headFallback &&
-        worktreeRes.status !== 'fulfilled' &&
-        diffRes.status !== 'fulfilled'
+        worktreeRes?.status !== 'fulfilled' &&
+        diffRes?.status !== 'fulfilled'
       ) {
         return { result: null, wroteDiskCache: false, degraded: true };
       }
 
-      const liveDiff = diffRes.status === 'fulfilled' ? parseNumstat(diffRes.value) : undefined;
+      const liveDiff = diffRes?.status === 'fulfilled' ? parseNumstat(diffRes.value) : undefined;
       const { worktree, repoRoot, parsedRemote, parsedUpstream, isFork } =
-        await resolveWorktreeAndRemotes(
-          normalizedCwd,
-          timeoutMs,
-          runner,
-          worktreeRes,
-          remoteRes,
-          upstreamRemoteRes,
-        );
-      const inferred = inferWorktreeAndRoot(gitLocation);
+        await resolveWorktreeAndRemotesUnified();
+      if (signal?.aborted) {
+        return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+      }
+
+      const nowAtWrite = getNow();
+      let tier3Result: GitProbeResult | null = null;
+      let mergedStalePositive = false;
 
       if (!bypassCache) {
-        const staleData = readBestStalePositiveData(cacheKey, softKey, currentFingerprint, options);
+        const staleData = readBestStalePositiveData(
+          cacheKey,
+          softKey,
+          currentFingerprint,
+          effectiveCacheDir,
+          nowAtWrite,
+        );
         if (staleData) {
-          return {
-            result: mergeStaleGitData(staleData, headFallback, inferred, {
-              diff: liveDiff,
-              worktree,
-              repoRoot,
-              parsedRemote,
-              parsedUpstream,
-              isFork,
-            }),
-            wroteDiskCache: false,
-            degraded: true,
-          };
+          tier3Result = mergeStaleGitData(staleData, headFallback, inferred, {
+            diff: liveDiff,
+            worktree,
+            repoRoot,
+            parsedRemote,
+            parsedUpstream,
+            isFork,
+          });
+          mergedStalePositive = true;
         }
       }
 
-      const finalWorktree = worktree ?? inferred.worktree;
-      const finalRepoRoot = repoRoot ?? inferred.repoRoot;
-      const finalBranch = headFallback?.branch;
-      const finalSha = headFallback?.sha;
-      const insertions = liveDiff?.insertions;
-      const deletions = liveDiff?.deletions;
+      if (!tier3Result) {
+        const revParseConfirmed = worktreeRes?.status === 'fulfilled';
+        const finalBranch = headFallback?.branch;
+        const finalSha = headFallback?.sha;
+        const insertions = liveDiff?.insertions;
+        const deletions = liveDiff?.deletions;
 
-      if (!finalBranch && !finalSha && !worktree && !repoRoot && !liveDiff) {
-        return { result: null, wroteDiskCache: false, degraded: true };
-      }
+        if (!finalBranch && !finalSha && !revParseConfirmed && !liveDiff) {
+          return { result: null, wroteDiskCache: false, degraded: true };
+        }
 
-      return {
-        result: {
+        const hasLiveDiffEvidence = Boolean((insertions ?? 0) > 0 || (deletions ?? 0) > 0);
+        tier3Result = {
           branch: finalBranch,
           ...(finalSha ? { sha: finalSha } : {}),
-          worktree: finalWorktree,
-          ...(finalRepoRoot ? { repoRoot: finalRepoRoot } : {}),
-          dirty: Boolean((insertions ?? 0) > 0 || (deletions ?? 0) > 0),
+          worktree,
+          ...(repoRoot ? { repoRoot } : {}),
+          dirty: hasLiveDiffEvidence,
           staged: 0,
           unstaged: 0,
           untracked: 0,
           conflicts: 0,
-          insertions,
-          deletions,
-          ...(parsedRemote?.host ? { remoteHost: parsedRemote.host } : {}),
-          ...(parsedRemote?.owner ? { remoteOwner: parsedRemote.owner } : {}),
-          ...(parsedRemote?.repo ? { remoteRepo: parsedRemote.repo } : {}),
-          ...(parsedUpstream?.host ? { upstreamHost: parsedUpstream.host } : {}),
-          ...(parsedUpstream?.owner ? { upstreamOwner: parsedUpstream.owner } : {}),
-          ...(parsedUpstream?.repo ? { upstreamRepo: parsedUpstream.repo } : {}),
-          ...(isFork !== undefined ? { isFork } : {}),
-        },
-        wroteDiskCache: false,
+          ...(insertions !== undefined ? { insertions } : {}),
+          ...(deletions !== undefined ? { deletions } : {}),
+          ...(!hasLiveDiffEvidence ? { statusUnavailable: true } : {}),
+        };
+        applyRemoteFields(tier3Result, parsedRemote, parsedUpstream, isFork);
+      }
+
+      const tier3Caps: ProbedGitCapabilities = {
+        head: true,
+        status: mergedStalePositive,
+        diffStat: Boolean(liveDiff) || mergedStalePositive,
+        remotes: Boolean(
+          requirements.remotes &&
+          ((configRemotes && !configRemotes.needsFallback) ||
+            remoteRes?.status === 'fulfilled' ||
+            mergedStalePositive),
+        ),
+        untracked: false,
+      };
+
+      let wroteDiskCache = false;
+      if (
+        isTransient &&
+        currentFingerprint !== null &&
+        !bypassCache &&
+        (!shouldPersistCache || shouldPersistCache()) &&
+        isFingerprintStillCurrent(normalizedCwd, currentFingerprint)
+      ) {
+        const consecutiveTimeouts = (prevCached?.consecutiveTimeouts ?? 0) + 1;
+        const backoffMs = computeGitBackoffMs(consecutiveTimeouts);
+        const cooldownMs = computeEffectiveCooldownMs(backoffMs, effectiveTtlMs, options);
+        const lastFullUntrackedAttemptAt =
+          statusMode === 'normal' || statusMode === 'normal-self-heal'
+            ? nowAtWrite
+            : prevCached?.lastFullUntrackedAttemptAt;
+        wroteDiskCache = writeCache<CachedGitProbe>(
+          'git',
+          cacheKey,
+          {
+            isRepo: true,
+            fingerprint: currentFingerprint,
+            data: tier3Result,
+            degraded: true,
+            probedCapabilities: tier3Caps,
+            consecutiveTimeouts,
+            slowRepo: true,
+            backoffUntil: nowAtWrite + cooldownMs,
+            ...(lastFullUntrackedAttemptAt !== undefined ? { lastFullUntrackedAttemptAt } : {}),
+            consecutiveFastUnoSuccesses: 0,
+          },
+          cooldownMs,
+          {
+            cacheDir: effectiveCacheDir,
+            now: nowAtWrite,
+          },
+        );
+      }
+
+      return {
+        result: tier3Result,
+        wroteDiskCache,
         degraded: true,
+        probedCapabilities: tier3Caps,
       };
     }
   }
@@ -1390,63 +2463,63 @@ async function executeGitProbe(
   let deletions: number | undefined;
   let diffTimedOut = false;
 
-  if (diffRes.status === 'fulfilled') {
-    const diffStat = parseNumstat(diffRes.value);
-    insertions = diffStat.insertions;
-    deletions = diffStat.deletions;
-  } else if (isTimeoutOrBufferError(diffRes.reason)) {
-    diffTimedOut = parsedStatus.staged > 0 || parsedStatus.unstaged > 0;
-  } else if (!parsedStatus.sha && (parsedStatus.staged > 0 || parsedStatus.unstaged > 0)) {
-    // Fallback for repositories with unborn HEAD (no commits yet)
-    const [cachedDiff, workingDiff] = await Promise.allSettled([
-      runGit(
-        ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--numstat'],
-        normalizedCwd,
-        timeoutMs,
-        runner,
-      ),
-      runGit(
-        ['diff', '--no-ext-diff', '--no-textconv', '--numstat'],
-        normalizedCwd,
-        timeoutMs,
-        runner,
-      ),
-    ]);
-    let add = 0;
-    let del = 0;
-    let gotAny = false;
-    if (cachedDiff.status === 'fulfilled') {
-      const s = parseNumstat(cachedDiff.value);
-      add += s.insertions;
-      del += s.deletions;
-      gotAny = true;
-    }
-    if (workingDiff.status === 'fulfilled') {
-      const s = parseNumstat(workingDiff.value);
-      add += s.insertions;
-      del += s.deletions;
-      gotAny = true;
-    }
-    if (gotAny) {
-      insertions = add;
-      deletions = del;
+  if (needDiff && diffRes) {
+    if (diffRes.status === 'fulfilled') {
+      const diffStat = parseNumstat(diffRes.value);
+      insertions = diffStat.insertions;
+      deletions = diffStat.deletions;
+    } else if (isTimeoutOrBufferError(diffRes.reason)) {
+      if (signal?.aborted || isAbortError(diffRes.reason)) {
+        return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+      }
+      diffTimedOut = true;
+    } else if (
+      !parsedStatus.sha &&
+      (parsedStatus.staged > 0 || parsedStatus.unstaged > 0) &&
+      !signal?.aborted
+    ) {
+      // Fallback for repositories with unborn HEAD (no commits yet)
+      const [cachedDiff, workingDiff] = await Promise.allSettled([
+        runTrackedGit(
+          ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--numstat'],
+          timeoutMs,
+        ),
+        runTrackedGit(['diff', '--no-ext-diff', '--no-textconv', '--numstat'], timeoutMs),
+      ]);
+      if (signal?.aborted) {
+        return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+      }
+      let add = 0;
+      let del = 0;
+      let gotAny = false;
+      if (cachedDiff.status === 'fulfilled') {
+        const s = parseNumstat(cachedDiff.value);
+        add += s.insertions;
+        del += s.deletions;
+        gotAny = true;
+      }
+      if (workingDiff.status === 'fulfilled') {
+        const s = parseNumstat(workingDiff.value);
+        add += s.insertions;
+        del += s.deletions;
+        gotAny = true;
+      }
+      if (gotAny) {
+        insertions = add;
+        deletions = del;
+      }
     }
   }
 
   const { worktree, repoRoot, parsedRemote, parsedUpstream, isFork } =
-    await resolveWorktreeAndRemotes(
-      normalizedCwd,
-      timeoutMs,
-      runner,
-      worktreeRes,
-      remoteRes,
-      upstreamRemoteRes,
-      parsedStatus.upstreamRemote,
-    );
+    await resolveWorktreeAndRemotesUnified(parsedStatus.upstreamRemote);
+  if (signal?.aborted) {
+    return { result: null, wroteDiskCache: false, degraded: true, aborted: true };
+  }
 
   const dirty = parsedStatus.dirty || (insertions ?? 0) > 0 || (deletions ?? 0) > 0;
 
-  const result: GitProbeResult = {
+  const rawResult: GitProbeResult = {
     branch: parsedStatus.branch,
     ...(parsedStatus.sha ? { sha: parsedStatus.sha } : {}),
     worktree,
@@ -1458,16 +2531,32 @@ async function executeGitProbe(
     conflicts: parsedStatus.conflicts,
     ahead: parsedStatus.ahead,
     behind: parsedStatus.behind,
-    insertions,
-    deletions,
-    ...(parsedRemote?.host ? { remoteHost: parsedRemote.host } : {}),
-    ...(parsedRemote?.owner ? { remoteOwner: parsedRemote.owner } : {}),
-    ...(parsedRemote?.repo ? { remoteRepo: parsedRemote.repo } : {}),
-    ...(parsedUpstream?.host ? { upstreamHost: parsedUpstream.host } : {}),
-    ...(parsedUpstream?.owner ? { upstreamOwner: parsedUpstream.owner } : {}),
-    ...(parsedUpstream?.repo ? { upstreamRepo: parsedUpstream.repo } : {}),
-    ...(isFork !== undefined ? { isFork } : {}),
+    ...(insertions !== undefined ? { insertions } : {}),
+    ...(deletions !== undefined ? { deletions } : {}),
   };
+  applyRemoteFields(rawResult, parsedRemote, parsedUpstream, isFork);
+
+  const rawCaps: ProbedGitCapabilities = {
+    head: true,
+    status: true,
+    diffStat: needDiff && !diffTimedOut,
+    remotes: requirements.remotes,
+    untracked:
+      !usedDegradedStatus && (statusMode === 'normal' || statusMode === 'normal-self-heal'),
+  };
+
+  const { data: result, capabilities: probedCapabilities } = mergePartialCapabilitiesIntoWrite(
+    rawResult,
+    rawCaps,
+    prevCached,
+    isPrevFresh,
+    currentFingerprint,
+    usedDegradedStatus,
+    usedDirectSlowUno,
+  );
+
+  const isTimedOutDegraded = usedDegradedStatus || diffTimedOut;
+  const isEffectiveDegraded = isTimedOutDegraded || usedDirectSlowUno;
 
   let wroteDiskCache = false;
   if (
@@ -1475,30 +2564,91 @@ async function executeGitProbe(
     (!shouldPersistCache || shouldPersistCache()) &&
     isFingerprintStillCurrent(normalizedCwd, currentFingerprint)
   ) {
-    // Cap cache lifetime for degraded/partial probes so `cacheTtlSeconds === 0` (mtime-only)
-    // never locks in an untracked-free or diff-less snapshot permanently.
-    const writeTtlMs =
-      usedDegradedStatus || diffTimedOut
-        ? Math.min(effectiveTtlMs, DEFAULT_CACHE_TTL_MS)
-        : effectiveTtlMs;
-    wroteDiskCache = writeCache<CachedGitProbe>(
-      'git',
-      cacheKey,
-      {
-        isRepo: true,
-        fingerprint: currentFingerprint,
-        data: result,
-        ...(usedDegradedStatus ? { degraded: true } : {}),
-      },
-      writeTtlMs,
-      {
-        cacheDir: options?.cacheDir,
-        now: options?.now,
-      },
-    );
+    const nowAtWrite = getNow();
+    if (isTimedOutDegraded && currentFingerprint !== null) {
+      const consecutiveTimeouts = (prevCached?.consecutiveTimeouts ?? 0) + 1;
+      const backoffMs = computeGitBackoffMs(consecutiveTimeouts);
+      const cooldownMs = computeEffectiveCooldownMs(backoffMs, effectiveTtlMs, options);
+      const lastFullUntrackedAttemptAt =
+        statusMode === 'normal' || statusMode === 'normal-self-heal'
+          ? nowAtWrite
+          : prevCached?.lastFullUntrackedAttemptAt;
+      wroteDiskCache = writeCache<CachedGitProbe>(
+        'git',
+        cacheKey,
+        {
+          isRepo: true,
+          fingerprint: currentFingerprint,
+          data: result,
+          degraded: true,
+          probedCapabilities,
+          consecutiveTimeouts,
+          slowRepo: true,
+          backoffUntil: nowAtWrite + cooldownMs,
+          ...(lastFullUntrackedAttemptAt !== undefined ? { lastFullUntrackedAttemptAt } : {}),
+          consecutiveFastUnoSuccesses: 0,
+        },
+        cooldownMs,
+        {
+          cacheDir: effectiveCacheDir,
+          now: nowAtWrite,
+        },
+      );
+    } else if (usedDirectSlowUno) {
+      const nextFastUnoSuccesses = (prevCached?.consecutiveFastUnoSuccesses ?? 0) + 1;
+      const lastFullUntrackedAttemptAt = prevCached?.lastFullUntrackedAttemptAt ?? nowAtWrite;
+      const writeTtlMs = Math.min(effectiveTtlMs, SELF_HEAL_UNTRACKED_INTERVAL_MS);
+      wroteDiskCache = writeCache<CachedGitProbe>(
+        'git',
+        cacheKey,
+        {
+          isRepo: true,
+          fingerprint: currentFingerprint,
+          data: result,
+          degraded: true,
+          probedCapabilities,
+          consecutiveTimeouts: prevCached?.consecutiveTimeouts ?? 1,
+          slowRepo: true,
+          lastFullUntrackedAttemptAt,
+          consecutiveFastUnoSuccesses: nextFastUnoSuccesses,
+        },
+        writeTtlMs,
+        {
+          cacheDir: effectiveCacheDir,
+          now: nowAtWrite,
+        },
+      );
+    } else {
+      // Full non-degraded success (normal, self-heal, or explicit `untracked: 'no'`):
+      // reset timeout/slowRepo counters and restore full `effectiveTtlMs` (including mtime-only).
+      wroteDiskCache = writeCache<CachedGitProbe>(
+        'git',
+        cacheKey,
+        {
+          isRepo: true,
+          fingerprint: currentFingerprint,
+          data: result,
+          degraded: false,
+          probedCapabilities,
+          consecutiveTimeouts: 0,
+          slowRepo: false,
+          consecutiveFastUnoSuccesses: 0,
+        },
+        effectiveTtlMs,
+        {
+          cacheDir: effectiveCacheDir,
+          now: nowAtWrite,
+        },
+      );
+    }
   }
 
-  return { result, wroteDiskCache, degraded: usedDegradedStatus };
+  return {
+    result,
+    wroteDiskCache,
+    degraded: isEffectiveDegraded,
+    probedCapabilities,
+  };
 }
 
 async function probeGitStatusInternal(
@@ -1510,210 +2660,800 @@ async function probeGitStatusInternal(
     return { result: null, degraded: false };
   }
 
-  const { effectiveTtlMs, bypassCache } = resolveGitCacheStrategy(options);
-  const runner = options?.execGit ?? defaultRunGit;
+  const env = options?.env ?? process.env;
+  const gitMode = resolveGitMode(env);
+  const requirements = normalizeRequirements(options?.requirements);
   const cacheKey = path.resolve(normalizedCwd);
-  const gitLocation = resolveGitLocation(normalizedCwd);
-  const currentFingerprint = gitLocation ? buildFingerprintFromGitDir(gitLocation.gitDir) : null;
+  const effectiveCacheDir = resolveEffectiveCacheDir(options);
+  const getNow = (): number => options?.now ?? Date.now();
+  const abandonedByAdoptedWorker = new Set<number>();
 
-  if (!bypassCache) {
-    const cached = readCache<CachedGitProbe>('git', cacheKey, effectiveTtlMs, {
-      cacheDir: options?.cacheDir,
-      now: options?.now,
+  let adoptedLockHandle: ProcLockHandle | null = null;
+  if (options?.lockToken) {
+    const workerLeaseMs = Math.max(
+      DEFAULT_PROC_LOCK_LEASE_MS,
+      resolvePositiveTimeoutMs(options?.timeoutMs, BACKGROUND_GIT_TIMEOUT_MS) + 5_000,
+    );
+    adoptedLockHandle = adoptProcLock('git', cacheKey, options.lockToken, {
+      cacheDir: effectiveCacheDir,
+      env,
+      now: getNow(),
+      leaseMs: workerLeaseMs,
+      expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
     });
-    if (cached && fingerprintsMatch(cached.fingerprint, currentFingerprint)) {
-      if (cached.isRepo) {
-        return { result: cached.data ?? null, degraded: cached.degraded === true };
+  }
+
+  try {
+    if (gitMode === 'off') {
+      return { result: null, degraded: false };
+    }
+
+    const gitLocation = resolveGitLocation(normalizedCwd);
+    const currentFingerprint = gitLocation ? buildFingerprintFromGitDir(gitLocation.gitDir) : null;
+    const hasCustomGitDirEnv = Boolean(env.GIT_DIR?.trim());
+
+    if (gitMode === 'head-only') {
+      if (!gitLocation || !currentFingerprint) {
+        return { result: null, degraded: false };
       }
-      // Self-heal poisoned negative cache entries whenever `.git` actually exists on disk.
-      if (currentFingerprint === null) {
+      const headFallback = readGitHeadFallback(currentFingerprint.gitDir);
+      if (!headFallback) {
+        return { result: null, degraded: false };
+      }
+      const inferred = inferWorktreeAndRoot(gitLocation);
+      const headOnlyResult: GitProbeResult = {
+        branch: headFallback.branch,
+        ...(headFallback.sha ? { sha: headFallback.sha } : {}),
+        worktree: inferred.worktree,
+        ...(inferred.repoRoot ? { repoRoot: inferred.repoRoot } : {}),
+        dirty: false,
+        staged: 0,
+        unstaged: 0,
+        untracked: 0,
+        conflicts: 0,
+        statusUnavailable: true,
+      };
+      if (requirements.remotes) {
+        const configRemotes = readGitRemotesFromConfig(
+          currentFingerprint.gitDir,
+          headFallback.branch,
+        );
+        if (configRemotes.readable) {
+          applyRemoteFields(
+            headOnlyResult,
+            configRemotes.parsedRemote,
+            configRemotes.parsedUpstream,
+            configRemotes.isFork,
+          );
+        }
+      }
+      return { result: headOnlyResult, degraded: true };
+    }
+
+    const { effectiveTtlMs, bypassCache } = resolveGitCacheStrategy(options);
+    const runner = options?.execGit ?? defaultRunGit;
+    const now = getNow();
+    const resolvedCacheDirForKey = effectiveCacheDir
+      ? path.resolve(effectiveCacheDir)
+      : getDefaultCacheDir(env);
+    const softKey = `${resolvedCacheDirForKey}::${cacheKey}`;
+
+    const cacheReadTtlMs = Math.max(effectiveTtlMs, STALE_FALLBACK_TTL_MS);
+    const diskEntry = !bypassCache
+      ? readCacheEntry<CachedGitProbe>('git', cacheKey, cacheReadTtlMs, {
+          cacheDir: effectiveCacheDir,
+          now,
+          allowExpired: true,
+        })
+      : null;
+    const cachedVal = diskEntry?.value ?? null;
+    const isEntryFresh =
+      diskEntry !== null &&
+      now <= diskEntry.expiresAt &&
+      now - diskEntry.createdAt <= effectiveTtlMs;
+    const prevForSameGitDir =
+      cachedVal &&
+      cachedVal.isRepo === true &&
+      currentFingerprint !== null &&
+      cachedVal.fingerprint?.gitDir === currentFingerprint.gitDir
+        ? cachedVal
+        : null;
+
+    if (!bypassCache && cachedVal) {
+      if (!cachedVal.isRepo) {
+        // Self-heal poisoned negative cache entries whenever `.git` actually exists on disk.
+        if (
+          isEntryFresh &&
+          fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
+          currentFingerprint === null
+        ) {
+          return { result: null, degraded: false };
+        }
+      } else {
+        // 1. Fresh cache hit covering all requested capabilities
+        if (
+          isEntryFresh &&
+          fingerprintsMatch(cachedVal.fingerprint, currentFingerprint) &&
+          cachedVal.data !== undefined &&
+          cacheCoversRequirements(cachedVal, requirements)
+        ) {
+          return { result: cachedVal.data, degraded: cachedVal.degraded === true };
+        }
+
+        // 2. Active exponential backoff window with unchanged core `.git` mtimes:
+        // return cached/fallback data immediately without spawning git or background workers.
+        const inActiveBackoff =
+          typeof cachedVal.backoffUntil === 'number' && now < cachedVal.backoffUntil;
+        if (inActiveBackoff && coreFingerprintsMatch(cachedVal.fingerprint, currentFingerprint)) {
+          const backoffData =
+            cachedVal.data ??
+            buildZeroSubprocessFallback(
+              cacheKey,
+              softKey,
+              gitLocation,
+              currentFingerprint,
+              bypassCache,
+              effectiveCacheDir,
+              now,
+              requirements,
+            );
+          if (
+            backoffData &&
+            requirements.remotes &&
+            !backoffData.remoteHost &&
+            currentFingerprint
+          ) {
+            const configRemotes = readGitRemotesFromConfig(
+              currentFingerprint.gitDir,
+              backoffData.branch,
+            );
+            if (configRemotes.readable) {
+              const enriched = { ...backoffData };
+              applyRemoteFields(
+                enriched,
+                configRemotes.parsedRemote,
+                configRemotes.parsedUpstream,
+                configRemotes.isFork,
+              );
+              return { result: enriched, degraded: cachedVal.degraded !== false };
+            }
+          }
+          return { result: backoffData, degraded: cachedVal.degraded !== false };
+        }
+      }
+    }
+
+    // 3. Pure zero-subprocess fast path when neither `status` nor `diffStat` is requested.
+    if (!requirements.status && !requirements.diffStat) {
+      if (!hasCustomGitDirEnv && gitLocation && currentFingerprint) {
+        const headFallback = readGitHeadFallback(currentFingerprint.gitDir);
+        if (!headFallback) {
+          return { result: null, degraded: false };
+        }
+        const configRemotes = requirements.remotes
+          ? readGitRemotesFromConfig(currentFingerprint.gitDir, headFallback.branch)
+          : null;
+        if (!requirements.remotes || (configRemotes && !configRemotes.needsFallback)) {
+          // If a fresh cache entry already exists for this exact fingerprint, preserve its
+          // richer status fields while merging any newly read `.git/config` remotes.
+          if (
+            isEntryFresh &&
+            cachedVal?.isRepo === true &&
+            cachedVal.data !== undefined &&
+            fingerprintsMatch(cachedVal.fingerprint, currentFingerprint)
+          ) {
+            const combined: GitProbeResult = { ...cachedVal.data };
+            if (configRemotes) {
+              applyRemoteFields(
+                combined,
+                configRemotes.parsedRemote,
+                configRemotes.parsedUpstream,
+                configRemotes.isFork,
+              );
+            }
+            return { result: combined, degraded: cachedVal.degraded === true };
+          }
+
+          const inferred = inferWorktreeAndRoot(gitLocation);
+          const headOnly: GitProbeResult = {
+            branch: headFallback.branch,
+            ...(headFallback.sha ? { sha: headFallback.sha } : {}),
+            worktree: inferred.worktree,
+            ...(inferred.repoRoot ? { repoRoot: inferred.repoRoot } : {}),
+            dirty: false,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicts: 0,
+            statusUnavailable: true,
+          };
+          if (configRemotes) {
+            applyRemoteFields(
+              headOnly,
+              configRemotes.parsedRemote,
+              configRemotes.parsedUpstream,
+              configRemotes.isFork,
+            );
+          }
+          // Never clobber an existing richer disk cache entry from a head-only zero-subprocess probe.
+          return { result: headOnly, degraded: false };
+        }
+      } else if (gitLocation === null && !hasCustomGitDirEnv && !options?.execGit) {
         return { result: null, degraded: false };
       }
     }
-  }
 
-  const softTimeoutMs =
-    typeof options?.softTimeoutMs === 'number' &&
-    Number.isFinite(options.softTimeoutMs) &&
-    options.softTimeoutMs > 0
-      ? Math.max(1, Math.floor(options.softTimeoutMs))
-      : undefined;
+    const softTimeoutMs =
+      typeof options?.softTimeoutMs === 'number' &&
+      Number.isFinite(options.softTimeoutMs) &&
+      options.softTimeoutMs > 0
+        ? Math.max(1, Math.floor(options.softTimeoutMs))
+        : undefined;
 
-  if (softTimeoutMs === undefined) {
-    const timeoutMs = resolvePositiveTimeoutMs(options?.timeoutMs, DEFAULT_GIT_TIMEOUT_MS);
-    const outcome = await executeGitProbe(
-      normalizedCwd,
-      cacheKey,
-      undefined,
-      gitLocation,
-      currentFingerprint,
-      timeoutMs,
-      FALLBACK_STATUS_TIMEOUT_MS,
-      effectiveTtlMs,
-      bypassCache,
-      runner,
-      options,
-    );
-    return { result: outcome.result, degraded: outcome.degraded };
-  }
+    const isOneshotMode = options?.executionMode === 'oneshot';
 
-  // Non-blocking background probes under `softTimeoutMs` never stall renders, so give large
-  // repos a more generous default timeout to finish cleanly and warm the disk cache.
-  const backgroundTimeoutMs = resolvePositiveTimeoutMs(
-    options?.timeoutMs,
-    BACKGROUND_GIT_TIMEOUT_MS,
-  );
+    // 4. Adaptive One-Shot Mode (short-lived CLI `render` invocations)
+    if (isOneshotMode) {
+      const oneshotSoftTimeoutMs = softTimeoutMs ?? DEFAULT_ONESHOT_SOFT_TIMEOUT_MS;
+      const isKnownSlowRepo = !bypassCache && prevForSameGitDir?.slowRepo === true;
 
-  const effectiveCacheDir = options?.cacheDir
-    ? path.resolve(options.cacheDir)
-    : getDefaultCacheDir();
-  const softKey = `${effectiveCacheDir}::${cacheKey}`;
-  if (!bypassCache) {
-    const memEntry = daemonFallbackCache.get(softKey);
-    const now = options?.now ?? Date.now();
-    if (
-      memEntry &&
-      now <= memEntry.expiresAt &&
-      fingerprintsMatch(memEntry.fingerprint, currentFingerprint)
-    ) {
-      return { result: memEntry.data, degraded: memEntry.degraded };
+      if (isKnownSlowRepo) {
+        // Known slow repo (past backoff or mtime changed): foreground returns zero-subprocess
+        // fallback IMMEDIATELY and spawns at most 1 lock-protected detached background worker.
+        const fallbackResult = buildZeroSubprocessFallback(
+          cacheKey,
+          softKey,
+          gitLocation,
+          currentFingerprint,
+          bypassCache,
+          effectiveCacheDir,
+          now,
+          requirements,
+        );
+
+        if (
+          !options?.skipBackgroundSpawn &&
+          env.XSTATUSLINE_GIT_REFRESH_WORKER !== '1' &&
+          currentFingerprint !== null
+        ) {
+          const workerTimeoutMs = resolvePositiveTimeoutMs(
+            options?.timeoutMs,
+            BACKGROUND_GIT_TIMEOUT_MS,
+          );
+          const preSpawnLock = acquireProcLock('git', cacheKey, {
+            cacheDir: effectiveCacheDir,
+            env,
+            now,
+            leaseMs: Math.max(DEFAULT_PROC_LOCK_LEASE_MS, workerTimeoutMs + 5_000),
+            expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+          });
+          if (preSpawnLock.status === 'acquired') {
+            const refreshRequest: GitBackgroundRefreshRequest = {
+              cwd: normalizedCwd,
+              capabilities: requirements,
+              ...(effectiveCacheDir ? { cacheDir: effectiveCacheDir } : {}),
+              ...(options?.cacheTtlSeconds !== undefined
+                ? { cacheTtlSeconds: options.cacheTtlSeconds }
+                : {}),
+              timeoutMs: workerTimeoutMs,
+              lockToken: preSpawnLock.handle.token,
+              env: {
+                ...env,
+                XSTATUSLINE_GIT_REFRESH_WORKER: '1',
+              },
+            };
+            const spawned = options?.spawnBackgroundRefresh
+              ? options.spawnBackgroundRefresh(refreshRequest)
+              : defaultSpawnGitRefreshWorker(refreshRequest, preSpawnLock.handle);
+            if (!spawned) {
+              releaseProcLock(preSpawnLock.handle, {
+                expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+                now,
+              });
+            }
+          }
+        }
+
+        return { result: fallbackResult, degraded: true };
+      }
+
+      // Normal repo in oneshot mode: run synchronously in-process with AbortController tied to
+      // `oneshotSoftTimeoutMs` so fast repos finish on frame #1 with zero extra Node startup.
+      const probeTimeoutMs = resolvePositiveTimeoutMs(options?.timeoutMs, DEFAULT_GIT_TIMEOUT_MS);
+      let oneshotLockHandle: ProcLockHandle | null = null;
+      if (!bypassCache) {
+        const lockRes = acquireOrSupersedeLock(softKey, cacheKey, currentFingerprint, {
+          cacheDir: effectiveCacheDir,
+          env,
+          now,
+          leaseMs: Math.max(DEFAULT_PROC_LOCK_LEASE_MS, probeTimeoutMs + 5_000),
+        });
+        if (lockRes.status === 'busy') {
+          return {
+            result: buildZeroSubprocessFallback(
+              cacheKey,
+              softKey,
+              gitLocation,
+              currentFingerprint,
+              bypassCache,
+              effectiveCacheDir,
+              now,
+              requirements,
+            ),
+            degraded: true,
+          };
+        }
+        if (lockRes.status === 'acquired') {
+          oneshotLockHandle = lockRes.handle;
+        }
+      }
+
+      const abortController = new AbortController();
+      const abandonedChildPids = new Set<number>();
+      const partialLive: PartialLiveGitData = {};
+      let timedOutOnSoftBudget = false;
+      let lockReleased = false;
+
+      if (oneshotLockHandle) {
+        setBoundedMapEntry(inProcessGitLocks, softKey, {
+          fingerprint: currentFingerprint,
+          handle: oneshotLockHandle,
+          abortController,
+          abandonedChildPids,
+        });
+      }
+
+      const cleanupOneshotLock = (): void => {
+        if (lockReleased) return;
+        lockReleased = true;
+        if (oneshotLockHandle && inProcessGitLocks.get(softKey)?.handle === oneshotLockHandle) {
+          inProcessGitLocks.delete(softKey);
+        }
+        releaseProcLock(oneshotLockHandle, {
+          retainChildPids: Array.from(abandonedChildPids),
+          expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+          now: getNow(),
+        });
+      };
+
+      const probePromise = executeGitProbe(
+        normalizedCwd,
+        cacheKey,
+        softKey,
+        gitLocation,
+        currentFingerprint,
+        requirements,
+        prevForSameGitDir,
+        isEntryFresh,
+        probeTimeoutMs,
+        FALLBACK_STATUS_TIMEOUT_MS,
+        effectiveTtlMs,
+        bypassCache,
+        effectiveCacheDir,
+        env,
+        runner,
+        options,
+        oneshotLockHandle,
+        abandonedChildPids,
+        abortController.signal,
+        partialLive,
+        () => !timedOutOnSoftBudget && !abortController.signal.aborted,
+      );
+      probePromise.catch(() => {});
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), oneshotSoftTimeoutMs);
+          timer.unref?.();
+        });
+        const raced = await Promise.race([
+          probePromise.then((res) => ({
+            timedOut: false as const,
+            outcome: res,
+          })),
+          timeoutPromise,
+        ]);
+
+        if (!raced.timedOut) {
+          cleanupOneshotLock();
+          if (abandonedChildPids.size > 0) {
+            options?.onAbandonedChildPids?.(Array.from(abandonedChildPids));
+          }
+          return { result: raced.outcome.result, degraded: raced.outcome.degraded };
+        }
+
+        // Oneshot soft-budget elapsed: SIGKILL process groups immediately, persist `slowRepo` +
+        // exponential backoff, retain any abandoned child PIDs in the lockfile, and return fallback.
+        timedOutOnSoftBudget = true;
+        abortController.abort();
+
+        const nowAtAbort = getNow();
+        const fallbackResult = buildZeroSubprocessFallback(
+          cacheKey,
+          softKey,
+          gitLocation,
+          currentFingerprint,
+          bypassCache,
+          effectiveCacheDir,
+          nowAtAbort,
+          requirements,
+          partialLive,
+        );
+
+        if (
+          currentFingerprint !== null &&
+          !bypassCache &&
+          isFingerprintStillCurrent(normalizedCwd, currentFingerprint)
+        ) {
+          const consecutiveTimeouts = (prevForSameGitDir?.consecutiveTimeouts ?? 0) + 1;
+          const backoffMs = computeGitBackoffMs(consecutiveTimeouts);
+          const cooldownMs = computeEffectiveCooldownMs(backoffMs, effectiveTtlMs, options);
+          const hasStaleOrLiveStatus = fallbackResult?.statusUnavailable !== true;
+          writeCache<CachedGitProbe>(
+            'git',
+            cacheKey,
+            {
+              isRepo: true,
+              fingerprint: currentFingerprint,
+              ...(fallbackResult ? { data: fallbackResult } : {}),
+              degraded: true,
+              probedCapabilities: {
+                head: true,
+                status: hasStaleOrLiveStatus && Boolean(fallbackResult),
+                diffStat: Boolean(partialLive.diff),
+                remotes: Boolean(fallbackResult?.remoteHost),
+                untracked: false,
+              },
+              consecutiveTimeouts,
+              slowRepo: true,
+              backoffUntil: nowAtAbort + cooldownMs,
+              lastFullUntrackedAttemptAt: nowAtAbort,
+              consecutiveFastUnoSuccesses: 0,
+            },
+            cooldownMs,
+            {
+              cacheDir: effectiveCacheDir,
+              now: nowAtAbort,
+            },
+          );
+        }
+
+        cleanupOneshotLock();
+        if (abandonedChildPids.size > 0) {
+          options?.onAbandonedChildPids?.(Array.from(abandonedChildPids));
+        }
+        options?.onOneshotTimeout?.();
+        return { result: fallbackResult, degraded: true };
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        cleanupOneshotLock();
+      }
     }
-  }
 
-  let probePromise: Promise<InternalProbeOutcome>;
-  let partialLive: PartialLiveGitData;
-  if (bypassCache) {
-    // Bypass-cache probes run standalone so they never suppress disk-cache warming for
-    // concurrent caching callers or clobber `latestSoftProbeSeq`.
-    partialLive = {};
-    probePromise = executeGitProbe(
-      normalizedCwd,
-      cacheKey,
-      softKey,
-      gitLocation,
-      currentFingerprint,
-      backgroundTimeoutMs,
-      BACKGROUND_FALLBACK_STATUS_TIMEOUT_MS,
-      effectiveTtlMs,
-      true,
-      runner,
-      options,
-      partialLive,
-      () => false,
+    // 5. Blocking / Background Worker Mode (no `softTimeoutMs`, used by `__git-refresh` and direct calls)
+    if (softTimeoutMs === undefined) {
+      const timeoutMs = resolvePositiveTimeoutMs(options?.timeoutMs, DEFAULT_GIT_TIMEOUT_MS);
+      const abandonedChildPids = adoptedLockHandle ? abandonedByAdoptedWorker : new Set<number>();
+      let ownLockHandle: ProcLockHandle | null = null;
+      const abortController = new AbortController();
+
+      if (!adoptedLockHandle && !bypassCache) {
+        const lockRes = acquireOrSupersedeLock(softKey, cacheKey, currentFingerprint, {
+          cacheDir: effectiveCacheDir,
+          env,
+          now,
+          leaseMs: Math.max(DEFAULT_PROC_LOCK_LEASE_MS, timeoutMs + 5_000),
+        });
+        if (lockRes.status === 'busy') {
+          return {
+            result: buildZeroSubprocessFallback(
+              cacheKey,
+              softKey,
+              gitLocation,
+              currentFingerprint,
+              bypassCache,
+              effectiveCacheDir,
+              now,
+              requirements,
+            ),
+            degraded: true,
+          };
+        }
+        if (lockRes.status === 'acquired') {
+          ownLockHandle = lockRes.handle;
+          setBoundedMapEntry(inProcessGitLocks, softKey, {
+            fingerprint: currentFingerprint,
+            handle: ownLockHandle,
+            abortController,
+            abandonedChildPids,
+          });
+        }
+      }
+
+      const activeLockHandle = adoptedLockHandle ?? ownLockHandle;
+      try {
+        const outcome = await executeGitProbe(
+          normalizedCwd,
+          cacheKey,
+          undefined,
+          gitLocation,
+          currentFingerprint,
+          requirements,
+          prevForSameGitDir,
+          isEntryFresh,
+          timeoutMs,
+          FALLBACK_STATUS_TIMEOUT_MS,
+          effectiveTtlMs,
+          bypassCache,
+          effectiveCacheDir,
+          env,
+          runner,
+          options,
+          activeLockHandle,
+          abandonedChildPids,
+          abortController.signal,
+        );
+        if (abandonedChildPids.size > 0) {
+          options?.onAbandonedChildPids?.(Array.from(abandonedChildPids));
+        }
+        return { result: outcome.result, degraded: outcome.degraded };
+      } finally {
+        if (ownLockHandle) {
+          if (inProcessGitLocks.get(softKey)?.handle === ownLockHandle) {
+            inProcessGitLocks.delete(softKey);
+          }
+          releaseProcLock(ownLockHandle, {
+            retainChildPids: Array.from(abandonedChildPids),
+            expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+            now: getNow(),
+          });
+        }
+      }
+    }
+
+    // 6. Daemon Mode (`executionMode === 'daemon'` or default when `softTimeoutMs` is passed)
+    // Non-blocking in-process background warming across MCP polls, sharing `proc-lock`,
+    // `boundedSpawn` SIGKILL on hard `backgroundTimeoutMs` (3000ms), capabilities, and backoff.
+    const backgroundTimeoutMs = resolvePositiveTimeoutMs(
+      options?.timeoutMs,
+      BACKGROUND_GIT_TIMEOUT_MS,
     );
-    probePromise.catch(() => {});
-  } else {
-    const existingInFlight = inFlightGitProbes.get(softKey);
-    if (existingInFlight && fingerprintsMatch(existingInFlight.fingerprint, currentFingerprint)) {
-      probePromise = existingInFlight.promise;
-      partialLive = existingInFlight.partialLive;
-    } else {
-      partialLive = {};
-      const probeSeq = ++softProbeSeqCounter;
-      setBoundedMapEntry(latestSoftProbeSeq, softKey, probeSeq);
-      const isLatestSoftProbe = (): boolean => latestSoftProbeSeq.get(softKey) === probeSeq;
 
+    if (!bypassCache) {
+      const memEntry = daemonFallbackCache.get(softKey);
+      if (
+        memEntry &&
+        now <= memEntry.expiresAt &&
+        fingerprintsMatch(memEntry.fingerprint, currentFingerprint) &&
+        cacheCoversRequirements(memEntry, requirements)
+      ) {
+        return { result: memEntry.data, degraded: memEntry.degraded };
+      }
+    }
+
+    let probePromise: Promise<InternalProbeOutcome>;
+    let partialLive: PartialLiveGitData;
+
+    if (bypassCache) {
+      // Bypass-cache probes run standalone so they never suppress disk-cache warming for
+      // concurrent caching callers or hold/clobber shared locks or `latestSoftProbeSeq`.
+      partialLive = {};
+      const abandonedChildPids = new Set<number>();
       probePromise = executeGitProbe(
         normalizedCwd,
         cacheKey,
         softKey,
         gitLocation,
         currentFingerprint,
+        requirements,
+        null,
+        false,
         backgroundTimeoutMs,
         BACKGROUND_FALLBACK_STATUS_TIMEOUT_MS,
         effectiveTtlMs,
-        false,
+        true,
+        effectiveCacheDir,
+        env,
         runner,
         options,
+        null,
+        abandonedChildPids,
+        undefined,
         partialLive,
-        isLatestSoftProbe,
+        () => false,
       );
-      // Avoid unhandled rejection if the soft timeout wins before a background probe rejects.
       probePromise.catch(() => {});
-      setBoundedMapEntry(inFlightGitProbes, softKey, {
-        fingerprint: currentFingerprint,
-        promise: probePromise,
-        partialLive,
+    } else {
+      const existingInFlight = inFlightGitProbes.get(softKey);
+      if (
+        existingInFlight &&
+        fingerprintsMatch(existingInFlight.fingerprint, currentFingerprint) &&
+        requirementsCover(existingInFlight.requirements, requirements)
+      ) {
+        probePromise = existingInFlight.promise;
+        partialLive = existingInFlight.partialLive;
+      } else {
+        const daemonLockRes = acquireOrSupersedeLock(softKey, cacheKey, currentFingerprint, {
+          cacheDir: effectiveCacheDir,
+          env,
+          now,
+          leaseMs: Math.max(DEFAULT_PROC_LOCK_LEASE_MS, backgroundTimeoutMs + 5_000),
+        });
+        if (daemonLockRes.status === 'busy') {
+          return {
+            result: buildZeroSubprocessFallback(
+              cacheKey,
+              softKey,
+              gitLocation,
+              currentFingerprint,
+              bypassCache,
+              effectiveCacheDir,
+              now,
+              requirements,
+            ),
+            degraded: true,
+          };
+        }
+
+        const daemonLockHandle = daemonLockRes.status === 'acquired' ? daemonLockRes.handle : null;
+        const abortController = new AbortController();
+        const abandonedChildPids = new Set<number>();
+        partialLive = {};
+        const probeSeq = ++softProbeSeqCounter;
+        setBoundedMapEntry(latestSoftProbeSeq, softKey, probeSeq);
+        const isLatestSoftProbe = (): boolean => latestSoftProbeSeq.get(softKey) === probeSeq;
+
+        if (daemonLockHandle) {
+          setBoundedMapEntry(inProcessGitLocks, softKey, {
+            fingerprint: currentFingerprint,
+            handle: daemonLockHandle,
+            abortController,
+            abandonedChildPids,
+          });
+        }
+
+        probePromise = executeGitProbe(
+          normalizedCwd,
+          cacheKey,
+          softKey,
+          gitLocation,
+          currentFingerprint,
+          requirements,
+          prevForSameGitDir,
+          isEntryFresh,
+          backgroundTimeoutMs,
+          BACKGROUND_FALLBACK_STATUS_TIMEOUT_MS,
+          effectiveTtlMs,
+          false,
+          effectiveCacheDir,
+          env,
+          runner,
+          options,
+          daemonLockHandle,
+          abandonedChildPids,
+          abortController.signal,
+          partialLive,
+          isLatestSoftProbe,
+        );
+        // Avoid unhandled rejection if the soft timeout wins before a background probe rejects.
+        probePromise.catch(() => {});
+        setBoundedMapEntry(inFlightGitProbes, softKey, {
+          fingerprint: currentFingerprint,
+          requirements,
+          promise: probePromise,
+          partialLive,
+          abortController,
+        });
+
+        const releaseDaemonLock = (): void => {
+          if (daemonLockHandle && inProcessGitLocks.get(softKey)?.handle === daemonLockHandle) {
+            inProcessGitLocks.delete(softKey);
+          }
+          releaseProcLock(daemonLockHandle, {
+            retainChildPids: Array.from(abandonedChildPids),
+            expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+            now: getNow(),
+          });
+          if (abandonedChildPids.size > 0) {
+            options?.onAbandonedChildPids?.(Array.from(abandonedChildPids));
+          }
+        };
+
+        void probePromise.then(
+          ({ result, wroteDiskCache, degraded, probedCapabilities }) => {
+            if (inFlightGitProbes.get(softKey)?.promise === probePromise) {
+              inFlightGitProbes.delete(softKey);
+            }
+            releaseDaemonLock();
+            if (!isLatestSoftProbe()) {
+              return;
+            }
+            if (wroteDiskCache) {
+              daemonFallbackCache.delete(softKey);
+            } else if (result && isFingerprintStillCurrent(normalizedCwd, currentFingerprint)) {
+              const doneNow = getNow();
+              const ttl = degraded
+                ? computeEffectiveCooldownMs(
+                    computeGitBackoffMs((prevForSameGitDir?.consecutiveTimeouts ?? 0) + 1),
+                    effectiveTtlMs,
+                    options,
+                  )
+                : effectiveTtlMs;
+              setBoundedMapEntry(daemonFallbackCache, softKey, {
+                fingerprint: currentFingerprint,
+                data: result,
+                degraded,
+                probedCapabilities,
+                createdAt: doneNow,
+                expiresAt: doneNow + ttl,
+              });
+            }
+          },
+          () => {
+            if (inFlightGitProbes.get(softKey)?.promise === probePromise) {
+              inFlightGitProbes.delete(softKey);
+            }
+            releaseDaemonLock();
+          },
+        );
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
+        timer.unref?.();
       });
-      void probePromise.then(
-        ({ result, wroteDiskCache, degraded }) => {
-          if (inFlightGitProbes.get(softKey)?.promise === probePromise) {
-            inFlightGitProbes.delete(softKey);
-          }
-          if (!isLatestSoftProbe()) {
-            return;
-          }
-          if (wroteDiskCache) {
-            daemonFallbackCache.delete(softKey);
-          } else if (result && isFingerprintStillCurrent(normalizedCwd, currentFingerprint)) {
-            const doneNow = options?.now ?? Date.now();
-            const ttl = Math.min(effectiveTtlMs, DEFAULT_CACHE_TTL_MS);
-            setBoundedMapEntry(daemonFallbackCache, softKey, {
-              fingerprint: currentFingerprint,
-              data: result,
-              degraded,
-              createdAt: doneNow,
-              expiresAt: doneNow + ttl,
-            });
-          }
-        },
-        () => {
-          if (inFlightGitProbes.get(softKey)?.promise === probePromise) {
-            inFlightGitProbes.delete(softKey);
-          }
-        },
-      );
+      const outcome = await Promise.race([
+        probePromise.then((res) => ({
+          timedOut: false as const,
+          value: res.result,
+          degraded: res.degraded,
+        })),
+        timeoutOutcome,
+      ]);
+      if (!outcome.timedOut) {
+        return { result: outcome.value, degraded: outcome.degraded };
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
-  }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
-      timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
-      timer.unref?.();
-    });
-    const outcome = await Promise.race([
-      probePromise.then((res) => ({
-        timedOut: false as const,
-        value: res.result,
-        degraded: res.degraded,
-      })),
-      timeoutOutcome,
-    ]);
-    if (!outcome.timedOut) {
-      return { result: outcome.value, degraded: outcome.degraded };
-    }
+    return {
+      result: buildZeroSubprocessFallback(
+        cacheKey,
+        softKey,
+        gitLocation,
+        currentFingerprint,
+        bypassCache,
+        effectiveCacheDir,
+        getNow(),
+        requirements,
+        partialLive,
+      ),
+      degraded: true,
+    };
   } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
+    if (adoptedLockHandle) {
+      releaseProcLock(adoptedLockHandle, {
+        retainChildPids: Array.from(abandonedByAdoptedWorker),
+        expectedChildCommands: GIT_EXPECTED_CHILD_COMMANDS,
+        now: getNow(),
+      });
     }
   }
-
-  return {
-    result: buildZeroSubprocessFallback(
-      cacheKey,
-      softKey,
-      gitLocation,
-      currentFingerprint,
-      bypassCache,
-      options,
-      partialLive,
-    ),
-    degraded: true,
-  };
 }
 
 /**
- * Probe git repository metadata for `cwd` with `.git` mtime-fingerprinted disk caching and
- * optional non-blocking soft timeouts for long-lived daemons (e.g. Codex MCP).
- *
- * Checks the mtime-validated disk cache first (self-healing stale negative entries whenever
- * `.git` exists). Without `softTimeoutMs`, awaits `executeGitProbe` directly. With
- * `softTimeoutMs`, checks `daemonFallbackCache`, deduplicates concurrent cacheable probes in
- * `inFlightGitProbes` under a monotonic `latestSoftProbeSeq` sequence guard (so older probes
- * cannot overwrite newer cache state), and races the probe against `softTimeoutMs`: if the
- * soft budget expires first, returns an immediate zero-subprocess fallback (enriched with any
- * settled `partialLive` fields) while the background probe finishes and warms the cache.
+ * Probe git repository metadata for `cwd` with capability-based on-demand probing,
+ * `.git` mtime-fingerprinted disk caching, exponential backoff, cross-process single-flight
+ * locking, and adaptive `'oneshot'` / `'daemon'` execution modes.
  */
 export async function probeGitStatus(
   cwd: string,
@@ -1746,9 +3486,9 @@ export function shouldPreferProbedVcs(status: NormalizedStatusContext, degraded:
 
 /**
  * Enrich a `NormalizedStatusContext` with live/cached Git repository metadata from its workspace
- * directory. Skips Jujutsu (`vcs.type === 'jj'`) repositories, prefers fresh non-degraded probed
- * `branch`/`dirty` over stale AGY/Grok host payload snapshots while preserving `workspace.repoRoot`,
- * and never throws.
+ * directory. Skips Jujutsu (`vcs.type === 'jj'`) repositories, respects `XSTATUSLINE_GIT_MODE`,
+ * prefers fresh non-degraded probed `branch`/`dirty` over stale AGY/Grok host payload snapshots
+ * while preserving `workspace.repoRoot`, propagates/clears `vcs.statusUnavailable`, and never throws.
  */
 export async function enrichGit(
   status: NormalizedStatusContext,
@@ -1768,37 +3508,43 @@ export async function enrichGit(
     const existing = status.vcs;
     const existingBranch = existing?.branch?.trim() ? existing.branch : undefined;
     const preferProbed = shouldPreferProbedVcs(status, degraded);
+    const nextVcs: NonNullable<NormalizedStatusContext['vcs']> = {
+      ...existing,
+      type: existing?.type ?? 'git',
+      branch: preferProbed ? (probed.branch ?? existingBranch) : (existingBranch ?? probed.branch),
+      sha: existing?.sha ?? probed.sha,
+      worktree: existing?.worktree ?? probed.worktree,
+      dirty: preferProbed ? probed.dirty : (existing?.dirty ?? probed.dirty),
+      staged: existing?.staged ?? probed.staged,
+      unstaged: existing?.unstaged ?? probed.unstaged,
+      untracked: existing?.untracked ?? probed.untracked,
+      conflicts: existing?.conflicts ?? probed.conflicts,
+      ahead: existing?.ahead ?? probed.ahead,
+      behind: existing?.behind ?? probed.behind,
+      insertions: existing?.insertions ?? probed.insertions,
+      deletions: existing?.deletions ?? probed.deletions,
+      remoteHost: existing?.remoteHost ?? probed.remoteHost,
+      remoteOwner: existing?.remoteOwner ?? probed.remoteOwner,
+      remoteRepo: existing?.remoteRepo ?? probed.remoteRepo,
+      upstreamHost: existing?.upstreamHost ?? probed.upstreamHost,
+      upstreamOwner: existing?.upstreamOwner ?? probed.upstreamOwner,
+      upstreamRepo: existing?.upstreamRepo ?? probed.upstreamRepo,
+      isFork: existing?.isFork ?? probed.isFork,
+    };
+
+    if (probed.statusUnavailable === true) {
+      nextVcs.statusUnavailable = true;
+    } else {
+      delete nextVcs.statusUnavailable;
+    }
+
     return {
       ...status,
       workspace:
         !status.workspace.repoRoot && probed.repoRoot
           ? { ...status.workspace, repoRoot: probed.repoRoot }
           : status.workspace,
-      vcs: {
-        ...existing,
-        type: existing?.type ?? 'git',
-        branch: preferProbed
-          ? (probed.branch ?? existingBranch)
-          : (existingBranch ?? probed.branch),
-        sha: existing?.sha ?? probed.sha,
-        worktree: existing?.worktree ?? probed.worktree,
-        dirty: preferProbed ? probed.dirty : (existing?.dirty ?? probed.dirty),
-        staged: existing?.staged ?? probed.staged,
-        unstaged: existing?.unstaged ?? probed.unstaged,
-        untracked: existing?.untracked ?? probed.untracked,
-        conflicts: existing?.conflicts ?? probed.conflicts,
-        ahead: existing?.ahead ?? probed.ahead,
-        behind: existing?.behind ?? probed.behind,
-        insertions: existing?.insertions ?? probed.insertions,
-        deletions: existing?.deletions ?? probed.deletions,
-        remoteHost: existing?.remoteHost ?? probed.remoteHost,
-        remoteOwner: existing?.remoteOwner ?? probed.remoteOwner,
-        remoteRepo: existing?.remoteRepo ?? probed.remoteRepo,
-        upstreamHost: existing?.upstreamHost ?? probed.upstreamHost,
-        upstreamOwner: existing?.upstreamOwner ?? probed.upstreamOwner,
-        upstreamRepo: existing?.upstreamRepo ?? probed.upstreamRepo,
-        isFork: existing?.isFork ?? probed.isFork,
-      },
+      vcs: nextVcs,
     };
   } catch {
     return status;
