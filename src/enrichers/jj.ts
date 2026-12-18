@@ -1,24 +1,34 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { NormalizedStatusContext } from '../core/types.js';
-import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
+import { boundedSpawn } from '../utils/bounded-spawn.js';
+import {
+  acquireProcLock,
+  registerProcLockChild,
+  releaseProcLock,
+  type ProcLockHandle,
+} from '../utils/proc-lock.js';
+import { type CacheEntry, getDefaultCacheDir, readCacheEntry, writeCache } from './cache.js';
 import { resolveWorkspaceCwd, shouldPreferProbedVcs } from './git.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface JjCommandResult {
   ok: boolean;
   stdout: string;
   stderr?: string;
   transientError?: boolean;
+  abandonedChildPids?: number[];
 }
 
 export type JjCommandExecutor = (
   command: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    env: NodeJS.ProcessEnv;
+    onSpawn?: (pid: number) => void;
+    onAbandon?: (pid: number) => void;
+  },
 ) => Promise<JjCommandResult>;
 
 export interface JjMtimeFingerprint {
@@ -86,6 +96,8 @@ interface CachedJjProbe {
   fingerprint?: JjMtimeFingerprint | null;
   degraded?: boolean;
   positiveFetchedAt?: number;
+  consecutiveTimeouts?: number;
+  backoffUntil?: number;
 }
 
 interface InternalJjProbeOutcome {
@@ -112,10 +124,21 @@ export const JJ_LOG_TEMPLATE =
   '"empty:" ++ empty ++ "\\n" ++ ' +
   '"description:" ++ description.first_line() ++ "\\n"';
 
+export const JJ_BACKOFF_SCHEDULE_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
+
+export function computeJjBackoffMs(consecutiveTimeouts: number): number {
+  if (!Number.isFinite(consecutiveTimeouts) || consecutiveTimeouts < 1) {
+    return 0;
+  }
+  const index = Math.min(Math.floor(consecutiveTimeouts) - 1, JJ_BACKOFF_SCHEDULE_MS.length - 1);
+  return JJ_BACKOFF_SCHEDULE_MS[index] ?? JJ_BACKOFF_SCHEDULE_MS[JJ_BACKOFF_SCHEDULE_MS.length - 1];
+}
+
 const DEFAULT_TIMEOUT_MS = 1_500;
 const DEFAULT_CACHE_TTL_MS = 2_000;
 const MAX_NEGATIVE_CACHE_TTL_MS = 3_000;
 const STALE_JJ_FALLBACK_MAX_AGE_MS = 10 * 60_000;
+const MAX_BACKWARD_CLOCK_SKEW_MS = 60_000;
 const MAX_IN_FLIGHT_JJ_PROBES = 64;
 const MAX_BUFFER_BYTES = 256 * 1024;
 const MAX_JJ_REPO_POINTER_BYTES = 8192;
@@ -370,6 +393,9 @@ function isTransientJjError(err: unknown, stderr: string = ''): boolean {
           code?: unknown;
           name?: unknown;
           message?: unknown;
+          timedOut?: unknown;
+          aborted?: unknown;
+          maxBufferExceeded?: unknown;
         })
       : undefined;
 
@@ -377,7 +403,12 @@ function isTransientJjError(err: unknown, stderr: string = ''): boolean {
     if (rec.code === 'ENOENT') {
       return false;
     }
-    if (rec.killed === true) {
+    if (
+      rec.killed === true ||
+      rec.timedOut === true ||
+      rec.aborted === true ||
+      rec.maxBufferExceeded === true
+    ) {
       return true;
     }
     if (rec.signal === 'SIGTERM' || rec.signal === 'SIGKILL') {
@@ -385,6 +416,7 @@ function isTransientJjError(err: unknown, stderr: string = ''): boolean {
     }
     if (
       rec.code === 'ETIMEDOUT' ||
+      rec.code === 'ABORT_ERR' ||
       rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
       rec.code === 'EAGAIN' ||
       rec.code === 'EMFILE' ||
@@ -408,36 +440,55 @@ function isTransientJjError(err: unknown, stderr: string = ''): boolean {
 async function defaultExecCommand(
   command: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    env: NodeJS.ProcessEnv;
+    onSpawn?: (pid: number) => void;
+    onAbandon?: (pid: number) => void;
+  },
 ): Promise<JjCommandResult> {
-  try {
-    const { stdout } = await execFileAsync(command, args, {
-      cwd: options.cwd,
-      timeout: options.timeoutMs,
-      maxBuffer: MAX_BUFFER_BYTES,
-      windowsHide: true,
-      env: options.env,
-    });
-    return { ok: true, stdout: typeof stdout === 'string' ? stdout : '' };
-  } catch (err) {
-    const stderr =
-      err && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
-        ? (err as { stderr: string }).stderr
-        : '';
-    const transientError = isTransientJjError(err, stderr);
-    return {
-      ok: false,
-      stdout: '',
-      ...(stderr ? { stderr } : {}),
-      ...(transientError ? { transientError: true } : {}),
-    };
+  const res = await boundedSpawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+    maxBufferBytes: MAX_BUFFER_BYTES,
+    onSpawn: options.onSpawn,
+    onAbandon: options.onAbandon,
+  });
+
+  if (res.ok) {
+    return { ok: true, stdout: res.stdout };
   }
+
+  const stderr = res.stderr || res.spawnError?.message || '';
+  const transientError =
+    res.timedOut ||
+    res.aborted ||
+    res.maxBufferExceeded ||
+    res.signal === 'SIGTERM' ||
+    res.signal === 'SIGKILL' ||
+    isTransientJjError(res.spawnError, res.stderr);
+
+  return {
+    ok: false,
+    stdout: '',
+    ...(stderr ? { stderr } : {}),
+    ...(transientError ? { transientError: true } : {}),
+    ...(res.abandonedChildPids.length > 0 ? { abandonedChildPids: res.abandonedChildPids } : {}),
+  };
 }
 
 async function runJj(
   subArgs: string[],
   exec: JjCommandExecutor,
-  options: { cwd: string; timeoutMs: number; env: NodeJS.ProcessEnv },
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    env: NodeJS.ProcessEnv;
+    onSpawn?: (pid: number) => void;
+    onAbandon?: (pid: number) => void;
+  },
 ): Promise<JjCommandResult> {
   try {
     return await exec('jj', [...JJ_READONLY_ARGS, ...subArgs], options);
@@ -446,11 +497,20 @@ async function runJj(
       err && typeof err === 'object' && typeof (err as { stderr?: unknown }).stderr === 'string'
         ? (err as { stderr: string }).stderr
         : '';
+    const abandonedChildPids =
+      err &&
+      typeof err === 'object' &&
+      Array.isArray((err as { abandonedChildPids?: unknown }).abandonedChildPids)
+        ? (err as { abandonedChildPids: unknown[] }).abandonedChildPids.filter(
+            (pid): pid is number => typeof pid === 'number' && Number.isInteger(pid) && pid > 0,
+          )
+        : [];
     return {
       ok: false,
       stdout: '',
       ...(stderr ? { stderr } : {}),
       ...(isTransientJjError(err, stderr) ? { transientError: true } : {}),
+      ...(abandonedChildPids.length > 0 ? { abandonedChildPids } : {}),
     };
   }
 }
@@ -488,34 +548,62 @@ function pickWorkspaceName(workspaces: string[], repoRoot: string | undefined): 
   return workspaces[0];
 }
 
-function readStalePositiveJjEntry(
+function resolveExplicitCacheDir(options?: JjEnrichOptions): string | undefined {
+  return options?.cacheDir ? path.resolve(options.cacheDir) : undefined;
+}
+
+function readJjCacheEntry(
   cacheKey: string,
+  cacheTtlMs: number,
   options?: JjEnrichOptions,
-): { data: JjProbeResult; positiveFetchedAt: number } | null {
-  const now = options?.now ?? Date.now();
-  const stale = readCacheEntry<CachedJjProbe>('jj', cacheKey, STALE_JJ_FALLBACK_MAX_AGE_MS, {
-    cacheDir: options?.cacheDir,
-    now,
-    allowExpired: true,
-  });
-  if (!stale?.value.ok || !stale.value.data) {
+  nowOverride?: number,
+): CacheEntry<CachedJjProbe> | null {
+  if (cacheTtlMs <= 0) {
     return null;
   }
-  const positiveFetchedAt = stale.value.positiveFetchedAt ?? stale.createdAt;
+  const now = nowOverride ?? options?.now ?? Date.now();
+  return readCacheEntry<CachedJjProbe>(
+    'jj',
+    cacheKey,
+    Math.max(cacheTtlMs, STALE_JJ_FALLBACK_MAX_AGE_MS),
+    {
+      cacheDir: resolveExplicitCacheDir(options),
+      now,
+      allowExpired: true,
+    },
+  );
+}
+
+function extractStalePositiveJjEntry(
+  entry: CacheEntry<CachedJjProbe> | null,
+  currentFingerprint: JjMtimeFingerprint | null,
+  now: number,
+): { data: JjProbeResult; positiveFetchedAt: number } | null {
+  if (!entry?.value.ok || !entry.value.data) {
+    return null;
+  }
+  if (currentFingerprint === null && entry.value.fingerprint) {
+    return null;
+  }
+  const positiveFetchedAt = entry.value.positiveFetchedAt ?? entry.createdAt;
   if (now - positiveFetchedAt > STALE_JJ_FALLBACK_MAX_AGE_MS) {
     return null;
   }
   return {
-    data: stale.value.data,
+    data: entry.value.data,
     positiveFetchedAt,
   };
 }
 
 function readStalePositiveJjCache(
   cacheKey: string,
+  cacheTtlMs: number,
+  currentFingerprint: JjMtimeFingerprint | null,
   options?: JjEnrichOptions,
 ): JjProbeResult | null {
-  return readStalePositiveJjEntry(cacheKey, options)?.data ?? null;
+  const now = options?.now ?? Date.now();
+  const entry = readJjCacheEntry(cacheKey, cacheTtlMs, options, now);
+  return extractStalePositiveJjEntry(entry, currentFingerprint, now)?.data ?? null;
 }
 
 async function executeJjProbe(
@@ -527,122 +615,214 @@ async function executeJjProbe(
   cacheTtlMs: number,
   options?: JjEnrichOptions,
 ): Promise<InternalJjProbeOutcome> {
-  const exec = options?.execCommand ?? defaultExecCommand;
-  const effectiveEnv: NodeJS.ProcessEnv = {
-    ...(options?.env ?? process.env),
-    NO_COLOR: '1',
-    LC_ALL: 'C',
-  };
-  const cmdOpts = { cwd, timeoutMs, env: effectiveEnv };
-  const now = options?.now ?? Date.now();
+  const resolvedCacheDir = resolveExplicitCacheDir(options);
+  const startNow = options?.now ?? Date.now();
+  const safeTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
 
-  const [logRes, diffRes, rootRes] = await Promise.all([
-    runJj(['log', '-r', '@', '--no-graph', '-T', JJ_LOG_TEMPLATE], exec, cmdOpts),
-    runJj(['diff', '--stat'], exec, cmdOpts),
-    detectedRoot
-      ? Promise.resolve<JjCommandResult>({ ok: true, stdout: detectedRoot })
-      : runJj(['workspace', 'root'], exec, cmdOpts),
-  ]);
+  let lockHandle: ProcLockHandle | null = null;
+  if (cacheTtlMs > 0) {
+    const lockResult = acquireProcLock('jj', cacheKey, {
+      cacheDir: resolvedCacheDir,
+      env: options?.env,
+      now: startNow,
+      leaseMs: Math.max(15_000, safeTimeoutMs * 2),
+      expectedChildCommands: ['jj'],
+    });
+    if (lockResult.status === 'busy') {
+      return {
+        result: readStalePositiveJjCache(cacheKey, cacheTtlMs, currentFingerprint, options),
+        degraded: true,
+      };
+    }
+    if (lockResult.status === 'acquired') {
+      lockHandle = lockResult.handle;
+    }
+  }
 
-  const parsedLog = logRes.ok ? parseJjLogOutput(logRes.stdout) : null;
-  const parsedDiff = diffRes.ok ? parseJjDiffStat(diffRes.stdout) : null;
+  const activeLock = lockHandle;
+  const abandonedChildPids = new Set<number>();
 
-  if (!parsedLog && !parsedDiff) {
-    const isTransient =
-      (!logRes.ok &&
-        (logRes.transientError === true || isTransientJjError(undefined, logRes.stderr ?? ''))) ||
-      (!diffRes.ok &&
-        (diffRes.transientError === true || isTransientJjError(undefined, diffRes.stderr ?? '')));
-    const negativeTtlMs = Math.min(cacheTtlMs, MAX_NEGATIVE_CACHE_TTL_MS);
-
-    if (isTransient && cacheTtlMs > 0) {
-      const stalePositive = readStalePositiveJjEntry(cacheKey, options);
-      if (stalePositive) {
-        // Do not overwrite an existing positive JJ cache with `{ ok: false }` on transient
-        // timeouts/errors; preserve the stale positive snapshot for a short backoff window.
-        if (
-          negativeTtlMs > 0 &&
-          jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
-        ) {
-          writeCache<CachedJjProbe>(
-            'jj',
-            cacheKey,
-            {
-              ok: true,
-              data: stalePositive.data,
-              fingerprint: currentFingerprint,
-              degraded: true,
-              positiveFetchedAt: stalePositive.positiveFetchedAt,
+  try {
+    const exec = options?.execCommand ?? defaultExecCommand;
+    const effectiveEnv: NodeJS.ProcessEnv = {
+      ...(options?.env ?? process.env),
+      NO_COLOR: '1',
+      LC_ALL: 'C',
+    };
+    const cmdOpts = {
+      cwd,
+      timeoutMs,
+      env: effectiveEnv,
+      ...(activeLock
+        ? {
+            onSpawn: (pid: number) => {
+              registerProcLockChild(activeLock, pid);
             },
-            negativeTtlMs,
-            {
-              cacheDir: options?.cacheDir,
-              now,
-            },
-          );
+          }
+        : {}),
+      onAbandon: (pid: number) => {
+        abandonedChildPids.add(pid);
+      },
+    };
+
+    const [logRes, diffRes, rootRes] = await Promise.all([
+      runJj(['log', '-r', '@', '--no-graph', '-T', JJ_LOG_TEMPLATE], exec, cmdOpts),
+      runJj(['diff', '--stat'], exec, cmdOpts),
+      detectedRoot
+        ? Promise.resolve<JjCommandResult>({ ok: true, stdout: detectedRoot })
+        : runJj(['workspace', 'root'], exec, cmdOpts),
+    ]);
+
+    for (const res of [logRes, diffRes, rootRes]) {
+      if (res.abandonedChildPids) {
+        for (const pid of res.abandonedChildPids) {
+          if (Number.isInteger(pid) && pid > 0) {
+            abandonedChildPids.add(pid);
+          }
         }
-        return { result: stalePositive.data, degraded: true };
       }
     }
 
-    if (negativeTtlMs > 0) {
-      writeCache<CachedJjProbe>(
-        'jj',
-        cacheKey,
-        { ok: false, fingerprint: currentFingerprint },
-        negativeTtlMs,
-        {
-          cacheDir: options?.cacheDir,
-          now,
-        },
-      );
+    const writeNow = options?.now ?? Date.now();
+    const parsedLog = logRes.ok ? parseJjLogOutput(logRes.stdout) : null;
+    const parsedDiff = diffRes.ok ? parseJjDiffStat(diffRes.stdout) : null;
+
+    if (!parsedLog && !parsedDiff) {
+      const isTransient =
+        (!logRes.ok &&
+          (logRes.transientError === true || isTransientJjError(undefined, logRes.stderr ?? ''))) ||
+        (!diffRes.ok &&
+          (diffRes.transientError === true || isTransientJjError(undefined, diffRes.stderr ?? '')));
+
+      if (isTransient && cacheTtlMs > 0) {
+        const prevEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, writeNow);
+        const consecutiveTimeouts = (prevEntry?.value.consecutiveTimeouts ?? 0) + 1;
+        const backoffMs = computeJjBackoffMs(consecutiveTimeouts);
+        const cooldownMs = Math.max(cacheTtlMs, backoffMs);
+        const stalePositive = extractStalePositiveJjEntry(prevEntry, currentFingerprint, writeNow);
+
+        if (jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))) {
+          writeCache<CachedJjProbe>(
+            'jj',
+            cacheKey,
+            stalePositive
+              ? {
+                  ok: true,
+                  data: stalePositive.data,
+                  fingerprint: currentFingerprint,
+                  degraded: true,
+                  positiveFetchedAt: stalePositive.positiveFetchedAt,
+                  consecutiveTimeouts,
+                  backoffUntil: writeNow + cooldownMs,
+                }
+              : {
+                  ok: false,
+                  fingerprint: currentFingerprint,
+                  degraded: true,
+                  consecutiveTimeouts,
+                  backoffUntil: writeNow + cooldownMs,
+                },
+            cooldownMs,
+            {
+              cacheDir: resolvedCacheDir,
+              now: writeNow,
+            },
+          );
+        }
+        return { result: stalePositive?.data ?? null, degraded: true };
+      }
+
+      const negativeTtlMs = Math.min(cacheTtlMs, MAX_NEGATIVE_CACHE_TTL_MS);
+      if (negativeTtlMs > 0) {
+        writeCache<CachedJjProbe>(
+          'jj',
+          cacheKey,
+          { ok: false, fingerprint: currentFingerprint },
+          negativeTtlMs,
+          {
+            cacheDir: resolvedCacheDir,
+            now: writeNow,
+          },
+        );
+      }
+      return { result: null, degraded: true };
     }
-    return { result: null, degraded: true };
+
+    const rawRoot = detectedRoot ?? (rootRes.ok ? rootRes.stdout.trim() : '');
+    const repoRoot = rawRoot ? path.resolve(cwd, rawRoot) : undefined;
+    const worktree = parsedLog ? pickWorkspaceName(parsedLog.workspaces, repoRoot) : undefined;
+    const jjBookmarks = parsedLog?.jjBookmarks;
+    const branch = jjBookmarks?.[0];
+    const dirty = Boolean(parsedDiff?.hasChanges || parsedLog?.empty === false);
+    const degraded = !parsedLog || !parsedDiff;
+
+    const result: JjProbeResult = {
+      ...(repoRoot ? { repoRoot } : {}),
+      ...(worktree ? { worktree } : {}),
+      ...(parsedLog?.jjChangeId ? { jjChangeId: parsedLog.jjChangeId } : {}),
+      ...(parsedLog?.jjDescription ? { jjDescription: parsedLog.jjDescription } : {}),
+      ...(jjBookmarks && jjBookmarks.length > 0 ? { jjBookmarks } : {}),
+      ...(branch ? { branch } : {}),
+      dirty,
+      ...(parsedDiff ? { insertions: parsedDiff.insertions, deletions: parsedDiff.deletions } : {}),
+    };
+
+    if (
+      cacheTtlMs > 0 &&
+      jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
+    ) {
+      if (degraded) {
+        const prevEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, writeNow);
+        const consecutiveTimeouts = (prevEntry?.value.consecutiveTimeouts ?? 0) + 1;
+        const backoffMs = computeJjBackoffMs(consecutiveTimeouts);
+        const cooldownMs = Math.max(cacheTtlMs, backoffMs);
+        writeCache<CachedJjProbe>(
+          'jj',
+          cacheKey,
+          {
+            ok: true,
+            data: result,
+            fingerprint: currentFingerprint,
+            degraded: true,
+            positiveFetchedAt: writeNow,
+            consecutiveTimeouts,
+            backoffUntil: writeNow + cooldownMs,
+          },
+          cooldownMs,
+          {
+            cacheDir: resolvedCacheDir,
+            now: writeNow,
+          },
+        );
+      } else {
+        writeCache<CachedJjProbe>(
+          'jj',
+          cacheKey,
+          {
+            ok: true,
+            data: result,
+            fingerprint: currentFingerprint,
+            positiveFetchedAt: writeNow,
+            consecutiveTimeouts: 0,
+          },
+          cacheTtlMs,
+          {
+            cacheDir: resolvedCacheDir,
+            now: writeNow,
+          },
+        );
+      }
+    }
+
+    return { result, degraded };
+  } finally {
+    releaseProcLock(activeLock, {
+      retainChildPids: [...abandonedChildPids],
+      expectedChildCommands: ['jj'],
+      now: options?.now ?? Date.now(),
+    });
   }
-
-  const rawRoot = detectedRoot ?? (rootRes.ok ? rootRes.stdout.trim() : '');
-  const repoRoot = rawRoot ? path.resolve(cwd, rawRoot) : undefined;
-  const worktree = parsedLog ? pickWorkspaceName(parsedLog.workspaces, repoRoot) : undefined;
-  const jjBookmarks = parsedLog?.jjBookmarks;
-  const branch = jjBookmarks?.[0];
-  const dirty = Boolean(parsedDiff?.hasChanges || parsedLog?.empty === false);
-  const degraded = !parsedLog || !parsedDiff;
-
-  const result: JjProbeResult = {
-    ...(repoRoot ? { repoRoot } : {}),
-    ...(worktree ? { worktree } : {}),
-    ...(parsedLog?.jjChangeId ? { jjChangeId: parsedLog.jjChangeId } : {}),
-    ...(parsedLog?.jjDescription ? { jjDescription: parsedLog.jjDescription } : {}),
-    ...(jjBookmarks && jjBookmarks.length > 0 ? { jjBookmarks } : {}),
-    ...(branch ? { branch } : {}),
-    dirty,
-    ...(parsedDiff ? { insertions: parsedDiff.insertions, deletions: parsedDiff.deletions } : {}),
-  };
-
-  if (
-    cacheTtlMs > 0 &&
-    jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
-  ) {
-    const writeTtlMs = degraded ? Math.min(cacheTtlMs, DEFAULT_CACHE_TTL_MS) : cacheTtlMs;
-    writeCache<CachedJjProbe>(
-      'jj',
-      cacheKey,
-      {
-        ok: true,
-        data: result,
-        fingerprint: currentFingerprint,
-        ...(degraded ? { degraded: true } : {}),
-        positiveFetchedAt: now,
-      },
-      writeTtlMs,
-      {
-        cacheDir: options?.cacheDir,
-        now,
-      },
-    );
-  }
-
-  return { result, degraded };
 }
 
 async function probeJjStatusInternal(
@@ -659,17 +839,35 @@ async function probeJjStatusInternal(
   const detectedRoot =
     options?.detectedRoot !== undefined ? options.detectedRoot : detectJjRoot(cwd);
   const currentFingerprint = readJjMtimeFingerprint(detectedRoot);
+  const now = options?.now ?? Date.now();
 
   if (cacheTtlMs > 0) {
-    const cached = readCache<CachedJjProbe>('jj', cacheKey, cacheTtlMs, {
-      cacheDir: options?.cacheDir,
-      now: options?.now,
-    });
-    if (cached !== null && jjFingerprintsMatch(cached.fingerprint, currentFingerprint)) {
-      return {
-        result: cached.ok ? (cached.data ?? null) : null,
-        degraded: cached.degraded === true,
-      };
+    const cachedEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, now);
+    if (cachedEntry !== null) {
+      const cached = cachedEntry.value;
+      const fingerprintMatches = jjFingerprintsMatch(cached.fingerprint, currentFingerprint);
+      const notBackwardSkewed = now >= cachedEntry.createdAt - MAX_BACKWARD_CLOCK_SKEW_MS;
+
+      if (cached.backoffUntil !== undefined && notBackwardSkewed && now < cached.backoffUntil) {
+        if (fingerprintMatches) {
+          return {
+            result: cached.ok ? (cached.data ?? null) : null,
+            degraded: cached.degraded === true || !cached.ok,
+          };
+        }
+        // `.jj` fingerprint changed during backoff: break backoff early and allow a lock-protected probe.
+      } else if (
+        cached.backoffUntil === undefined &&
+        fingerprintMatches &&
+        notBackwardSkewed &&
+        now <= cachedEntry.expiresAt &&
+        now - cachedEntry.createdAt <= cacheTtlMs
+      ) {
+        return {
+          result: cached.ok ? (cached.data ?? null) : null,
+          degraded: cached.degraded === true,
+        };
+      }
     }
   }
 
@@ -761,7 +959,10 @@ async function probeJjStatusInternal(
   }
 
   return {
-    result: cacheTtlMs > 0 ? readStalePositiveJjCache(cacheKey, options) : null,
+    result:
+      cacheTtlMs > 0
+        ? readStalePositiveJjCache(cacheKey, cacheTtlMs, currentFingerprint, options)
+        : null,
     degraded: true,
   };
 }
