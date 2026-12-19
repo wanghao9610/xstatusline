@@ -4493,4 +4493,96 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       }).success,
     ).toBe(false);
   });
+
+  it('handles turn-count compactionDetails fallback, hideWhenZero with compactions, and minimalistMode / rawValue formatting', async () => {
+    // 1. Falls back to summing compactionDetails (auto + manual + unknown) when compactionCount is undefined
+    const detailsOnlyCtx = makeCtx({
+      session: {
+        turnCount: 5,
+        compactionDetails: { auto: 1, manual: 2, unknown: 1, reclaimedTokens: 80_000 },
+      },
+    });
+    expect((await evalOne({ id: 'tc-det', type: 'turn-count' }, detailsOnlyCtx))?.text).toBe(
+      '5t · 4c',
+    );
+
+    // Explicit compactionCount: 0 takes precedence over compactionDetails (matching compaction-count)
+    const explicitZeroCompCtx = makeCtx({
+      session: {
+        turnCount: 5,
+        compactionCount: 0,
+        compactionDetails: { auto: 2, manual: 0, unknown: 0, reclaimedTokens: 40_000 },
+      },
+    });
+    expect(
+      (await evalOne({ id: 'tc-zero-c', type: 'turn-count' }, explicitZeroCompCtx))?.text,
+    ).toBe('5 turns');
+
+    // 2. hideWhenZero: true (default) does NOT hide when turns <= 0 or undefined if compactions > 0
+    const zeroTurnsWithComp = await evalOne(
+      { id: 'tc-0t-1c', type: 'turn-count' },
+      makeCtx({ session: { turnCount: 0, compactionCount: 1 } }),
+    );
+    expect(zeroTurnsWithComp?.text).toBe('0t · 1c');
+    expect(zeroTurnsWithComp?.fg).toBe('widgets.session');
+    expect(zeroTurnsWithComp?.dim).toBeUndefined();
+
+    const undefTurnsWithDetails = await evalOne(
+      { id: 'tc-ut-2c', type: 'turn-count' },
+      makeCtx({
+        session: {
+          compactionDetails: { auto: 1, manual: 1, unknown: 0, reclaimedTokens: 50_000 },
+        },
+      }),
+    );
+    expect(undefTurnsWithDetails?.text).toBe('0t · 2c');
+    expect(undefTurnsWithDetails?.fg).toBe('widgets.session');
+    expect(undefTurnsWithDetails?.dim).toBeUndefined();
+
+    // Still hides when turns <= 0 AND showCompactions: false
+    expect(
+      await evalOne(
+        { id: 'tc-0t-nocomp', type: 'turn-count', showCompactions: false },
+        makeCtx({ session: { turnCount: 0, compactionCount: 2 } }),
+      ),
+    ).toBeNull();
+
+    // 3. minimalistMode & rawValue keep compactions visible compactly when showCompactions !== false
+    const minCtx = makeCtx({ session: { turnCount: 8, compactionCount: 2 } });
+    minCtx.config = { ...minCtx.config, minimalistMode: true };
+    expect(
+      (await evalOne({ id: 'tc-min-c', type: 'turn-count', label: 'Turns:' }, minCtx))?.text,
+    ).toBe('8t·2c');
+    expect(
+      (await evalOne({ id: 'tc-min-nc', type: 'turn-count', showCompactions: false }, minCtx))
+        ?.text,
+    ).toBe('8');
+
+    const minZeroTurnsCtx = makeCtx({ session: { turnCount: 0, compactionCount: 1 } });
+    minZeroTurnsCtx.config = { ...minZeroTurnsCtx.config, minimalistMode: true };
+    expect((await evalOne({ id: 'tc-min-0t', type: 'turn-count' }, minZeroTurnsCtx))?.text).toBe(
+      '0t·1c',
+    );
+
+    const normalCompCtx = makeCtx({ session: { turnCount: 8, compactionCount: 1 } });
+    expect(
+      (await evalOne({ id: 'tc-raw-c', type: 'turn-count', rawValue: true }, normalCompCtx))?.text,
+    ).toBe('8t·1c');
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-raw-nc', type: 'turn-count', rawValue: true, showCompactions: false },
+          normalCompCtx,
+        )
+      )?.text,
+    ).toBe('8');
+    expect(
+      (
+        await evalOne(
+          { id: 'tc-raw-nocomp', type: 'turn-count', rawValue: true },
+          makeCtx({ session: { turnCount: 8 } }),
+        )
+      )?.text,
+    ).toBe('8');
+  });
 });

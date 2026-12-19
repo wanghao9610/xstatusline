@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { claudeAdapter } from '../src/adapters/claude.js';
+import { codexAdapter } from '../src/adapters/codex.js';
 import { parseAgyPayload } from '../src/adapters/agy.js';
 import { grokAdapter } from '../src/adapters/grok.js';
 import {
@@ -1775,7 +1776,8 @@ describe('Transcript Enricher Phase 2', () => {
       expect(getTokenCacheSemantics(agyEnriched.tokens)?.cacheScope).toBe('session');
       expect(getTokenCacheSemantics(agyEnriched.tokens)?.sessionCacheTotalInput).toBe(100_000);
 
-      // Safety-cap fallback (`stat.size > maxSessionScanBytes`): MUST NOT stamp partial-tail volumes as `cacheScope: 'session'`
+      // Safety-cap fallback (cold scan with `stat.size > maxSessionScanBytes`): MUST NOT stamp partial-tail volumes as `cacheScope: 'session'`
+      const cappedCacheDir = createTempDir('xsl-transcript-capped-cache-');
       const agyNoTokens = parseAgyPayload({
         cwd: dir,
         transcript_path: agyLargePath,
@@ -1785,7 +1787,7 @@ describe('Transcript Enricher Phase 2', () => {
         needSessionCache: true,
         needSessionCacheVolumes: true,
         maxSessionScanBytes: 4096,
-        cacheDir,
+        cacheDir: cappedCacheDir,
         now: tLast + 5_000,
       });
       expect(getTokenCacheSemantics(cappedNoTokens.tokens)?.cacheScope).toBeUndefined();
@@ -1806,7 +1808,7 @@ describe('Transcript Enricher Phase 2', () => {
         needSessionCache: true,
         needSessionCacheVolumes: true,
         maxSessionScanBytes: 4096,
-        cacheDir,
+        cacheDir: cappedCacheDir,
         now: tLast + 5_000,
       });
       expect(cappedWithSessionIn.tokens?.cachedRead).toBeUndefined();
@@ -2341,6 +2343,7 @@ describe('Transcript Enricher Phase 2', () => {
       expect(enrichedNoTotal.tokens?.total).toBe(101_000);
 
       // 7. Large Grok transcript with complete native tokens/hitRatio does NOT run unnecessary full-file scan
+      //    when only tail-served metrics (e.g. speed) + session cache are requested
       const grokSkipCacheDir = createTempDir('xsl-grok-skip-scan-cache-');
       const grokCompleteLarge = grokAdapter.parse({
         trigger: 'state',
@@ -2361,7 +2364,7 @@ describe('Transcript Enricher Phase 2', () => {
         },
       });
       await enrichTranscript(grokCompleteLarge, {
-        needTurns: true,
+        needSpeed: true,
         needSessionCache: true,
         cacheDir: grokSkipCacheDir,
         now: t0 + 30_000,
@@ -2647,6 +2650,7 @@ describe('Transcript Enricher Phase 2', () => {
         now: t0 + 10_000,
       });
       expect(pass1.contextWindow?.usedTokens).toBe(150_000);
+      expect(pass1.session.turnCount).toBe(75);
 
       // Append compact_boundary without postTokens -> cache updates to cleared latestContextTokens
       fs.appendFileSync(
@@ -2664,6 +2668,13 @@ describe('Transcript Enricher Phase 2', () => {
         now: t0 + 12_000,
       });
       expect(pass2.contextWindow?.usedTokens).toBeUndefined();
+      expect(pass2.session.compactionCount).toBe(1);
+      expect(pass2.session.compactionDetails).toEqual({
+        auto: 1,
+        manual: 0,
+        unknown: 0,
+        reclaimedTokens: 0,
+      });
 
       // Append >128KB of non-usage padding so compact_boundary now sits BEFORE the 128KB tail
       const extraPadding = Array.from(
@@ -2681,6 +2692,14 @@ describe('Transcript Enricher Phase 2', () => {
         now: t0 + 15_000,
       });
       expect(pass3.contextWindow?.usedTokens).toBeUndefined();
+      expect(pass3.session.compactionCount).toBe(1);
+      expect(pass3.session.compactionDetails).toEqual({
+        auto: 1,
+        manual: 0,
+        unknown: 0,
+        reclaimedTokens: 0,
+      });
+      expect(pass3.session.turnCount).toBe(150);
     });
 
     it('replaces eager synthetic usedTokens with exact transcript counts, clears usedTokensSynthetic, and keeps usedPercent consistent', async () => {
@@ -3477,5 +3496,1058 @@ describe('Live AGY session clock, bounded HOT cache turn, and auto-named session
     // Missing annotation file leaves name undefined
     const missingStatus = parseAgyPayload({ cwd: '/tmp/repo', conversation_id: 'does-not-exist' });
     expect(enrichAgySessionName(missingStatus, { homeDir }).session.name).toBeUndefined();
+  });
+});
+
+describe('Full-session v5 compaction & turn tracking, AGY CHECKPOINT, Claude advisor iterations, and delta-capped resume', () => {
+  const t0 = Date.parse('2026-12-10T10:00:00.000Z');
+
+  it('tracks >128 KiB Claude compact_boundary and turns before tail across cold scan, warm v5 cache, incremental append, rewrite, and v4 invalidation', async () => {
+    const dir = createTempDir('xsl-v5-claude-compact-');
+    const cacheDir = createTempDir('xsl-v5-claude-cache-');
+    const transcriptPath = path.join(dir, 'session.jsonl');
+    const bigBlob = 'b'.repeat(4_096);
+
+    const initialRecords: unknown[] = [
+      {
+        type: 'user',
+        isSidechain: false,
+        timestamp: new Date(t0).toISOString(),
+        message: { role: 'user', content: 'start long session' },
+      },
+      {
+        type: 'assistant',
+        isSidechain: false,
+        timestamp: new Date(t0 + 2_000).toISOString(),
+        message: {
+          id: 'cc-v5-1',
+          role: 'assistant',
+          usage: {
+            input_tokens: 1_550,
+            cache_read_input_tokens: 350_000,
+            cache_creation_input_tokens: 20_000,
+            output_tokens: 500,
+          },
+        },
+      },
+      // Real Claude Code 2.1.3xx explicit compaction pair (BEFORE 128 KiB tail)
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        isSidechain: false,
+        timestamp: new Date(t0 + 5_000).toISOString(),
+        compactMetadata: {
+          trigger: 'auto',
+          preTokens: 371_550,
+          postTokens: 60_714,
+          cumulativeDroppedTokens: 310_836,
+          durationMs: 59,
+          precomputed: true,
+        },
+      },
+      {
+        type: 'user',
+        isCompactSummary: true,
+        isVisibleInTranscriptOnly: true,
+        isSidechain: false,
+        timestamp: new Date(t0 + 5_100).toISOString(),
+        message: { role: 'user', content: 'Compacted summary...' },
+      },
+      // Sidechain user + sidechain compaction must NOT count toward main session
+      {
+        type: 'user',
+        isSidechain: true,
+        timestamp: new Date(t0 + 5_500).toISOString(),
+        message: { role: 'user', content: 'subagent prompt' },
+      },
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        isSidechain: true,
+        timestamp: new Date(t0 + 5_600).toISOString(),
+        compactMetadata: { trigger: 'auto', preTokens: 100_000, postTokens: 20_000 },
+      },
+      // Post-compaction turn (62k) must NOT double-count as heuristic drop
+      {
+        type: 'assistant',
+        isSidechain: false,
+        timestamp: new Date(t0 + 8_000).toISOString(),
+        message: {
+          id: 'cc-v5-2',
+          role: 'assistant',
+          usage: {
+            input_tokens: 2_000,
+            cache_read_input_tokens: 60_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 300,
+          },
+        },
+      },
+      // >160 KiB of attachment padding pushes compact_boundary and turn 1 well BEFORE the 128 KiB tail
+      ...Array.from({ length: 42 }, (_, idx) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 10_000 + idx * 100).toISOString(),
+        blob: bigBlob,
+      })),
+      // Turn 2 inside tail
+      {
+        type: 'user',
+        isSidechain: false,
+        timestamp: new Date(t0 + 20_000).toISOString(),
+        message: { role: 'user', content: 'follow-up question' },
+      },
+      {
+        type: 'assistant',
+        isSidechain: false,
+        timestamp: new Date(t0 + 22_000).toISOString(),
+        message: {
+          id: 'cc-v5-3',
+          role: 'assistant',
+          usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 65_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 250,
+          },
+        },
+      },
+    ];
+    writeJsonl(transcriptPath, initialRecords);
+    expect(fs.statSync(transcriptPath).size).toBeGreaterThan(160 * 1024);
+
+    // Payload with ALL native duration/tokens/context/prompt_cache present so ONLY needTurns / needCompactions
+    // triggers the full-session scan!
+    const completeClaudeCtx = () =>
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        cost: { total_duration_ms: 25_000 },
+        prompt_cache: { caching_observed: true, hit_ratio: 0.9, warm: true },
+        context_window: {
+          context_window_size: 1_000_000,
+          total_input_tokens: 500_000,
+          total_output_tokens: 1_050,
+          current_usage: {
+            input_tokens: 1_000,
+            cache_read_input_tokens: 65_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 250,
+          },
+        },
+      });
+
+    // 1. Cold full-session scan triggered purely by needCompactions + needTurns
+    const cold = await enrichTranscript(completeClaudeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 30_000,
+    });
+    expect(cold.session.turnCount).toBe(2);
+    expect(cold.session.compactionCount).toBe(1);
+    expect(cold.session.compactionDetails).toEqual({
+      auto: 1,
+      manual: 0,
+      unknown: 0,
+      reclaimedTokens: 310_836,
+    });
+
+    // Verify v5 cache entry was written with turn/compaction fields
+    const cacheFiles = fs
+      .readdirSync(cacheDir)
+      .filter((f) => f.startsWith('transcript-session-cache-'));
+    expect(cacheFiles.length).toBe(1);
+    const cacheRaw = JSON.parse(fs.readFileSync(path.join(cacheDir, cacheFiles[0]!), 'utf8')) as {
+      value?: { version?: number; turnCount?: number; compactionAuto?: number };
+    };
+    expect(cacheRaw.value?.version).toBe(5);
+    expect(cacheRaw.value?.turnCount).toBe(2);
+    expect(cacheRaw.value?.compactionAuto).toBe(1);
+
+    // 2. Warm cache hit on unchanged file returns identical counts
+    const warm = await enrichTranscript(completeClaudeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 35_000,
+    });
+    expect(warm.session.turnCount).toBe(2);
+    expect(warm.session.compactionCount).toBe(1);
+    expect(warm.session.compactionDetails).toEqual(cold.session.compactionDetails);
+
+    // 3. Incremental append: manual compact_boundary + new turns + heuristic >40% drop + >128 KiB padding
+    const appendedLines = [
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        timestamp: new Date(t0 + 40_000).toISOString(),
+        compactMetadata: { trigger: 'manual', preTokens: 120_000, postTokens: 20_000 },
+      },
+      {
+        type: 'user',
+        timestamp: new Date(t0 + 41_000).toISOString(),
+        message: { role: 'user', content: 'after manual compact' },
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 42_000).toISOString(),
+        message: {
+          id: 'cc-v5-4',
+          role: 'assistant',
+          usage: { input_tokens: 10_000, cache_read_input_tokens: 90_000, output_tokens: 200 },
+        },
+      },
+      // Unmarked heuristic >40% drop (100k -> 30k) -> counts as 1 unknown compaction
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 43_000).toISOString(),
+        message: {
+          id: 'cc-v5-5',
+          role: 'assistant',
+          usage: { input_tokens: 5_000, cache_read_input_tokens: 25_000, output_tokens: 200 },
+        },
+      },
+      ...Array.from({ length: 40 }, (_, idx) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 44_000 + idx * 100).toISOString(),
+        blob: bigBlob,
+      })),
+    ];
+    fs.appendFileSync(
+      transcriptPath,
+      `${appendedLines.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      'utf8',
+    );
+
+    const afterAppend = await enrichTranscript(completeClaudeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 50_000,
+    });
+    expect(afterAppend.session.turnCount).toBe(3);
+    expect(afterAppend.session.compactionCount).toBe(3);
+    expect(afterAppend.session.compactionDetails).toEqual({
+      auto: 1,
+      manual: 1,
+      unknown: 1,
+      reclaimedTokens: 310_836 + 100_000,
+    });
+
+    // 4. Stale v4 cache on disk is cleanly invalidated and rescanned to v5
+    const cacheFilePath = path.join(cacheDir, cacheFiles[0]!);
+    const staleV4 = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8')) as {
+      value: Record<string, unknown>;
+    };
+    staleV4.value.version = 4;
+    delete staleV4.value.turnCount;
+    delete staleV4.value.compactionAuto;
+    fs.writeFileSync(cacheFilePath, JSON.stringify(staleV4), 'utf8');
+
+    const afterV4Invalidation = await enrichTranscript(completeClaudeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 55_000,
+    });
+    expect(afterV4Invalidation.session.turnCount).toBe(3);
+    expect(afterV4Invalidation.session.compactionCount).toBe(3);
+
+    // 5. File rewrite at same path invalidates v5 cache and resets counts cleanly
+    writeJsonl(transcriptPath, [
+      {
+        type: 'user',
+        timestamp: new Date(t0 + 60_000).toISOString(),
+        message: { role: 'user', content: 'brand new session' },
+      },
+      ...Array.from({ length: 42 }, (_, idx) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 61_000 + idx * 100).toISOString(),
+        blob: 'r'.repeat(4_096),
+      })),
+    ]);
+    const afterRewrite = await enrichTranscript(completeClaudeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 70_000,
+    });
+    expect(afterRewrite.session.turnCount).toBe(1);
+    expect(afterRewrite.session.compactionCount).toBe(0);
+    expect(afterRewrite.session.compactionDetails).toEqual({
+      auto: 0,
+      manual: 0,
+      unknown: 0,
+      reclaimedTokens: 0,
+    });
+  });
+
+  it('recognizes AGY CHECKPOINT explicit compactions (<128 KiB & >128 KiB) without clobbering context or double-counting', async () => {
+    const dir = createTempDir('xsl-agy-checkpoint-');
+    const cacheDir = createTempDir('xsl-agy-checkpoint-cache-');
+
+    // 1. Small (<128 KiB) transcript ending right after CHECKPOINT (543k pre-compaction summarizer usage)
+    const smallPath = path.join(dir, 'agy-small.jsonl');
+    const preAndCheckpoint = [
+      { step_index: 1, type: 'USER_INPUT', created_at: new Date(t0).toISOString(), text: 'work' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(t0 + 2_000).toISOString(),
+        input_tokens: 15_000,
+        cache_read_tokens: 485_000,
+        output_tokens: 1_000,
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: new Date(t0 + 5_000).toISOString(),
+        input_tokens: 39_390,
+        cache_read_tokens: 504_414,
+        output_tokens: 7_834,
+        content: 'Compacted checkpoint summary',
+        truncated_fields: ['content'],
+      },
+    ];
+    writeJsonl(smallPath, preAndCheckpoint);
+
+    const parseAgy = (transcriptPath: string) =>
+      parseAgyPayload({
+        product: 'Antigravity',
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: { context_window_size: 1_000_000 },
+      });
+
+    const rightAfterCheckpoint = await enrichTranscript(parseAgy(smallPath), {
+      needTurns: true,
+      needCompactions: true,
+      now: t0 + 6_000,
+    });
+    expect(rightAfterCheckpoint.session.turnCount).toBe(1);
+    expect(rightAfterCheckpoint.session.compactionCount).toBe(1);
+    expect(rightAfterCheckpoint.session.compactionDetails).toEqual({
+      auto: 0,
+      manual: 0,
+      unknown: 1,
+      reclaimedTokens: 0,
+    });
+    // CRITICAL: CHECKPOINT's own 543,804 pre-compaction tokens must NOT clobber cleared contextWindow
+    expect(rightAfterCheckpoint.contextWindow?.usedTokens).toBeUndefined();
+    // Cumulative session tokens MUST still include CHECKPOINT's summarizer usage
+    expect(rightAfterCheckpoint.tokens?.input).toBe(15_000 + 39_390);
+    expect(rightAfterCheckpoint.tokens?.cachedRead).toBe(485_000 + 504_414);
+    expect(rightAfterCheckpoint.tokens?.output).toBe(1_000 + 7_834);
+
+    // 2. Small (<128 KiB) after subsequent PLANNER_RESPONSE (~20k): count stays 1 (no double count!)
+    writeJsonl(smallPath, [
+      ...preAndCheckpoint,
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(t0 + 10_000).toISOString(),
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+      },
+    ]);
+    const afterNextPlanner = await enrichTranscript(parseAgy(smallPath), {
+      needTurns: true,
+      needCompactions: true,
+      now: t0 + 12_000,
+    });
+    expect(afterNextPlanner.session.compactionCount).toBe(1);
+    expect(afterNextPlanner.contextWindow?.usedTokens).toBe(20_000);
+    expect(afterNextPlanner.tokens?.input).toBe(15_000 + 39_390 + 20_000);
+    expect(afterNextPlanner.tokens?.output).toBe(1_000 + 7_834 + 600);
+
+    // 3. Large (>128 KiB) AGY transcript with CHECKPOINT and USER_INPUT pushed BEFORE the 128 KiB tail
+    const largePath = path.join(dir, 'agy-large.jsonl');
+    const padPayload = 'g'.repeat(4_096);
+    writeJsonl(largePath, [
+      ...preAndCheckpoint,
+      ...Array.from({ length: 42 }, (_, idx) => ({
+        step_index: 10 + idx,
+        type: 'GENERIC',
+        created_at: new Date(t0 + 15_000 + idx * 100).toISOString(),
+        payload: padPayload,
+      })),
+    ]);
+    expect(fs.statSync(largePath).size).toBeGreaterThan(160 * 1024);
+
+    const largeBeforeNextTurn = await enrichTranscript(parseAgy(largePath), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 25_000,
+    });
+    expect(largeBeforeNextTurn.session.turnCount).toBe(1);
+    expect(largeBeforeNextTurn.session.compactionCount).toBe(1);
+    expect(largeBeforeNextTurn.contextWindow?.usedTokens).toBeUndefined();
+    expect(largeBeforeNextTurn.tokens?.output).toBe(1_000 + 7_834);
+
+    // Append post-checkpoint USER_INPUT + PLANNER_RESPONSE (22k) -> incremental resume, count stays 1!
+    fs.appendFileSync(
+      largePath,
+      `${[
+        {
+          step_index: 60,
+          type: 'USER_INPUT',
+          created_at: new Date(t0 + 30_000).toISOString(),
+          text: 'continue after checkpoint',
+        },
+        {
+          step_index: 61,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0 + 32_000).toISOString(),
+          input_tokens: 22_000,
+          cache_read_tokens: 0,
+          output_tokens: 400,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    const largeAfterNextTurn = await enrichTranscript(parseAgy(largePath), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 35_000,
+    });
+    expect(largeAfterNextTurn.session.turnCount).toBe(2);
+    expect(largeAfterNextTurn.session.compactionCount).toBe(1);
+    expect(largeAfterNextTurn.contextWindow?.usedTokens).toBe(22_000);
+
+    // Append 2nd CHECKPOINT + post-compaction PLANNER_RESPONSE (18k) -> count becomes 2!
+    fs.appendFileSync(
+      largePath,
+      `${[
+        {
+          step_index: 62,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: new Date(t0 + 40_000).toISOString(),
+          input_tokens: 30_000,
+          cache_read_tokens: 490_000,
+          output_tokens: 5_000,
+          content: 'Second checkpoint summary',
+        },
+        {
+          step_index: 63,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(t0 + 45_000).toISOString(),
+          input_tokens: 18_000,
+          cache_read_tokens: 0,
+          output_tokens: 300,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    const largeAfterSecondCheckpoint = await enrichTranscript(parseAgy(largePath), {
+      needTurns: true,
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 50_000,
+    });
+    expect(largeAfterSecondCheckpoint.session.turnCount).toBe(2);
+    expect(largeAfterSecondCheckpoint.session.compactionCount).toBe(2);
+    expect(largeAfterSecondCheckpoint.contextWindow?.usedTokens).toBe(18_000);
+  });
+
+  it('derives stepContext from last message iteration on Claude advisorModel usage.iterations without false-positive compactions while preserving cumulative totals', async () => {
+    const dir = createTempDir('xsl-claude-advisor-iter-');
+    const cacheDir = createTempDir('xsl-claude-advisor-cache-');
+
+    const turn1 = {
+      type: 'assistant',
+      timestamp: new Date(t0 + 1_000).toISOString(),
+      message: {
+        id: 'adv-turn-1',
+        role: 'assistant',
+        usage: {
+          input_tokens: 100,
+          cache_read_input_tokens: 138_000,
+          cache_creation_input_tokens: 1_900,
+          output_tokens: 300,
+        },
+      },
+    };
+    // Advisor turn: top-level usage sums BOTH message iterations (~283k), while real context is 143k
+    const turn2Advisor = {
+      type: 'assistant',
+      timestamp: new Date(t0 + 5_000).toISOString(),
+      message: {
+        id: 'adv-turn-2',
+        role: 'assistant',
+        usage: {
+          input_tokens: 200,
+          cache_read_input_tokens: 278_000,
+          cache_creation_input_tokens: 4_800,
+          output_tokens: 900,
+          iterations: [
+            {
+              type: 'message',
+              input_tokens: 100,
+              cache_read_input_tokens: 138_000,
+              cache_creation_input_tokens: 1_900,
+              output_tokens: 300,
+            },
+            {
+              type: 'advisor_message',
+              input_tokens: 55_000,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 200,
+            },
+            {
+              type: 'message',
+              input_tokens: 100,
+              cache_read_input_tokens: 140_000,
+              cache_creation_input_tokens: 2_900,
+              output_tokens: 400,
+            },
+          ],
+        },
+      },
+    };
+    // Next normal single-iteration turn (~145k): previously 283k -> 145k triggered a false >40% drop!
+    const turn3Normal = {
+      type: 'assistant',
+      timestamp: new Date(t0 + 10_000).toISOString(),
+      message: {
+        id: 'adv-turn-3',
+        role: 'assistant',
+        usage: {
+          input_tokens: 100,
+          cache_read_input_tokens: 143_000,
+          cache_creation_input_tokens: 1_900,
+          output_tokens: 350,
+        },
+      },
+    };
+
+    const parseClaudeMissingTokens = (transcriptPath: string) =>
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        context_window: {
+          context_window_size: 1_000_000,
+          current_usage: null,
+        },
+      });
+
+    // 1. Small (<128 KiB) right after advisor turn: latestContextTokens is 143k (NOT 283k)
+    const smallPath = path.join(dir, 'advisor-small.jsonl');
+    writeJsonl(smallPath, [turn1, turn2Advisor]);
+    const smallAtAdvisor = await enrichTranscript(parseClaudeMissingTokens(smallPath), {
+      needCompactions: true,
+      needSessionCache: true,
+      needSessionCacheVolumes: true,
+      now: t0 + 6_000,
+    });
+    expect(smallAtAdvisor.session.compactionCount).toBe(0);
+    expect(smallAtAdvisor.contextWindow?.usedTokens).toBe(143_000);
+    // Cumulative totals keep top-level usage (uncached input 300, cacheRead 416k, cacheWrite 6.7k, output 1.2k -> total 424.2k)
+    expect(smallAtAdvisor.tokens).toMatchObject({
+      input: 300,
+      cachedRead: 416_000,
+      cachedWrite: 6_700,
+      output: 1_200,
+      total: 424_200,
+    });
+
+    // 2. Small (<128 KiB) after follow-up single-iteration turn: 0 false-positive compactions!
+    writeJsonl(smallPath, [turn1, turn2Advisor, turn3Normal]);
+    const smallAfterFollowUp = await enrichTranscript(parseClaudeMissingTokens(smallPath), {
+      needCompactions: true,
+      needSessionCache: true,
+      needSessionCacheVolumes: true,
+      now: t0 + 12_000,
+    });
+    expect(smallAfterFollowUp.session.compactionCount).toBe(0);
+    expect(smallAfterFollowUp.contextWindow?.usedTokens).toBe(145_000);
+    expect(smallAfterFollowUp.tokens).toMatchObject({
+      input: 400,
+      cachedRead: 559_000,
+      cachedWrite: 8_600,
+      output: 1_550,
+      total: 569_550,
+    });
+
+    // 3. Large (>128 KiB) full-session scan + incremental resume across advisor turn & zero-filled chunk
+    const largePath = path.join(dir, 'advisor-large.jsonl');
+    const pad = 'a'.repeat(4_096);
+    writeJsonl(largePath, [
+      turn1,
+      turn2Advisor,
+      ...Array.from({ length: 42 }, (_, idx) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 6_000 + idx * 50).toISOString(),
+        blob: pad,
+      })),
+    ]);
+    expect(fs.statSync(largePath).size).toBeGreaterThan(160 * 1024);
+
+    const largePass1 = await enrichTranscript(parseClaudeMissingTokens(largePath), {
+      needCompactions: true,
+      needSessionCache: true,
+      needSessionCacheVolumes: true,
+      cacheDir,
+      now: t0 + 15_000,
+    });
+    expect(largePass1.session.compactionCount).toBe(0);
+    expect(largePass1.contextWindow?.usedTokens).toBe(143_000);
+    expect(largePass1.tokens).toMatchObject({
+      input: 300,
+      cachedRead: 416_000,
+      cachedWrite: 6_700,
+      output: 1_200,
+      total: 424_200,
+    });
+
+    // Append zero-filled trailing streaming chunk for adv-turn-2 + turn3Normal -> still 0 false compactions!
+    fs.appendFileSync(
+      largePath,
+      `${[
+        {
+          type: 'assistant',
+          timestamp: new Date(t0 + 16_000).toISOString(),
+          message: {
+            id: 'adv-turn-2',
+            role: 'assistant',
+            usage: {
+              input_tokens: 0,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 950,
+            },
+          },
+        },
+        turn3Normal,
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    const largePass2 = await enrichTranscript(parseClaudeMissingTokens(largePath), {
+      needCompactions: true,
+      needSessionCache: true,
+      needSessionCacheVolumes: true,
+      cacheDir,
+      now: t0 + 20_000,
+    });
+    expect(largePass2.session.compactionCount).toBe(0);
+    expect(largePass2.contextWindow?.usedTokens).toBe(145_000);
+    expect(largePass2.tokens).toMatchObject({
+      input: 400,
+      cachedRead: 559_000,
+      cachedWrite: 8_600,
+      output: 1_600,
+      total: 569_600,
+    });
+
+    // 4. Context-scoped Claude 2.1.x payload with needSessionTokens replaces totals using full top-level advisor sums
+    const contextScopedAdvisor = claudeAdapter.parse({
+      cwd: dir,
+      transcript_path: largePath,
+      context_window: {
+        context_window_size: 1_000_000,
+        total_input_tokens: 145_000,
+        total_output_tokens: 350,
+        current_usage: {
+          input_tokens: 100,
+          cache_read_input_tokens: 143_000,
+          cache_creation_input_tokens: 1_900,
+          output_tokens: 350,
+        },
+      },
+    });
+    const replacedTotals = await enrichTranscript(contextScopedAdvisor, {
+      needCompactions: true,
+      needSessionTokens: true,
+      cacheDir,
+      now: t0 + 22_000,
+    });
+    expect(replacedTotals.session.compactionCount).toBe(0);
+    expect(replacedTotals.tokens).toMatchObject({
+      input: 568_000,
+      output: 1_600,
+      total: 569_600,
+    });
+  });
+
+  it('bounds only incremental deltas against maxSessionScanBytes on cache hit while preserving cold safety cap', async () => {
+    const dir = createTempDir('xsl-delta-cap-');
+    const cacheDir = createTempDir('xsl-delta-cap-cache-');
+    const transcriptPath = path.join(dir, 'growing.jsonl');
+    const capBytes = 200 * 1024;
+    const pad = 'd'.repeat(4_096);
+
+    const makeChunk = (
+      startIdx: number,
+      padCount: number,
+      turnLabel: string,
+      includeCompact: boolean,
+    ): unknown[] => [
+      {
+        type: 'user',
+        timestamp: new Date(t0 + startIdx * 1_000).toISOString(),
+        message: { role: 'user', content: turnLabel },
+      },
+      ...(includeCompact
+        ? [
+            {
+              type: 'system',
+              subtype: 'compact_boundary',
+              timestamp: new Date(t0 + startIdx * 1_000 + 200).toISOString(),
+              compactMetadata: { trigger: 'auto', preTokens: 200_000, postTokens: 40_000 },
+            },
+          ]
+        : []),
+      ...Array.from({ length: padCount }, (_, i) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + startIdx * 1_000 + 300 + i * 10).toISOString(),
+        blob: pad,
+      })),
+    ];
+
+    // Step 1: ~160 KiB (<= 200 KiB cold cap) -> cold scan caches offset ~160 KiB
+    writeJsonl(transcriptPath, makeChunk(1, 38, 'turn-1', true));
+    const size1 = fs.statSync(transcriptPath).size;
+    expect(size1).toBeGreaterThan(128 * 1024);
+    expect(size1).toBeLessThan(capBytes);
+
+    const makeCtx = () =>
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: transcriptPath,
+        cost: { total_duration_ms: 10_000 },
+        context_window: {
+          context_window_size: 200_000,
+          total_input_tokens: 10_000,
+          total_output_tokens: 500,
+          current_usage: { input_tokens: 1_000, output_tokens: 100 },
+        },
+      });
+
+    const pass1 = await enrichTranscript(makeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      maxSessionScanBytes: capBytes,
+      cacheDir,
+      now: t0 + 10_000,
+    });
+    expect(pass1.session.turnCount).toBe(1);
+    expect(pass1.session.compactionCount).toBe(1);
+
+    // Step 2: Append ~80 KiB -> total ~240 KiB > 200 KiB cap, but delta ~80 KiB <= 200 KiB cap -> resumes!
+    fs.appendFileSync(
+      transcriptPath,
+      `${makeChunk(10, 19, 'turn-2', true)
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    expect(fs.statSync(transcriptPath).size).toBeGreaterThan(capBytes);
+
+    const pass2 = await enrichTranscript(makeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      maxSessionScanBytes: capBytes,
+      cacheDir,
+      now: t0 + 20_000,
+    });
+    expect(pass2.session.turnCount).toBe(2);
+    expect(pass2.session.compactionCount).toBe(2);
+
+    // Step 3: Append another ~80 KiB -> total ~320 KiB > 200 KiB cap, delta ~80 KiB <= 200 KiB -> resumes!
+    fs.appendFileSync(
+      transcriptPath,
+      `${makeChunk(20, 19, 'turn-3', false)
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      'utf8',
+    );
+    const pass3 = await enrichTranscript(makeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      maxSessionScanBytes: capBytes,
+      cacheDir,
+      now: t0 + 30_000,
+    });
+    expect(pass3.session.turnCount).toBe(3);
+    expect(pass3.session.compactionCount).toBe(2);
+
+    // Step 4: Cold scan of the SAME >300 KiB file with a fresh empty cacheDir aborts cleanly at cap
+    const freshCacheDir = createTempDir('xsl-delta-cap-cold-');
+    const coldOverCap = await enrichTranscript(makeCtx(), {
+      needTurns: true,
+      needCompactions: true,
+      maxSessionScanBytes: capBytes,
+      cacheDir: freshCacheDir,
+      now: t0 + 35_000,
+    });
+    // Falls back to tail-only (only turn-3 is inside the 128 KiB tail; both compactions are before tail)
+    expect(coldOverCap.session.turnCount).toBe(1);
+    expect(coldOverCap.session.compactionCount).toBe(0);
+  });
+
+  it('handles Codex event_msg/context_compacted and compacted, ignores microcompact_boundary, detects 1M-context post-compaction drops, and fast-scans large user/blob lines accurately', async () => {
+    const dir = createTempDir('xsl-schema-fastpath-');
+    const cacheDir = createTempDir('xsl-schema-fastpath-cache-');
+
+    // 1. Codex rollout `event_msg` (`payload.type: 'context_compacted'`) + top-level `type: 'compacted'`
+    //    in both <128 KiB tail and >128 KiB full-session scan
+    const codexPath = path.join(dir, 'codex-rollout.jsonl');
+    const pad = 'c'.repeat(4_096);
+    const codexRecords: unknown[] = [
+      {
+        timestamp: new Date(t0).toISOString(),
+        type: 'assistant',
+        usage: { input_tokens: 500_000, cached_input_tokens: 400_000, output_tokens: 1_000 },
+      },
+      {
+        timestamp: new Date(t0 + 2_000).toISOString(),
+        type: 'event_msg',
+        payload: { type: 'context_compacted' },
+      },
+      // Post-compaction drop (500k -> 30k) must NOT double-count after event_msg/context_compacted
+      {
+        timestamp: new Date(t0 + 4_000).toISOString(),
+        type: 'assistant',
+        usage: { input_tokens: 30_000, cached_input_tokens: 0, output_tokens: 500 },
+      },
+      {
+        timestamp: new Date(t0 + 6_000).toISOString(),
+        type: 'compacted',
+        payload: {
+          message: 'Compacted rollout history',
+          trigger: 'auto',
+          pre_tokens: 300_000,
+          post_tokens: 25_000,
+        },
+      },
+    ];
+    writeJsonl(codexPath, codexRecords);
+
+    const makeCodexCtx = (transcriptPath: string) => {
+      const base = codexAdapter.parse({ cwd: dir });
+      return {
+        ...base,
+        session: { ...base.session, transcriptPath },
+      };
+    };
+
+    const codexSmall = await enrichTranscript(makeCodexCtx(codexPath), {
+      needCompactions: true,
+      now: t0 + 10_000,
+    });
+    expect(codexSmall.session.compactionCount).toBe(2);
+    expect(codexSmall.session.compactionDetails).toEqual({
+      auto: 1,
+      manual: 0,
+      unknown: 1,
+      reclaimedTokens: 275_000,
+    });
+    expect(codexSmall.contextWindow?.usedTokens).toBe(25_000);
+
+    // Push both Codex compaction markers BEFORE 128 KiB tail -> full-session scan recovers identical results
+    const codexLargePath = path.join(dir, 'codex-rollout-large.jsonl');
+    writeJsonl(codexLargePath, [
+      ...codexRecords,
+      ...Array.from({ length: 40 }, (_, i) => ({
+        timestamp: new Date(t0 + 8_000 + i * 50).toISOString(),
+        type: 'response_item',
+        payload: { blob: pad },
+      })),
+    ]);
+    const codexLarge = await enrichTranscript(makeCodexCtx(codexLargePath), {
+      needCompactions: true,
+      cacheDir,
+      now: t0 + 15_000,
+    });
+    expect(codexLarge.session.compactionCount).toBe(2);
+    expect(codexLarge.session.compactionDetails).toEqual(codexSmall.session.compactionDetails);
+
+    // 2. microcompact_boundary is NOT counted as a full compaction and does NOT clear contextWindow
+    const microPath = path.join(dir, 'microcompact.jsonl');
+    writeJsonl(microPath, [
+      {
+        type: 'assistant',
+        timestamp: new Date(t0).toISOString(),
+        message: {
+          id: 'mc-1',
+          role: 'assistant',
+          usage: { input_tokens: 10_000, cache_read_input_tokens: 140_000, output_tokens: 300 },
+        },
+      },
+      {
+        type: 'system',
+        subtype: 'microcompact_boundary',
+        timestamp: new Date(t0 + 2_000).toISOString(),
+        microcompactMetadata: { trigger: 'auto', preTokens: 150_000, tokensSaved: 20_000 },
+      },
+      ...Array.from({ length: 40 }, (_, i) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 3_000 + i * 50).toISOString(),
+        blob: pad,
+      })),
+    ]);
+    const microRes = await enrichTranscript(
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: microPath,
+        context_window: { context_window_size: 200_000 },
+      }),
+      { needCompactions: true, cacheDir, now: t0 + 10_000 },
+    );
+    expect(microRes.session.compactionCount).toBe(0);
+    expect(microRes.contextWindow?.usedTokens).toBe(150_000);
+
+    // 3. 1M-context model: post-compaction drop 800k -> 6k (0.75% < 1% ratio, >= 2k glitch ceiling)
+    //    IS detected as a real compaction, while tiny 800k -> 800 side-call is still ignored as a glitch
+    const oneMPath = path.join(dir, 'one-million.jsonl');
+    writeJsonl(oneMPath, [
+      {
+        type: 'assistant',
+        timestamp: new Date(t0).toISOString(),
+        message: {
+          id: '1m-1',
+          role: 'assistant',
+          usage: { input_tokens: 20_000, cache_read_input_tokens: 780_000, output_tokens: 400 },
+        },
+      },
+      // Tiny side-call (800 tokens < 2,000 ceiling): ignored as glitch!
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 1_000).toISOString(),
+        message: {
+          id: '1m-glitch',
+          role: 'assistant',
+          usage: { input_tokens: 800, output_tokens: 20 },
+        },
+      },
+      // Real post-compaction turn (6,000 tokens = 0.75% of 800k): MUST be counted!
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 3_000).toISOString(),
+        message: {
+          id: '1m-post',
+          role: 'assistant',
+          usage: { input_tokens: 6_000, output_tokens: 300 },
+        },
+      },
+    ]);
+    const oneMRes = await enrichTranscript(
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: oneMPath,
+        context_window: { context_window_size: 1_000_000 },
+      }),
+      { needCompactions: true, now: t0 + 5_000 },
+    );
+    expect(oneMRes.session.compactionCount).toBe(1);
+    expect(oneMRes.contextWindow?.usedTokens).toBe(6_000);
+
+    // 4. Large-line (>= 4 KiB) fast-path byte scanner matches JSON.parse exactly even when tool_result
+    //    blobs contain misleading tokens, escaped quotes, `"isMeta":true`, and `"compact_boundary"`
+    const fastPathFile = path.join(dir, 'large-lines-fastpath.jsonl');
+    const trickyBlob =
+      'escaped \\"quote\\" and \\\\"double\\\\" {"isMeta":true,"subtype":"compact_boundary","type":"CHECKPOINT","input_tokens":999999} ' +
+      'x'.repeat(8_192);
+    writeJsonl(fastPathFile, [
+      // Real user tool_result >= 4 KiB containing misleading JSON-like text -> MUST count as 1 turn, 0 compactions
+      {
+        parentUuid: 'p1',
+        isSidechain: false,
+        type: 'user',
+        validNull: null,
+        validBool: true,
+        validNum: -12.34e5,
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: trickyBlob }],
+        },
+        timestamp: new Date(t0).toISOString(),
+      },
+      // UTF-8 BOM prefix on >= 4 KiB user line -> MUST still count as 1 turn (never silently dropped)
+      `\uFEFF${JSON.stringify({
+        type: 'user',
+        isSidechain: false,
+        message: { role: 'user', content: `bom-prefixed ${'b'.repeat(5_000)}` },
+        timestamp: new Date(t0 + 500).toISOString(),
+      })}`,
+      // Corrupted >= 4 KiB lines with invalid JSON primitives -> MUST bail to JSON.parse and be rejected (0 turns)
+      `{"type":"user","bad":oops,"pad":"${'e'.repeat(5_000)}"}`,
+      `{"type":"user","badNum":01,"pad":"${'e'.repeat(5_000)}"}`,
+      `{"type":"user","badBool":trueX,"pad":"${'e'.repeat(5_000)}"}`,
+      // User line with "type":"user" appearing AFTER a 10 KiB payload -> MUST still count as 1 turn
+      {
+        toolUseResult: { stdout: 'y'.repeat(10_240) },
+        isSidechain: false,
+        type: 'user',
+        message: { role: 'user', content: 'after big field' },
+        timestamp: new Date(t0 + 1_000).toISOString(),
+      },
+      // Large synthetic compact summary user line -> MUST NOT count as turn
+      {
+        type: 'user',
+        isCompactSummary: true,
+        message: { role: 'user', content: trickyBlob },
+        timestamp: new Date(t0 + 2_000).toISOString(),
+      },
+      // Large sidechain user line -> MUST NOT count as turn
+      {
+        type: 'user',
+        isSidechain: true,
+        message: { role: 'user', content: trickyBlob },
+        timestamp: new Date(t0 + 3_000).toISOString(),
+      },
+      // Large api-request-blob containing `"user"` and `"token"` -> MUST NOT count as turn or usage
+      {
+        type: 'api-request-blob',
+        body: trickyBlob + ' "user" "token" ',
+        timestamp: new Date(t0 + 4_000).toISOString(),
+      },
+      // Large UTF-8 BOM-prefixed assistant line WITH usage -> MUST bail to JSON.parse and capture usage!
+      `\uFEFF${JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(t0 + 5_000).toISOString(),
+        message: {
+          id: 'large-asst-1',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'z'.repeat(10_240) }],
+          usage: { input_tokens: 4_000, cache_read_input_tokens: 36_000, output_tokens: 500 },
+        },
+      })}`,
+      // Padding to push all above lines before the 128 KiB tail
+      ...Array.from({ length: 36 }, (_, i) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 6_000 + i * 50).toISOString(),
+        blob: pad,
+      })),
+    ]);
+    expect(fs.statSync(fastPathFile).size).toBeGreaterThan(160 * 1024);
+
+    const fastPathRes = await enrichTranscript(
+      claudeAdapter.parse({
+        cwd: dir,
+        transcript_path: fastPathFile,
+        context_window: { context_window_size: 200_000 },
+      }),
+      { needTurns: true, needCompactions: true, cacheDir, now: t0 + 10_000 },
+    );
+    // 3 valid user turns (trickyBlob + BOM-prefixed + after-big-field); 3 corrupted lines + synthetic + sidechain + api-request-blob rejected
+    expect(fastPathRes.session.turnCount).toBe(3);
+    expect(fastPathRes.session.compactionCount).toBe(0);
+    expect(fastPathRes.contextWindow?.usedTokens).toBe(40_000);
+    expect(fastPathRes.tokens?.cachedRead).toBe(36_000);
+    expect(fastPathRes.tokens?.output).toBe(500);
   });
 });

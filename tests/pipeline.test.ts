@@ -2803,4 +2803,338 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     expect(agyRes.status.session.name).toBe('Agy Cli 会话');
     expect(agyRes.plain).toContain('Agy Cli 会话');
   });
+
+  it('enriches Grok unified-mode and Codex compactions lazily in runPipeline for turn-count and compaction-count', async () => {
+    const tmpRoot = createTempDir('xsl-pipe-compactions-');
+    const grokHome = path.join(tmpRoot, 'grok-home');
+    const codexHome = path.join(tmpRoot, 'codex-home');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const now = Date.parse('2026-11-30T12:00:00Z');
+    const env = {
+      ...process.env,
+      HOME: tmpRoot,
+      GROK_HOME: grokHome,
+      CODEX_HOME: codexHome,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Grok unified mode: grok-compactions without transcript_path
+    const grokSessDir = path.join(grokHome, 'agent-host', 'sessions', 'grok-u-1');
+    fs.mkdirSync(grokSessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(grokSessDir, 'grok-compactions'),
+      '10000000-0000-7000-8000-000000000001\n',
+      'utf8',
+    );
+    const grokPromptDir = path.join(grokHome, 'sessions', encodeURIComponent(tmpRoot));
+    fs.mkdirSync(grokPromptDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(grokPromptDir, 'prompt_history.jsonl'),
+      `${JSON.stringify({ session_id: 'grok-u-1', prompt: 'hello', is_bash: false })}\n`,
+      'utf8',
+    );
+
+    const grokPayload = {
+      schema_version: 1,
+      version: '2.0.21',
+      cwd: tmpRoot,
+      session_id: 'grok-u-1',
+      trigger: 'state',
+      model: { id: 'grok-4.7', display_name: 'Grok 4.7' },
+    };
+
+    const gatedCfg = createDefaultConfig();
+    gatedCfg.lines = [[{ id: 'm', type: 'model' }]];
+    const grokGated = await runPipeline(grokPayload, {
+      harness: 'grok',
+      config: gatedCfg,
+      cacheDir,
+      env,
+      now,
+    });
+    expect(grokGated.status.session.turnCount).toBeUndefined();
+    expect(grokGated.status.session.compactionCount).toBeUndefined();
+
+    const turnCfg = createDefaultConfig();
+    turnCfg.lines = [[{ id: 'tc', type: 'turn-count' }]];
+    const grokActive = await runPipeline(grokPayload, {
+      harness: 'grok',
+      config: turnCfg,
+      cacheDir,
+      env,
+      now,
+    });
+    expect(grokActive.status.session.turnCount).toBe(1);
+    expect(grokActive.status.session.compactionCount).toBe(1);
+    expect(grokActive.plain).toContain('1t · 1c');
+
+    // 2. Codex: merges codexSessionState.compactionCount onto status.session.compactionCount
+    const codexCfg = createDefaultConfig();
+    codexCfg.overrides.codex = {
+      powerline: { enabled: false },
+      maxLines: 1,
+      lines: [[{ id: 'tc', type: 'turn-count' }]],
+    };
+    const codexRes = await runPipeline(
+      {
+        app: { cli_version: '0.179.0', display_mode: 'standard' },
+        thread: {
+          id: 'thr_codex_comp_pipe',
+          model: { id: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol' },
+          workspace: { cwd: tmpRoot },
+        },
+      },
+      {
+        harness: 'codex',
+        config: codexCfg,
+        skipEnrichers: true,
+        now,
+        codexSessionState: {
+          durationMs: 42_000,
+          turnCount: 4,
+          compactionCount: 2,
+        },
+      },
+    );
+    expect(codexRes.status.session.turnCount).toBe(4);
+    expect(codexRes.status.session.compactionCount).toBe(2);
+    expect(codexRes.plain).toContain('4t · 2c');
+    expect(JSON.stringify(codexRes.codexTree)).toContain('4t · 2c');
+  });
+
+  it('renders >128 KiB Claude (compact_boundary + advisor usage.iterations) and AGY (CHECKPOINT) transcripts accurately through runPipeline turn-count', async () => {
+    const tmpRoot = createTempDir('xsl-pipe-large-transcript-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const t0 = Date.parse('2026-12-18T08:00:00Z');
+    const pad = 'x'.repeat(4_096);
+
+    // 1. >128 KiB Claude transcript: compact_boundary before the 128 KiB tail + multi-iteration advisor turn
+    const claudeTranscript = path.join(tmpRoot, 'claude-large.jsonl');
+    const claudeLines = [
+      {
+        type: 'user',
+        isSidechain: false,
+        timestamp: new Date(t0).toISOString(),
+        message: { role: 'user', content: 'initial request' },
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 1_000).toISOString(),
+        message: {
+          id: 'msg-pre',
+          role: 'assistant',
+          usage: { input_tokens: 10_000, cache_read_input_tokens: 150_000, output_tokens: 500 },
+        },
+      },
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        isSidechain: false,
+        timestamp: new Date(t0 + 2_000).toISOString(),
+        compactMetadata: {
+          trigger: 'auto',
+          preTokens: 160_000,
+          postTokens: 32_000,
+          cumulativeDroppedTokens: 128_000,
+        },
+      },
+      {
+        type: 'user',
+        isSidechain: false,
+        isCompactSummary: true,
+        isVisibleInTranscriptOnly: true,
+        timestamp: new Date(t0 + 2_100).toISOString(),
+        message: { role: 'user', content: 'Compacted summary...' },
+      },
+      {
+        type: 'user',
+        isSidechain: false,
+        timestamp: new Date(t0 + 3_000).toISOString(),
+        message: { role: 'user', content: 'follow-up using advisor model' },
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 4_000).toISOString(),
+        message: {
+          id: 'msg-advisor',
+          role: 'assistant',
+          // Top-level usage sums both `message` iterations (~286k), while true step context is 143k
+          usage: {
+            input_tokens: 6_000,
+            cache_read_input_tokens: 280_000,
+            output_tokens: 1_200,
+            iterations: [
+              {
+                type: 'message',
+                input_tokens: 3_000,
+                cache_read_input_tokens: 140_000,
+                output_tokens: 400,
+              },
+              {
+                type: 'advisor_message',
+                input_tokens: 2_000,
+                cache_read_input_tokens: 0,
+                output_tokens: 300,
+              },
+              {
+                type: 'message',
+                input_tokens: 3_000,
+                cache_read_input_tokens: 140_000,
+                output_tokens: 500,
+              },
+            ],
+          },
+        },
+      },
+      {
+        type: 'user',
+        isSidechain: false,
+        timestamp: new Date(t0 + 5_000).toISOString(),
+        message: { role: 'user', content: 'normal single-iteration turn' },
+      },
+      {
+        type: 'assistant',
+        timestamp: new Date(t0 + 6_000).toISOString(),
+        message: {
+          id: 'msg-post-advisor',
+          role: 'assistant',
+          // 148k vs true 143k -> no drop (naive 286k -> 148k would false-positive as >40% drop!)
+          usage: { input_tokens: 4_000, cache_read_input_tokens: 144_000, output_tokens: 400 },
+        },
+      },
+      // Push turns and compact_boundary well past the 128 KiB tail window
+      ...Array.from({ length: 38 }, (_, i) => ({
+        type: 'attachment',
+        timestamp: new Date(t0 + 7_000 + i * 50).toISOString(),
+        blob: pad,
+      })),
+    ];
+    fs.writeFileSync(
+      claudeTranscript,
+      `${claudeLines.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      'utf8',
+    );
+    expect(fs.statSync(claudeTranscript).size).toBeGreaterThan(150 * 1024);
+
+    const turnCfg = createDefaultConfig();
+    turnCfg.lines = [
+      [
+        { id: 'tc', type: 'turn-count' },
+        { id: 'cl', type: 'context-length' },
+      ],
+    ];
+
+    const claudeRes = await runPipeline(
+      {
+        session_id: 'cc-large-e2e',
+        transcript_path: claudeTranscript,
+        cwd: tmpRoot,
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+        context_window: { context_window_size: 200_000 },
+      },
+      {
+        harness: 'claude',
+        config: turnCfg,
+        cacheDir,
+        now: t0 + 15_000,
+        env: { ...process.env, HOME: tmpRoot, XSTATUSLINE_NO_NETWORK: '1' },
+      },
+    );
+    expect(claudeRes.status.session.turnCount).toBe(3);
+    expect(claudeRes.status.session.compactionCount).toBe(1);
+    expect(claudeRes.status.session.compactionDetails).toMatchObject({
+      auto: 1,
+      manual: 0,
+      unknown: 0,
+    });
+    expect(claudeRes.plain).toContain('3t · 1c');
+
+    // 2. >128 KiB AGY transcript: CHECKPOINT (with ~515k summarizer usage) before the 128 KiB tail
+    const agyTranscript = path.join(tmpRoot, 'agy-large.jsonl');
+    const agyLines = [
+      {
+        step_index: 0,
+        source: 'USER',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(t0).toISOString(),
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t0 + 1_000).toISOString(),
+        input_tokens: 20_000,
+        cache_read_tokens: 480_000,
+        output_tokens: 1_000,
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: new Date(t0 + 2_000).toISOString(),
+        input_tokens: 35_000,
+        cache_read_tokens: 480_000,
+        output_tokens: 5_000,
+        content: 'checkpoint summary',
+      },
+      {
+        step_index: 3,
+        source: 'USER',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(t0 + 3_000).toISOString(),
+      },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t0 + 4_000).toISOString(),
+        input_tokens: 18_000,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+      },
+      // Push USER_INPUT + CHECKPOINT + PLANNER_RESPONSE before the 128 KiB tail window
+      ...Array.from({ length: 38 }, (_, i) => ({
+        step_index: 5 + i,
+        source: 'SYSTEM',
+        type: 'TOOL_RESULT',
+        status: 'DONE',
+        created_at: new Date(t0 + 5_000 + i * 50).toISOString(),
+        content: pad,
+      })),
+    ];
+    fs.writeFileSync(
+      agyTranscript,
+      `${agyLines.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      'utf8',
+    );
+    expect(fs.statSync(agyTranscript).size).toBeGreaterThan(150 * 1024);
+
+    const agyRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        conversation_id: 'agy-large-e2e',
+        transcript_path: agyTranscript,
+        cwd: tmpRoot,
+        model: { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen' },
+        context_window: { context_window_size: 1_048_576 },
+      },
+      {
+        harness: 'agy',
+        config: turnCfg,
+        cacheDir,
+        now: t0 + 15_000,
+        env: { ...process.env, HOME: tmpRoot, XSTATUSLINE_NO_NETWORK: '1' },
+      },
+    );
+    expect(agyRes.status.session.turnCount).toBe(2);
+    expect(agyRes.status.session.compactionCount).toBe(1);
+    expect(agyRes.status.contextWindow?.usedTokens).toBe(18_000);
+    expect(agyRes.plain).toContain('2t · 1c');
+    expect(agyRes.plain).toContain('18k/1.05M');
+  });
 });

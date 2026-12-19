@@ -20,6 +20,10 @@ const MIN_SPEED_DELTA_MS = 500;
 const MAX_SPEED_DELTA_MS = 300_000;
 const CODEX_ENDED_ACTIVE_GRACE_MS = 10_000;
 const CODEX_MAX_PLAUSIBLE_OUT_TPS = 1_500;
+const CODEX_MIN_COMPACTION_BASELINE_TOKENS = 1_000;
+const CODEX_COMPACTION_DROP_RATIO = 0.4; // >40% context drop
+const CODEX_GLITCH_MIN_RETAIN_RATIO = 0.01; // ignore <1% transient/side-call glitches
+const CODEX_GLITCH_MAX_TOKENS = 2_000; // cap glitch ceiling so 900k-1M post-compaction turns (e.g. 5k-8k) aren't dismissed as glitches
 const MAX_TRACKED_THREADS = 64;
 const DEFAULT_WIDTH_TTL_MS = 1_500;
 const DEFAULT_DISCOVERY_TTL_MS = 5_000;
@@ -314,12 +318,30 @@ interface ThreadSessionSample {
   turnStartedAt?: number;
   turnCount: number;
   isActive: boolean;
+  lastContextTokens?: number;
+  compactionCount: number;
+}
+
+function extractCodexContextTokens(
+  thread: Record<string, unknown> | undefined,
+): number | undefined {
+  const usage = thread && isRecord(thread.usage) ? thread.usage : undefined;
+  const context = usage && isRecord(usage.context) ? usage.context : undefined;
+  const raw =
+    typeof context?.used_tokens === 'number' && Number.isFinite(context.used_tokens)
+      ? context.used_tokens
+      : typeof context?.context_tokens === 'number' && Number.isFinite(context.context_tokens)
+        ? context.context_tokens
+        : undefined;
+  return raw !== undefined && raw > 0 ? raw : undefined;
 }
 
 /**
- * Lightweight per-`thread.id` in-memory session clock, active turn timer, and turn counter
- * for the stateful Codex MCP server. Tracks `startedAt` from first sight and increments
- * `turnCount` whenever `thread.agent.state` transitions from non-active into an active state.
+ * Lightweight per-`thread.id` in-memory session clock, active turn timer, turn counter,
+ * and context-drop compaction counter for the stateful Codex MCP server. Tracks `startedAt`
+ * from first sight, increments `turnCount` whenever `thread.agent.state` transitions from
+ * non-active into an active state, and increments `compactionCount` on `>40%` drops in
+ * `thread.usage.context.used_tokens` (from `>= 1000` tokens, ignoring `<1%` transient glitches).
  */
 export function createCodexSessionTracker(
   options?: CodexSessionTrackerOptions,
@@ -365,6 +387,8 @@ export function createCodexSessionTracker(
       const startedAt = prev ? prev.startedAt : ts;
       let turnStartedAt = prev?.turnStartedAt;
       let turnCount = prev ? prev.turnCount : 0;
+      let lastContextTokens = prev?.lastContextTokens;
+      let compactionCount = prev ? prev.compactionCount : 0;
 
       if (active) {
         if (!prev?.isActive || turnStartedAt === undefined) {
@@ -375,11 +399,36 @@ export function createCodexSessionTracker(
         turnStartedAt = undefined;
       }
 
+      const contextTokens = extractCodexContextTokens(thread);
+      if (contextTokens !== undefined) {
+        if (
+          lastContextTokens !== undefined &&
+          lastContextTokens >= CODEX_MIN_COMPACTION_BASELINE_TOKENS
+        ) {
+          const glitchThreshold = Math.min(
+            lastContextTokens * CODEX_GLITCH_MIN_RETAIN_RATIO,
+            CODEX_GLITCH_MAX_TOKENS,
+          );
+          const isTinyGlitch = contextTokens < glitchThreshold;
+          if (!isTinyGlitch) {
+            const retainRatio = contextTokens / lastContextTokens;
+            if (retainRatio < 1 - CODEX_COMPACTION_DROP_RATIO) {
+              compactionCount += 1;
+            }
+            lastContextTokens = contextTokens;
+          }
+        } else {
+          lastContextTokens = contextTokens;
+        }
+      }
+
       setThreadSession(threadId, {
         startedAt,
         ...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
         turnCount,
         isActive: active,
+        ...(lastContextTokens !== undefined ? { lastContextTokens } : {}),
+        compactionCount,
       });
 
       const durationMs = Math.max(0, ts - startedAt);
@@ -390,6 +439,7 @@ export function createCodexSessionTracker(
         durationMs,
         ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
         ...(turnCount > 0 ? { turnCount } : {}),
+        ...(compactionCount > 0 ? { compactionCount } : {}),
       };
     },
 

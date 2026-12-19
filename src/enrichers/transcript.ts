@@ -21,7 +21,7 @@ import { readCache, writeCache } from './cache.js';
 
 export interface TranscriptEnrichOptions {
   maxTailBytes?: number;
-  /** Maximum file size (bytes) eligible for incremental full-session cache/TTL aggregation (default 32 MiB). */
+  /** Maximum file size / incremental delta (bytes) eligible for incremental full-session scan (default 256 MiB). */
   maxSessionScanBytes?: number;
   /** Optional isolated cache directory for incremental large-transcript scan state (primarily for tests). */
   cacheDir?: string;
@@ -66,8 +66,9 @@ export interface ResolveTranscriptPathOptions {
 }
 
 const DEFAULT_MAX_TAIL_BYTES = 128 * 1024;
-const DEFAULT_MAX_SESSION_SCAN_BYTES = 32 * 1024 * 1024; // 32 MiB full-session safety cap
+const DEFAULT_MAX_SESSION_SCAN_BYTES = 256 * 1024 * 1024; // 256 MiB full-session cold/delta safety cap
 const SESSION_SCAN_CHUNK_BYTES = 256 * 1024; // 256 KiB chunked streaming read buffer
+const LARGE_LINE_FAST_PATH_BYTES = 4096; // byte-scan threshold to bypass JSON.parse on huge user/blob lines
 const SESSION_SCAN_HEAD_FINGERPRINT_BYTES = 4096;
 const SESSION_SCAN_MID_FINGERPRINT_BYTES = 1024;
 const SESSION_SCAN_END_FINGERPRINT_BYTES = 1024;
@@ -80,6 +81,14 @@ const TOKEN_UPPER_NEEDLE = Buffer.from('Token');
 const COMPACT_LOWER_NEEDLE = Buffer.from('compact');
 const COMPACT_UPPER_NEEDLE = Buffer.from('COMPACT');
 const COMPACT_CAP_NEEDLE = Buffer.from('Compact');
+const CHECKPOINT_UPPER_NEEDLE = Buffer.from('CHECKPOINT');
+const CHECKPOINT_LOWER_NEEDLE = Buffer.from('checkpoint');
+const CHECKPOINT_CAP_NEEDLE = Buffer.from('Checkpoint');
+const USER_INPUT_UPPER_NEEDLE = Buffer.from('USER_INPUT');
+const USER_INPUT_LOWER_NEEDLE = Buffer.from('user_input');
+const QUOTED_USER_LOWER_NEEDLE = Buffer.from('"user"');
+const QUOTED_USER_UPPER_NEEDLE = Buffer.from('"USER"');
+const QUOTED_USER_CAP_NEEDLE = Buffer.from('"User"');
 const TITLE_LOWER_NEEDLE = Buffer.from('title');
 const TITLE_UPPER_NEEDLE = Buffer.from('Title');
 const AGENT_NAME_CAMEL_NEEDLE = Buffer.from('agentName');
@@ -95,6 +104,7 @@ const DEFAULT_FALLBACK_CACHE_TTL_SECONDS = 300;
 const MIN_COMPACTION_BASELINE_TOKENS = 1000;
 const COMPACTION_DROP_RATIO = 0.4; // >40% context drop
 const GLITCH_MIN_RETAIN_RATIO = 0.01; // ignore <1% side-call glitches
+const GLITCH_MAX_TOKENS = 2_000; // cap glitch ceiling so 1M-context post-compaction turns (e.g. 5k-8k after 800k) aren't dismissed as glitches
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const BRAIN_ID_RE = /[/\\]brain[/\\]([a-zA-Z0-9._-]+)(?:[/\\]|$)/;
@@ -305,10 +315,74 @@ interface ExtractedUsage {
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /**
+   * Per-step context window tokens derived from the last `type === 'message'` entry of
+   * `usage.iterations` on multi-iteration turns (e.g. Claude `advisorModel` calls where
+   * top-level `usage` sums multiple iterations ~2x). Cumulative sums keep top-level usage.
+   */
+  contextTokens?: number;
   /** True when `inputTokens` came from an explicitly inclusive schema (`prompt_tokens`, `usageMetadata.promptTokenCount`, `*_tokens_details.cached_tokens`, `cached_prompt_text_tokens`, `cached_tokens`, or `cached_input_tokens`). */
   inclusive?: boolean;
   /** Observed Anthropic ephemeral cache TTL hint in seconds (`3600` for 1h, `300` for 5m). */
   cacheTtlHintSeconds?: number;
+}
+
+function extractIterationContextTokens(
+  usage: Record<string, unknown> | undefined,
+): number | undefined {
+  if (!usage || !Array.isArray(usage.iterations) || usage.iterations.length === 0) {
+    return undefined;
+  }
+  // Scan backward to pick the LAST `type === 'message'` iteration with positive context tokens.
+  for (let i = usage.iterations.length - 1; i >= 0; i -= 1) {
+    const iter = usage.iterations[i];
+    if (!isRecord(iter)) {
+      continue;
+    }
+    const iterType = asString(iter.type)?.toLowerCase();
+    if (iterType !== 'message') {
+      continue;
+    }
+    const iterAnthropicInput =
+      asNonNegNumber(iter.input_tokens) ?? asNonNegNumber(iter.inputTokens);
+    const iterInclusivePrompt = asNonNegNumber(iter.prompt_tokens);
+    const iterInput = iterAnthropicInput ?? iterInclusivePrompt ?? 0;
+    const iterPromptDetails = isRecord(iter.prompt_tokens_details)
+      ? iter.prompt_tokens_details
+      : undefined;
+    const iterInputDetails = isRecord(iter.input_tokens_details)
+      ? iter.input_tokens_details
+      : undefined;
+    const iterAdditiveCacheRead =
+      asNonNegNumber(iter.cache_read_input_tokens) ??
+      asNonNegNumber(iter.cache_read_tokens) ??
+      asNonNegNumber(iter.cacheReadTokens) ??
+      asNonNegNumber(iter.cacheReadInputTokens);
+    const iterInclusiveCacheRead =
+      asNonNegNumber(iter.cached_input_tokens) ??
+      asNonNegNumber(iter.cached_prompt_text_tokens) ??
+      asNonNegNumber(iter.cached_tokens) ??
+      asNonNegNumber(iterPromptDetails?.cached_tokens) ??
+      asNonNegNumber(iterInputDetails?.cached_tokens);
+    const iterCacheRead = iterAdditiveCacheRead ?? iterInclusiveCacheRead ?? 0;
+    const iterCacheWrite =
+      extractAnthropicCacheCreationDetails(iter).total ??
+      asNonNegNumber(iter.cache_write_input_tokens) ??
+      asNonNegNumber(iter.cache_write_tokens) ??
+      asNonNegNumber(iter.cacheWriteTokens) ??
+      asNonNegNumber(iter.cacheCreationInputTokens) ??
+      0;
+    const iterInclusive =
+      (iterAnthropicInput === undefined && iterInclusivePrompt !== undefined) ||
+      (iterAdditiveCacheRead === undefined && iterInclusiveCacheRead !== undefined);
+    const iterContext = iterInclusive
+      ? Math.max(iterInput, iterCacheRead + iterCacheWrite)
+      : iterInput + iterCacheRead + iterCacheWrite;
+    if (iterContext > 0) {
+      return iterContext;
+    }
+  }
+  return undefined;
 }
 
 function extractAcpMetaUsage(record: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -453,12 +527,15 @@ function extractUsage(record: Record<string, unknown>): ExtractedUsage | undefin
     (typeof record.uuid === 'string' && record.uuid) ||
     undefined;
 
+  const contextTokens = extractIterationContextTokens(usage);
+
   return {
     dedupKey: msgId,
     inputTokens,
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(inclusive ? { inclusive: true } : {}),
     ...(cacheTtlHintSeconds !== undefined ? { cacheTtlHintSeconds } : {}),
   };
@@ -478,12 +555,14 @@ function mergeExtractedUsage(prev: ExtractedUsage, next: ExtractedUsage): Extrac
     prev.cacheTtlHintSeconds === 3_600 || next.cacheTtlHintSeconds === 3_600
       ? 3_600
       : (next.cacheTtlHintSeconds ?? prev.cacheTtlHintSeconds);
+  const contextTokens = next.contextTokens ?? prev.contextTokens;
   return {
     dedupKey: next.dedupKey ?? prev.dedupKey,
     inputTokens: mergeMonotonicCount(prev.inputTokens, next.inputTokens),
     outputTokens: mergeMonotonicCount(prev.outputTokens, next.outputTokens),
     cacheReadTokens: mergeMonotonicCount(prev.cacheReadTokens, next.cacheReadTokens),
     cacheWriteTokens: mergeMonotonicCount(prev.cacheWriteTokens, next.cacheWriteTokens),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...((next.inclusive ?? prev.inclusive) ? { inclusive: true } : {}),
     ...(mergedTtlHint !== undefined ? { cacheTtlHintSeconds: mergedTtlHint } : {}),
   };
@@ -503,17 +582,36 @@ function computeUsageStepInputTokens(usage: ExtractedUsage, harnessId: string): 
   return isUsageStepInclusive(usage, harnessId) ? Math.max(inp, cr + cw) : inp + cr + cw;
 }
 
+function computeUsageStepContextTokens(usage: ExtractedUsage, harnessId: string): number {
+  if (usage.contextTokens !== undefined && usage.contextTokens > 0) {
+    return usage.contextTokens;
+  }
+  return computeUsageStepInputTokens(usage, harnessId);
+}
+
 interface SerializedKeyedUsage {
   i?: number;
   o?: number;
   cr?: number;
   cw?: number;
+  ctx?: number;
   inc?: boolean;
   ttl?: number;
 }
 
+interface SessionTurnCompactionState {
+  turnCount: number;
+  compactionAuto: number;
+  compactionManual: number;
+  compactionUnknown: number;
+  compactionReclaimedTokens: number;
+  prevContextTokens: number;
+  latestContextTokens?: number;
+  latestContextFromCompaction?: boolean;
+}
+
 interface FullSessionScanCacheEntry {
-  version: 4;
+  version: 5;
   harnessId: string;
   ino?: number;
   mtimeMs?: number;
@@ -537,6 +635,12 @@ interface FullSessionScanCacheEntry {
   mainSumCacheWrite: number;
   mainRecordCount: number;
   mainInclusiveCount: number;
+  turnCount: number;
+  compactionAuto: number;
+  compactionManual: number;
+  compactionUnknown: number;
+  compactionReclaimedTokens: number;
+  prevContextTokens: number;
   observedCacheTtlSeconds?: number;
   lastCacheAnchorMs?: number;
   latestContextTokens?: number;
@@ -555,7 +659,7 @@ interface ExtractedSessionTitles {
   summaryTitle?: string;
 }
 
-interface FullSessionScanAccumulator extends ExtractedSessionTitles {
+interface FullSessionScanAccumulator extends ExtractedSessionTitles, SessionTurnCompactionState {
   sawUsage: boolean;
   sawPerStepUsage: boolean;
   sawMainCacheTokens: boolean;
@@ -570,7 +674,6 @@ interface FullSessionScanAccumulator extends ExtractedSessionTitles {
   mainInclusiveCount: number;
   observedCacheTtlSeconds?: number;
   lastCacheAnchorMs?: number;
-  latestContextTokens?: number;
   recentAllKeys: Map<string, ExtractedUsage>;
   recentMainKeys: Map<string, ExtractedUsage>;
 }
@@ -608,13 +711,21 @@ function pickBestTranscriptTitle(titles: ExtractedSessionTitles): string | undef
   return titles.customTitle ?? titles.aiTitle ?? titles.agentName ?? titles.summaryTitle;
 }
 
-function lineMayContainUsage(lineBuf: Buffer): boolean {
+function lineMayContainRelevantRecord(lineBuf: Buffer): boolean {
   return (
     lineBuf.includes(TOKEN_LOWER_NEEDLE) ||
     lineBuf.includes(TOKEN_UPPER_NEEDLE) ||
     lineBuf.includes(COMPACT_LOWER_NEEDLE) ||
     lineBuf.includes(COMPACT_UPPER_NEEDLE) ||
     lineBuf.includes(COMPACT_CAP_NEEDLE) ||
+    lineBuf.includes(CHECKPOINT_UPPER_NEEDLE) ||
+    lineBuf.includes(CHECKPOINT_LOWER_NEEDLE) ||
+    lineBuf.includes(CHECKPOINT_CAP_NEEDLE) ||
+    lineBuf.includes(USER_INPUT_UPPER_NEEDLE) ||
+    lineBuf.includes(USER_INPUT_LOWER_NEEDLE) ||
+    lineBuf.includes(QUOTED_USER_LOWER_NEEDLE) ||
+    lineBuf.includes(QUOTED_USER_UPPER_NEEDLE) ||
+    lineBuf.includes(QUOTED_USER_CAP_NEEDLE) ||
     lineBuf.includes(TITLE_LOWER_NEEDLE) ||
     lineBuf.includes(TITLE_UPPER_NEEDLE) ||
     lineBuf.includes(AGENT_NAME_CAMEL_NEEDLE) ||
@@ -624,12 +735,506 @@ function lineMayContainUsage(lineBuf: Buffer): boolean {
   );
 }
 
+const FAST_PATH_BAIL_KEYS = new Set([
+  'subtype',
+  'usage',
+  'usageMetadata',
+  'usage_metadata',
+  '_meta',
+  'update',
+  'params',
+  'payload',
+  'compactMetadata',
+  'compact_metadata',
+  'cache_creation',
+  'customTitle',
+  'custom_title',
+  'aiTitle',
+  'ai_title',
+  'agentName',
+  'agent_name',
+  'summary',
+]);
+
+const FAST_PATH_BAIL_TYPES = new Set([
+  'CHECKPOINT',
+  'COMPACTED',
+  'EVENT_MSG',
+  'SYSTEM',
+  'CUSTOM-TITLE',
+  'CUSTOM_TITLE',
+  'AI-TITLE',
+  'AI_TITLE',
+  'AGENT-NAME',
+  'AGENT_NAME',
+  'SUMMARY',
+]);
+
+function skipJsonWs(buf: Buffer, pos: number, end: number): number {
+  while (pos < end) {
+    const b = buf[pos]!;
+    if (b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a) {
+      pos += 1;
+    } else {
+      break;
+    }
+  }
+  return pos;
+}
+
+function skipJsonString(buf: Buffer, pos: number, end: number): number {
+  if (pos >= end || buf[pos] !== 0x22) {
+    return -1;
+  }
+  let i = pos + 1;
+  while (i < end) {
+    const quoteIdx = buf.indexOf(0x22, i);
+    if (quoteIdx === -1 || quoteIdx >= end) {
+      return -1;
+    }
+    let backslashes = 0;
+    let k = quoteIdx - 1;
+    while (k > pos && buf[k] === 0x5c) {
+      backslashes += 1;
+      k -= 1;
+    }
+    if ((backslashes & 1) === 0) {
+      return quoteIdx + 1;
+    }
+    i = quoteIdx + 1;
+  }
+  return -1;
+}
+
+function isJsonValueDelimiter(b: number): boolean {
+  return (
+    b === 0x2c || b === 0x7d || b === 0x5d || b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a
+  );
+}
+
+function skipJsonPrimitive(buf: Buffer, pos: number, end: number): number {
+  const first = buf[pos]!;
+  if (
+    first === 0x74 &&
+    pos + 4 <= end &&
+    buf[pos + 1] === 0x72 &&
+    buf[pos + 2] === 0x75 &&
+    buf[pos + 3] === 0x65 &&
+    (pos + 4 === end || isJsonValueDelimiter(buf[pos + 4]!))
+  ) {
+    return pos + 4;
+  }
+  if (
+    first === 0x66 &&
+    pos + 5 <= end &&
+    buf[pos + 1] === 0x61 &&
+    buf[pos + 2] === 0x6c &&
+    buf[pos + 3] === 0x73 &&
+    buf[pos + 4] === 0x65 &&
+    (pos + 5 === end || isJsonValueDelimiter(buf[pos + 5]!))
+  ) {
+    return pos + 5;
+  }
+  if (
+    first === 0x6e &&
+    pos + 4 <= end &&
+    buf[pos + 1] === 0x75 &&
+    buf[pos + 2] === 0x6c &&
+    buf[pos + 3] === 0x6c &&
+    (pos + 4 === end || isJsonValueDelimiter(buf[pos + 4]!))
+  ) {
+    return pos + 4;
+  }
+  // RFC 8259 number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+  let i = pos;
+  if (buf[i] === 0x2d) {
+    i += 1;
+    if (i >= end) {
+      return -1;
+    }
+  }
+  const intStart = buf[i]!;
+  if (intStart === 0x30) {
+    i += 1;
+  } else if (intStart >= 0x31 && intStart <= 0x39) {
+    i += 1;
+    while (i < end && buf[i]! >= 0x30 && buf[i]! <= 0x39) {
+      i += 1;
+    }
+  } else {
+    return -1;
+  }
+  if (i < end && buf[i] === 0x2e) {
+    i += 1;
+    const fracStart = i;
+    while (i < end && buf[i]! >= 0x30 && buf[i]! <= 0x39) {
+      i += 1;
+    }
+    if (i === fracStart) {
+      return -1;
+    }
+  }
+  if (i < end && (buf[i] === 0x65 || buf[i] === 0x45)) {
+    i += 1;
+    if (i < end && (buf[i] === 0x2b || buf[i] === 0x2d)) {
+      i += 1;
+    }
+    const expStart = i;
+    while (i < end && buf[i]! >= 0x30 && buf[i]! <= 0x39) {
+      i += 1;
+    }
+    if (i === expStart) {
+      return -1;
+    }
+  }
+  return i === end || isJsonValueDelimiter(buf[i]!) ? i : -1;
+}
+
+function skipJsonValue(buf: Buffer, pos: number, end: number): number {
+  pos = skipJsonWs(buf, pos, end);
+  if (pos >= end) {
+    return -1;
+  }
+  const first = buf[pos]!;
+  if (first === 0x22) {
+    return skipJsonString(buf, pos, end);
+  }
+  if (first === 0x7b || first === 0x5b) {
+    let depth = 1;
+    let i = pos + 1;
+    while (i < end && depth > 0) {
+      const b = buf[i]!;
+      if (b === 0x22) {
+        const next = skipJsonString(buf, i, end);
+        if (next === -1) {
+          return -1;
+        }
+        i = next;
+        continue;
+      }
+      if (b === 0x7b || b === 0x5b) {
+        depth += 1;
+      } else if (b === 0x7d || b === 0x5d) {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    return depth === 0 ? i : -1;
+  }
+  return skipJsonPrimitive(buf, pos, end);
+}
+
+function readPlainAsciiJsonString(
+  buf: Buffer,
+  pos: number,
+  end: number,
+  maxLen: number,
+): { value: string; nextPos: number } | null {
+  if (pos >= end || buf[pos] !== 0x22) {
+    return null;
+  }
+  const limit = Math.min(end, pos + 1 + maxLen + 1);
+  for (let i = pos + 1; i < limit; i += 1) {
+    const b = buf[i]!;
+    if (b < 0x20 || b === 0x5c || b >= 0x80) {
+      return null;
+    }
+    if (b === 0x22) {
+      return { value: buf.toString('ascii', pos + 1, i), nextPos: i + 1 };
+    }
+  }
+  return null;
+}
+
+function readJsonBoolean(
+  buf: Buffer,
+  pos: number,
+  end: number,
+): { value: boolean; nextPos: number } | null {
+  pos = skipJsonWs(buf, pos, end);
+  if (
+    pos + 4 <= end &&
+    buf[pos] === 0x74 &&
+    buf[pos + 1] === 0x72 &&
+    buf[pos + 2] === 0x75 &&
+    buf[pos + 3] === 0x65
+  ) {
+    return { value: true, nextPos: pos + 4 };
+  }
+  if (
+    pos + 5 <= end &&
+    buf[pos] === 0x66 &&
+    buf[pos + 1] === 0x61 &&
+    buf[pos + 2] === 0x6c &&
+    buf[pos + 3] === 0x73 &&
+    buf[pos + 4] === 0x65
+  ) {
+    return { value: false, nextPos: pos + 5 };
+  }
+  return null;
+}
+
+function inspectMessageObjectForFastPath(
+  buf: Buffer,
+  pos: number,
+  end: number,
+): { msgRole?: string; nextPos: number } | null {
+  if (pos >= end || buf[pos] !== 0x7b) {
+    return null;
+  }
+  pos = skipJsonWs(buf, pos + 1, end);
+  if (pos >= end) {
+    return null;
+  }
+  if (buf[pos] === 0x7d) {
+    return { nextPos: pos + 1 };
+  }
+  let msgRole: string | undefined;
+  while (pos < end) {
+    const keyRes = readPlainAsciiJsonString(buf, pos, end, 64);
+    if (!keyRes) {
+      return null;
+    }
+    const key = keyRes.value;
+    pos = skipJsonWs(buf, keyRes.nextPos, end);
+    if (pos >= end || buf[pos] !== 0x3a) {
+      return null;
+    }
+    pos = skipJsonWs(buf, pos + 1, end);
+    if (
+      key === 'usage' ||
+      key === 'usageMetadata' ||
+      key === 'usage_metadata' ||
+      key.includes('token') ||
+      key.includes('Token')
+    ) {
+      return null;
+    }
+    if (key === 'role') {
+      const roleRes = readPlainAsciiJsonString(buf, pos, end, 32);
+      if (!roleRes) {
+        return null;
+      }
+      msgRole = roleRes.value;
+      pos = roleRes.nextPos;
+    } else {
+      const next = skipJsonValue(buf, pos, end);
+      if (next === -1) {
+        return null;
+      }
+      pos = next;
+    }
+    pos = skipJsonWs(buf, pos, end);
+    if (pos >= end) {
+      return null;
+    }
+    const sep = buf[pos]!;
+    if (sep === 0x7d) {
+      return { msgRole, nextPos: pos + 1 };
+    }
+    if (sep === 0x2c) {
+      pos = skipJsonWs(buf, pos + 1, end);
+      if (pos >= end || buf[pos] !== 0x22) {
+        return null;
+      }
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Zero-allocation top-level JSON byte scanner for large lines (>= 4 KiB), such as Claude
+ * `user` `tool_result` and `api-request-blob` records (often 50 KiB–5 MiB each, totaling
+ * 100+ MiB in long sessions). Uses SIMD `Buffer.indexOf` to skip huge string payloads while
+ * remaining JSON-grammar exact; bails out (`null`) to full `JSON.parse` on any usage,
+ * compaction, title, escaped key, or unexpected shape.
+ */
+function tryFastClassifyLargeLine(lineBuf: Buffer): 'skip' | 'user-turn' | null {
+  const end = lineBuf.length;
+  let pos = skipJsonWs(lineBuf, 0, end);
+  if (
+    pos + 3 <= end &&
+    lineBuf[pos] === 0xef &&
+    lineBuf[pos + 1] === 0xbb &&
+    lineBuf[pos + 2] === 0xbf
+  ) {
+    pos = skipJsonWs(lineBuf, pos + 3, end);
+  }
+  if (pos >= end) {
+    return 'skip';
+  }
+  if (lineBuf[pos] !== 0x7b) {
+    return lineBuf[pos]! >= 0x80 ? null : 'skip';
+  }
+  pos = skipJsonWs(lineBuf, pos + 1, end);
+  if (pos >= end) {
+    return null;
+  }
+  if (lineBuf[pos] === 0x7d) {
+    return skipJsonWs(lineBuf, pos + 1, end) === end ? 'skip' : null;
+  }
+
+  let typeVal: string | undefined;
+  let topRole: string | undefined;
+  let msgRole: string | undefined;
+  let isSidechainCamel = false;
+  let isSidechainSnake = false;
+  let isApiErrorCamel = false;
+  let isApiErrorSnake = false;
+  let isMetaCamel = false;
+  let isMetaSnake = false;
+  let isCompactSummaryCamel = false;
+  let isCompactSummarySnake = false;
+  let isVisibleOnlyCamel = false;
+  let isVisibleOnlySnake = false;
+
+  while (pos < end) {
+    const keyRes = readPlainAsciiJsonString(lineBuf, pos, end, 64);
+    if (!keyRes) {
+      return null;
+    }
+    const key = keyRes.value;
+    if (FAST_PATH_BAIL_KEYS.has(key) || key.includes('token') || key.includes('Token')) {
+      return null;
+    }
+    pos = skipJsonWs(lineBuf, keyRes.nextPos, end);
+    if (pos >= end || lineBuf[pos] !== 0x3a) {
+      return null;
+    }
+    pos = skipJsonWs(lineBuf, pos + 1, end);
+
+    if (key === 'type') {
+      const valRes = readPlainAsciiJsonString(lineBuf, pos, end, 64);
+      if (!valRes) {
+        return null;
+      }
+      typeVal = valRes.value;
+      pos = valRes.nextPos;
+    } else if (key === 'role') {
+      const valRes = readPlainAsciiJsonString(lineBuf, pos, end, 32);
+      if (!valRes) {
+        return null;
+      }
+      topRole = valRes.value;
+      pos = valRes.nextPos;
+    } else if (key === 'isSidechain') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isSidechainCamel = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'is_sidechain') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isSidechainSnake = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'isApiErrorMessage') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isApiErrorCamel = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'is_api_error_message') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isApiErrorSnake = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'isMeta') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isMetaCamel = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'is_meta') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isMetaSnake = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'isCompactSummary') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isCompactSummaryCamel = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'is_compact_summary') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isCompactSummarySnake = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'isVisibleInTranscriptOnly') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isVisibleOnlyCamel = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'is_visible_in_transcript_only') {
+      const bRes = readJsonBoolean(lineBuf, pos, end);
+      if (!bRes) return null;
+      isVisibleOnlySnake = bRes.value;
+      pos = bRes.nextPos;
+    } else if (key === 'message' && pos < end && lineBuf[pos] === 0x7b) {
+      const msgRes = inspectMessageObjectForFastPath(lineBuf, pos, end);
+      if (!msgRes) {
+        return null;
+      }
+      msgRole = msgRes.msgRole;
+      pos = msgRes.nextPos;
+    } else {
+      const next = skipJsonValue(lineBuf, pos, end);
+      if (next === -1) {
+        return null;
+      }
+      pos = next;
+    }
+
+    pos = skipJsonWs(lineBuf, pos, end);
+    if (pos >= end) {
+      return null;
+    }
+    const sep = lineBuf[pos]!;
+    if (sep === 0x7d) {
+      pos = skipJsonWs(lineBuf, pos + 1, end);
+      if (pos !== end) {
+        return null;
+      }
+      break;
+    }
+    if (sep === 0x2c) {
+      pos = skipJsonWs(lineBuf, pos + 1, end);
+      if (pos >= end || lineBuf[pos] !== 0x22) {
+        return null;
+      }
+      continue;
+    }
+    return null;
+  }
+
+  if (isApiErrorCamel || isApiErrorSnake) {
+    return 'skip';
+  }
+  const rawType = (typeVal?.trim() ?? '').toUpperCase();
+  if (FAST_PATH_BAIL_TYPES.has(rawType) || rawType.includes('COMPACT')) {
+    return null;
+  }
+  const effectiveRole = (topRole?.trim() || msgRole?.trim() || '').toLowerCase();
+  if (!isUserTurnRecord(rawType, effectiveRole)) {
+    return 'skip';
+  }
+  const isSidechain = isSidechainCamel || isSidechainSnake;
+  const isSyntheticMeta =
+    isMetaCamel ||
+    isMetaSnake ||
+    isCompactSummaryCamel ||
+    isCompactSummarySnake ||
+    isVisibleOnlyCamel ||
+    isVisibleOnlySnake;
+  return !isSidechain && !isSyntheticMeta ? 'user-turn' : 'skip';
+}
+
 function serializeKeyedUsage(usage: ExtractedUsage): SerializedKeyedUsage {
   return {
     ...(usage.inputTokens !== undefined ? { i: usage.inputTokens } : {}),
     ...(usage.outputTokens !== undefined ? { o: usage.outputTokens } : {}),
     ...(usage.cacheReadTokens !== undefined ? { cr: usage.cacheReadTokens } : {}),
     ...(usage.cacheWriteTokens !== undefined ? { cw: usage.cacheWriteTokens } : {}),
+    ...(usage.contextTokens !== undefined ? { ctx: usage.contextTokens } : {}),
     ...(usage.inclusive ? { inc: true } : {}),
     ...(usage.cacheTtlHintSeconds !== undefined ? { ttl: usage.cacheTtlHintSeconds } : {}),
   };
@@ -643,6 +1248,7 @@ function deserializeKeyedUsage(key: string, raw: unknown): ExtractedUsage | null
   const outputTokens = asNonNegNumber(raw.o);
   const cacheReadTokens = asNonNegNumber(raw.cr);
   const cacheWriteTokens = asNonNegNumber(raw.cw);
+  const contextTokens = asNonNegNumber(raw.ctx);
   const inclusive = raw.inc === true;
   const cacheTtlHintSeconds = asNonNegNumber(raw.ttl);
   return {
@@ -651,6 +1257,7 @@ function deserializeKeyedUsage(key: string, raw: unknown): ExtractedUsage | null
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(inclusive ? { inclusive: true } : {}),
     ...(cacheTtlHintSeconds !== undefined ? { cacheTtlHintSeconds } : {}),
   };
@@ -695,6 +1302,12 @@ function createEmptyFullSessionAccumulator(): FullSessionScanAccumulator {
     mainSumCacheWrite: 0,
     mainRecordCount: 0,
     mainInclusiveCount: 0,
+    turnCount: 0,
+    compactionAuto: 0,
+    compactionManual: 0,
+    compactionUnknown: 0,
+    compactionReclaimedTokens: 0,
+    prevContextTokens: 0,
     recentAllKeys: new Map<string, ExtractedUsage>(),
     recentMainKeys: new Map<string, ExtractedUsage>(),
   };
@@ -797,13 +1410,157 @@ function applyMainUsageToAccumulator(
   return merged;
 }
 
+function asNonNegInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined;
+}
+
+function isUserTurnRecord(rawType: string, msgRole: string): boolean {
+  return (
+    rawType === 'USER_INPUT' ||
+    rawType === 'USER' ||
+    (!rawType && msgRole === 'user') ||
+    (rawType === 'MESSAGE' && msgRole === 'user')
+  );
+}
+
+function isMicrocompactName(value: string): boolean {
+  const lower = value.toLowerCase();
+  return (
+    lower.includes('microcompact') ||
+    lower.includes('micro_compact') ||
+    lower.includes('micro-compact')
+  );
+}
+
+function detectExplicitCompaction(
+  record: Record<string, unknown>,
+  rawType: string,
+  rawSubtype: string,
+  isSidechain: boolean,
+): { isExplicit: boolean; compactMeta?: Record<string, unknown> } {
+  if (isSidechain) {
+    return { isExplicit: false };
+  }
+  if (isMicrocompactName(rawType) || isMicrocompactName(rawSubtype)) {
+    return { isExplicit: false };
+  }
+  const payload = isRecord(record.payload) ? record.payload : undefined;
+  const payloadType = (asString(payload?.type) ?? '').toLowerCase();
+  if (payloadType && isMicrocompactName(payloadType)) {
+    return { isExplicit: false };
+  }
+
+  const compactMeta =
+    (isRecord(record.compactMetadata) ? record.compactMetadata : undefined) ??
+    (isRecord(record.compact_metadata) ? record.compact_metadata : undefined) ??
+    (payload && isRecord(payload.compactMetadata) ? payload.compactMetadata : undefined) ??
+    (payload && isRecord(payload.compact_metadata) ? payload.compact_metadata : undefined);
+
+  const isCodexCompacted =
+    rawType === 'COMPACTED' || (rawType === 'EVENT_MSG' && payloadType === 'context_compacted');
+
+  const isExplicit =
+    rawType === 'CHECKPOINT' ||
+    isCodexCompacted ||
+    rawSubtype === 'compact_boundary' ||
+    rawType.includes('COMPACT') ||
+    rawSubtype.includes('compact') ||
+    (rawType === 'SYSTEM' && compactMeta !== undefined);
+
+  if (!isExplicit) {
+    return { isExplicit: false };
+  }
+  return {
+    isExplicit: true,
+    compactMeta: compactMeta ?? (isCodexCompacted ? payload : undefined),
+  };
+}
+
+function applyExplicitCompactionToState(
+  state: SessionTurnCompactionState,
+  record: Record<string, unknown>,
+  compactMeta: Record<string, unknown> | undefined,
+): void {
+  const compaction = extractCompactionMetadata(record, compactMeta);
+  if (compaction.trigger === 'auto') {
+    state.compactionAuto += 1;
+  } else if (compaction.trigger === 'manual') {
+    state.compactionManual += 1;
+  } else {
+    state.compactionUnknown += 1;
+  }
+  state.compactionReclaimedTokens += compaction.reclaimedTokens;
+  state.prevContextTokens = 0;
+  // Always update `latestContextTokens` on explicit compaction (clearing it to `undefined`
+  // when `postTokens` is omitted) so stale pre-compaction context never persists.
+  state.latestContextTokens = compaction.postTokens;
+  state.latestContextFromCompaction = true;
+}
+
+function isTinyContextGlitch(stepContext: number, baselineContext: number): boolean {
+  if (baselineContext < MIN_COMPACTION_BASELINE_TOKENS) {
+    return false;
+  }
+  const glitchThreshold = Math.min(baselineContext * GLITCH_MIN_RETAIN_RATIO, GLITCH_MAX_TOKENS);
+  return stepContext < glitchThreshold;
+}
+
+function applyMainStepContextToState(
+  state: SessionTurnCompactionState,
+  mergedMainUsage: ExtractedUsage,
+  harnessId: string,
+  isExplicitCompaction: boolean,
+): void {
+  // Explicit compaction records (e.g. AGY `CHECKPOINT`) carry pre-compaction summarizer usage.
+  // Their tokens still count toward cumulative session totals, but MUST NOT overwrite the cleared
+  // post-compaction `latestContextTokens` or re-arm `prevContextTokens`.
+  if (isExplicitCompaction) {
+    return;
+  }
+  const mainStepContext = computeUsageStepContextTokens(mergedMainUsage, harnessId);
+  if (mainStepContext <= 0) {
+    return;
+  }
+  const baselineContext =
+    state.prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
+      ? state.prevContextTokens
+      : state.latestContextTokens !== undefined &&
+          state.latestContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
+        ? state.latestContextTokens
+        : 0;
+  if (isTinyContextGlitch(mainStepContext, baselineContext)) {
+    return;
+  }
+  state.latestContextTokens = mainStepContext;
+  state.latestContextFromCompaction = false;
+
+  // Context-drop compaction heuristic: >40% drop, ignoring tiny side-call glitches
+  if (state.prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS) {
+    const retainRatio = mainStepContext / state.prevContextTokens;
+    if (retainRatio < 1 - COMPACTION_DROP_RATIO) {
+      state.compactionUnknown += 1;
+    }
+  }
+  state.prevContextTokens = mainStepContext;
+}
+
 function processFullSessionLine(
   lineBuf: Buffer,
   state: FullSessionScanAccumulator,
   harnessId: string,
 ): void {
-  if (lineBuf.length < 2 || !lineMayContainUsage(lineBuf)) {
+  if (lineBuf.length < 2 || !lineMayContainRelevantRecord(lineBuf)) {
     return;
+  }
+  if (lineBuf.length >= LARGE_LINE_FAST_PATH_BYTES) {
+    const fast = tryFastClassifyLargeLine(lineBuf);
+    if (fast === 'skip') {
+      return;
+    }
+    if (fast === 'user-turn') {
+      state.turnCount += 1;
+      return;
+    }
   }
   const trimmed = lineBuf.toString('utf8').trim();
   if (!trimmed || trimmed[0] !== '{') {
@@ -821,21 +1578,25 @@ function processFullSessionLine(
   const rawType = (asString(parsed.type) ?? '').toUpperCase();
   const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
   const isSidechain = isSidechainRecord(parsed);
+  const msgRole = extractMessageRole(parsed);
+  const isUserRecord = isUserTurnRecord(rawType, msgRole);
+  const isSyntheticMetaUser = isUserRecord && isSyntheticMetaUserRecord(parsed);
+
   if (!isSidechain) {
     applyTranscriptTitleRecord(parsed, rawType, state);
   }
-  const compactMeta =
-    (isRecord(parsed.compactMetadata) ? parsed.compactMetadata : undefined) ??
-    (isRecord(parsed.compact_metadata) ? parsed.compact_metadata : undefined);
-  const isExplicitCompaction =
-    !isSidechain &&
-    (rawSubtype === 'compact_boundary' ||
-      rawType.includes('COMPACT') ||
-      rawSubtype.includes('compact') ||
-      (rawType === 'SYSTEM' && compactMeta !== undefined));
+  if (isUserRecord && !isSidechain && !isSyntheticMetaUser) {
+    state.turnCount += 1;
+  }
+
+  const { isExplicit: isExplicitCompaction, compactMeta } = detectExplicitCompaction(
+    parsed,
+    rawType,
+    rawSubtype,
+    isSidechain,
+  );
   if (isExplicitCompaction) {
-    const compaction = extractCompactionMetadata(parsed, compactMeta);
-    state.latestContextTokens = compaction.postTokens;
+    applyExplicitCompactionToState(state, parsed, compactMeta);
   }
 
   const usage = extractUsage(parsed);
@@ -854,36 +1615,17 @@ function processFullSessionLine(
   if (!isSidechain) {
     const merged = applyMainUsageToAccumulator(state, usage, harnessId);
     if (!isSummaryRecord) {
-      const stepContext = computeUsageStepInputTokens(merged, harnessId);
-      if (stepContext > 0) {
-        const prevCtx = state.latestContextTokens;
-        const isTinyGlitch =
-          !isExplicitCompaction &&
-          prevCtx !== undefined &&
-          prevCtx >= MIN_COMPACTION_BASELINE_TOKENS &&
-          stepContext / prevCtx < GLITCH_MIN_RETAIN_RATIO;
-        if (!isTinyGlitch) {
-          state.latestContextTokens = stepContext;
-        }
-      }
+      applyMainStepContextToState(state, merged, harnessId, isExplicitCompaction);
     }
     const ts = extractTimestampMs(parsed);
     if (
       ts !== undefined &&
-      ((merged.cacheReadTokens ?? 0) > 0 || (merged.cacheWriteTokens ?? 0) > 0)
+      !isUserRecord &&
+      !isExplicitCompaction &&
+      ((merged.cacheReadTokens ?? 0) > 0 || (merged.cacheWriteTokens ?? 0) > 0) &&
+      (state.lastCacheAnchorMs === undefined || ts > state.lastCacheAnchorMs)
     ) {
-      const msgRole = extractMessageRole(parsed);
-      const isUserRecord =
-        rawType === 'USER_INPUT' ||
-        rawType === 'USER' ||
-        (!rawType && msgRole === 'user') ||
-        (rawType === 'MESSAGE' && msgRole === 'user');
-      if (
-        !isUserRecord &&
-        (state.lastCacheAnchorMs === undefined || ts > state.lastCacheAnchorMs)
-      ) {
-        state.lastCacheAnchorMs = ts;
-      }
+      state.lastCacheAnchorMs = ts;
     }
   }
 }
@@ -909,11 +1651,11 @@ async function hashFileSlice(
 }
 
 /**
- * Attempt to resume an incremental v4 full-session transcript scan from the on-disk cache.
+ * Attempt to resume an incremental v5 full-session transcript scan from the on-disk cache.
  *
- * Validates cache schema version (`4`), `harnessId`, integer byte bounds (`0 < offset <= stat.size`),
- * file inode (`ino`), same-size `mtimeMs` stability (`<= 0.5ms`), accumulator/dedup-map integrity,
- * and 3-region SHA-256 content hashes (`head`, `mid`, and `end` slices within `[0, offset)`).
+ * Validates cache schema version (`5`), `harnessId`, integer byte bounds (`0 < offset <= stat.size`),
+ * file inode (`ino`), same-size `mtimeMs` stability (`<= 0.5ms`), accumulator/turn/compaction/dedup-map
+ * integrity, and 3-region SHA-256 content hashes (`head`, `mid`, and `end` slices within `[0, offset)`).
  * Returns `null` on any mismatch so truncated, rotated, or rewritten transcripts trigger a full rescan.
  */
 async function tryResumeFullSessionCache(
@@ -929,7 +1671,7 @@ async function tryResumeFullSessionCache(
     SESSION_SCAN_CACHE_TTL_MS,
     cacheOpts,
   );
-  if (!cached || typeof cached !== 'object' || cached.version !== 4) {
+  if (!cached || typeof cached !== 'object' || cached.version !== 5) {
     return null;
   }
   if (
@@ -979,6 +1721,12 @@ async function tryResumeFullSessionCache(
   const mainSumCacheWrite = asNonNegNumber(cached.mainSumCacheWrite);
   const mainRecordCount = asNonNegNumber(cached.mainRecordCount);
   const mainInclusiveCount = asNonNegNumber(cached.mainInclusiveCount);
+  const turnCount = asNonNegInt(cached.turnCount);
+  const compactionAuto = asNonNegInt(cached.compactionAuto);
+  const compactionManual = asNonNegInt(cached.compactionManual);
+  const compactionUnknown = asNonNegInt(cached.compactionUnknown);
+  const compactionReclaimedTokens = asNonNegInt(cached.compactionReclaimedTokens);
+  const prevContextTokens = asNonNegNumber(cached.prevContextTokens);
   if (
     sumInput === undefined ||
     sumOutput === undefined ||
@@ -988,6 +1736,12 @@ async function tryResumeFullSessionCache(
     mainSumCacheWrite === undefined ||
     mainRecordCount === undefined ||
     mainInclusiveCount === undefined ||
+    turnCount === undefined ||
+    compactionAuto === undefined ||
+    compactionManual === undefined ||
+    compactionUnknown === undefined ||
+    compactionReclaimedTokens === undefined ||
+    prevContextTokens === undefined ||
     typeof cached.sawUsage !== 'boolean' ||
     typeof cached.sawPerStepUsage !== 'boolean' ||
     typeof cached.sawMainCacheTokens !== 'boolean'
@@ -1028,6 +1782,12 @@ async function tryResumeFullSessionCache(
       mainSumCacheWrite,
       mainRecordCount,
       mainInclusiveCount,
+      turnCount,
+      compactionAuto,
+      compactionManual,
+      compactionUnknown,
+      compactionReclaimedTokens,
+      prevContextTokens,
       ...(asNonNegNumber(cached.observedCacheTtlSeconds) !== undefined
         ? { observedCacheTtlSeconds: asNonNegNumber(cached.observedCacheTtlSeconds) }
         : {}),
@@ -1055,20 +1815,25 @@ async function tryResumeFullSessionCache(
 
 /**
  * Incrementally scan a large transcript JSONL file (from byte 0 or verified cached byte offset)
- * in bounded 256 KiB chunks to compute exact full-session cache totals and ephemeral TTL hints
- * without hurting render latency on repeated statusline refreshes.
+ * in bounded 256 KiB chunks to compute exact full-session cache totals, ephemeral TTL hints,
+ * user turn counts, and compaction counts without hurting render latency on repeated refreshes.
+ * On incremental cache hits, bounds only the unscanned delta (`stat.size - startOffset`) against
+ * `maxScanBytes` so long sessions growing past the cold cap continue tracking seamlessly.
  */
 async function scanFullSessionCache(
   handle: fs.FileHandle,
   resolvedPath: string,
   stat: fsSync.Stats,
   harnessId: string,
-  options: { cacheDir?: string; now: number },
+  options: { cacheDir?: string; now: number; maxScanBytes: number },
 ): Promise<FullSessionScanAccumulator | null> {
   try {
     const resumed = await tryResumeFullSessionCache(handle, resolvedPath, stat, harnessId, options);
     const state = resumed ? resumed.state : createEmptyFullSessionAccumulator();
     const scanStartOffset = resumed ? resumed.offset : 0;
+    if (stat.size - scanStartOffset > options.maxScanBytes) {
+      return null;
+    }
     let lastCompleteOffset = scanStartOffset;
     const carryParts: Buffer[] = [];
 
@@ -1122,7 +1887,7 @@ async function scanFullSessionCache(
       ]);
       if (headHash && midHash && endHash) {
         const entry: FullSessionScanCacheEntry = {
-          version: 4,
+          version: 5,
           harnessId,
           ...(stat.ino > 0 ? { ino: stat.ino } : {}),
           ...(Number.isFinite(stat.mtimeMs) ? { mtimeMs: stat.mtimeMs } : {}),
@@ -1145,6 +1910,12 @@ async function scanFullSessionCache(
           mainSumCacheWrite: state.mainSumCacheWrite,
           mainRecordCount: state.mainRecordCount,
           mainInclusiveCount: state.mainInclusiveCount,
+          turnCount: state.turnCount,
+          compactionAuto: state.compactionAuto,
+          compactionManual: state.compactionManual,
+          compactionUnknown: state.compactionUnknown,
+          compactionReclaimedTokens: state.compactionReclaimedTokens,
+          prevContextTokens: state.prevContextTokens,
           ...(state.observedCacheTtlSeconds !== undefined
             ? { observedCacheTtlSeconds: state.observedCacheTtlSeconds }
             : {}),
@@ -1292,12 +2063,13 @@ async function scanSubagentUsage(
     try {
       handle = await fs.open(filePath, 'r');
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size <= 0 || stat.size > options.maxBytes) {
+      if (!stat.isFile() || stat.size <= 0) {
         continue;
       }
       const totals = await scanFullSessionCache(handle, filePath, stat, harnessId, {
         cacheDir: options.cacheDir,
         now: options.now,
+        maxScanBytes: options.maxBytes,
       });
       if (totals?.sawUsage) {
         sawUsage = true;
@@ -1482,7 +2254,13 @@ function extractCompactionMetadata(
     nonNegIntOrUndefined(record.post_tokens);
 
   const reclaimedTokens =
-    preTokens !== undefined && postTokens !== undefined ? Math.max(0, preTokens - postTokens) : 0;
+    preTokens !== undefined && postTokens !== undefined
+      ? Math.max(0, preTokens - postTokens)
+      : (nonNegIntOrUndefined(compactMeta?.cumulativeDroppedTokens) ??
+        nonNegIntOrUndefined(compactMeta?.cumulative_dropped_tokens) ??
+        nonNegIntOrUndefined(record.cumulativeDroppedTokens) ??
+        nonNegIntOrUndefined(record.cumulative_dropped_tokens) ??
+        0);
 
   return {
     trigger,
@@ -1596,10 +2374,10 @@ function needsTranscriptEnrichment(
  * missing payload fields or active widgets.
  *
  * Short-circuits via `needsTranscriptEnrichment`, reads a bounded head peek and tail slice
- * (plus an incremental v4-cached full-session scan when exact session cache totals or TTL
- * anchors are requested), and fills missing session duration, exact context tokens, turn and
- * compaction counts, token throughput (full-session or rolling window), and prompt cache
- * totals without clobbering authoritative native host values. Never throws.
+ * (plus an incremental v5-cached full-session scan when session cache totals, TTL anchors,
+ * titles, turn counts, or compaction counts are requested), and fills missing session duration,
+ * exact context tokens, turn and compaction counts, token throughput (full-session or rolling
+ * window), and prompt cache totals without clobbering authoritative native host values. Never throws.
  */
 export async function enrichTranscript(
   status: NormalizedStatusContext,
@@ -1687,14 +2465,15 @@ export async function enrichTranscript(
     let sawUsage = false;
     let sawPerStepUsage = false;
     let sawMainCacheTokens = false;
-    let latestContextTokens: number | undefined;
-    let latestContextFromCompaction = false;
-    let turnCount = 0;
-    let compactionAuto = 0;
-    let compactionManual = 0;
-    let compactionUnknown = 0;
-    let compactionReclaimedTokens = 0;
-    let prevContextTokens = 0;
+    const sessionMetrics: SessionTurnCompactionState = {
+      turnCount: 0,
+      compactionAuto: 0,
+      compactionManual: 0,
+      compactionUnknown: 0,
+      compactionReclaimedTokens: 0,
+      prevContextTokens: 0,
+      latestContextFromCompaction: false,
+    };
 
     let lastCacheAnchorMs: number | undefined;
     let observedCacheTtlSeconds: number | undefined;
@@ -1743,11 +2522,7 @@ export async function enrichTranscript(
         applyTranscriptTitleRecord(parsed, rawType, tailTitles);
       }
 
-      const isUserRecord =
-        rawType === 'USER_INPUT' ||
-        rawType === 'USER' ||
-        (!rawType && msgRole === 'user') ||
-        (rawType === 'MESSAGE' && msgRole === 'user');
+      const isUserRecord = isUserTurnRecord(rawType, msgRole);
       const isAssistantRecord =
         rawType === 'ASSISTANT' ||
         rawType === 'PLANNER_RESPONSE' ||
@@ -1766,35 +2541,19 @@ export async function enrichTranscript(
         }
       }
 
-      if (isUserRecord && !isSidechain && !isSyntheticMetaUser) {
-        turnCount += 1;
+      if (isUserRecord && !isSidechain && !isApiError && !isSyntheticMetaUser) {
+        sessionMetrics.turnCount += 1;
       }
 
-      const compactMeta =
-        (isRecord(parsed.compactMetadata) ? parsed.compactMetadata : undefined) ??
-        (isRecord(parsed.compact_metadata) ? parsed.compact_metadata : undefined);
-      const isExplicitCompaction =
-        !isSidechain &&
-        (rawSubtype === 'compact_boundary' ||
-          rawType.includes('COMPACT') ||
-          rawSubtype.includes('compact') ||
-          (rawType === 'SYSTEM' && compactMeta !== undefined));
+      const { isExplicit: isExplicitCompaction, compactMeta } = detectExplicitCompaction(
+        parsed,
+        rawType,
+        rawSubtype,
+        isSidechain || isApiError,
+      );
 
       if (isExplicitCompaction) {
-        const compaction = extractCompactionMetadata(parsed, compactMeta);
-        if (compaction.trigger === 'auto') {
-          compactionAuto += 1;
-        } else if (compaction.trigger === 'manual') {
-          compactionManual += 1;
-        } else {
-          compactionUnknown += 1;
-        }
-        compactionReclaimedTokens += compaction.reclaimedTokens;
-        prevContextTokens = 0;
-        // Always update `latestContextTokens` on explicit compaction (clearing it to `undefined`
-        // when `postTokens` is omitted) so stale pre-compaction context never persists.
-        latestContextTokens = compaction.postTokens;
-        latestContextFromCompaction = true;
+        applyExplicitCompactionToState(sessionMetrics, parsed, compactMeta);
       }
 
       const rawUsage = extractUsage(parsed);
@@ -1895,36 +2654,12 @@ export async function enrichTranscript(
           !isTerminalSummaryRecordType(rawType) &&
           mergedMainUsage
         ) {
-          const mainStepContext = computeUsageStepInputTokens(mergedMainUsage, status.harness.id);
-          if (mainStepContext > 0) {
-            const baselineContext =
-              prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
-                ? prevContextTokens
-                : latestContextTokens !== undefined &&
-                    latestContextTokens >= MIN_COMPACTION_BASELINE_TOKENS
-                  ? latestContextTokens
-                  : 0;
-            const isTinyGlitch =
-              !isExplicitCompaction &&
-              baselineContext >= MIN_COMPACTION_BASELINE_TOKENS &&
-              mainStepContext / baselineContext < GLITCH_MIN_RETAIN_RATIO;
-
-            if (!isTinyGlitch) {
-              latestContextTokens = mainStepContext;
-              latestContextFromCompaction = false;
-
-              // Context-drop compaction heuristic: >40% drop, ignoring <1% glitch/sub-call
-              if (!isExplicitCompaction) {
-                if (prevContextTokens >= MIN_COMPACTION_BASELINE_TOKENS) {
-                  const retainRatio = mainStepContext / prevContextTokens;
-                  if (retainRatio < 1 - COMPACTION_DROP_RATIO) {
-                    compactionUnknown += 1;
-                  }
-                }
-                prevContextTokens = mainStepContext;
-              }
-            }
-          }
+          applyMainStepContextToState(
+            sessionMetrics,
+            mergedMainUsage,
+            status.harness.id,
+            isExplicitCompaction,
+          );
         }
       }
 
@@ -2130,33 +2865,48 @@ export async function enrichTranscript(
         : undefined;
     const wantClaudeApiSpeed = Boolean(options?.needSpeed) && claudeApiDurationMs !== undefined;
 
-    const maxGlitchTokens = Math.max(
-      MIN_COMPACTION_BASELINE_TOKENS,
-      Math.round((status.contextWindow?.maxTokens ?? 0) * GLITCH_MIN_RETAIN_RATIO),
-    );
+    const maxGlitchTokens =
+      status.contextWindow?.maxTokens !== undefined && status.contextWindow.maxTokens > 0
+        ? Math.min(
+            GLITCH_MAX_TOKENS,
+            Math.max(
+              MIN_COMPACTION_BASELINE_TOKENS,
+              Math.round(status.contextWindow.maxTokens * GLITCH_MIN_RETAIN_RATIO),
+            ),
+          )
+        : GLITCH_MAX_TOKENS;
     const wantFullSessionContext =
       !hasExactContextTokens(status) &&
-      !latestContextFromCompaction &&
-      (latestContextTokens === undefined || latestContextTokens < maxGlitchTokens);
+      !sessionMetrics.latestContextFromCompaction &&
+      (sessionMetrics.latestContextTokens === undefined ||
+        sessionMetrics.latestContextTokens < maxGlitchTokens);
     const wantFullSessionTitle =
       Boolean(options?.needSessionName) &&
       !status.session.name &&
       pickBestTranscriptTitle(tailTitles) === undefined;
+    const wantFullSessionTurns =
+      Boolean(options?.needTurns) && status.session.turnCount === undefined;
+    const wantFullSessionCompactions =
+      Boolean(options?.needCompactions) &&
+      (status.session.compactionCount === undefined ||
+        status.session.compactionDetails === undefined);
 
     let fullTitles: ExtractedSessionTitles | undefined;
 
     if (
       tailOffset > 0 &&
-      stat.size <= maxSessionScanBytes &&
       (wantFullSessionCache ||
         wantFullSessionTtl ||
         wantFullSessionContext ||
         wantClaudeApiSpeed ||
-        wantFullSessionTitle)
+        wantFullSessionTitle ||
+        wantFullSessionTurns ||
+        wantFullSessionCompactions)
     ) {
       const fullTotals = await scanFullSessionCache(handle, resolvedPath, stat, status.harness.id, {
         cacheDir: options?.cacheDir,
         now: explicitNow ?? Date.now(),
+        maxScanBytes: maxSessionScanBytes,
       });
       if (fullTotals) {
         isFullSessionCacheScan = true;
@@ -2169,6 +2919,11 @@ export async function enrichTranscript(
         mainSumCacheWrite = fullTotals.mainSumCacheWrite;
         mainRecordCount = fullTotals.mainRecordCount;
         mainInclusiveCount = fullTotals.mainInclusiveCount;
+        sessionMetrics.turnCount = fullTotals.turnCount;
+        sessionMetrics.compactionAuto = fullTotals.compactionAuto;
+        sessionMetrics.compactionManual = fullTotals.compactionManual;
+        sessionMetrics.compactionUnknown = fullTotals.compactionUnknown;
+        sessionMetrics.compactionReclaimedTokens = fullTotals.compactionReclaimedTokens;
         fullTitles = {
           customTitle: fullTotals.customTitle,
           aiTitle: fullTotals.aiTitle,
@@ -2184,8 +2939,11 @@ export async function enrichTranscript(
         ) {
           lastCacheAnchorMs = fullTotals.lastCacheAnchorMs;
         }
-        if (fullTotals.latestContextTokens !== undefined && !latestContextFromCompaction) {
-          latestContextTokens = fullTotals.latestContextTokens;
+        if (
+          fullTotals.latestContextTokens !== undefined &&
+          !sessionMetrics.latestContextFromCompaction
+        ) {
+          sessionMetrics.latestContextTokens = fullTotals.latestContextTokens;
         }
       }
     }
@@ -2443,17 +3201,17 @@ export async function enrichTranscript(
     }
 
     let nextContextWindow = status.contextWindow;
-    if (latestContextTokens !== undefined && !hasExactContextTokens(status)) {
+    if (sessionMetrics.latestContextTokens !== undefined && !hasExactContextTokens(status)) {
       const existingCw = status.contextWindow;
       const existingMeta = getContextWindowMeta(existingCw);
       const staleZeroPct =
-        latestContextTokens > 0 &&
+        sessionMetrics.latestContextTokens > 0 &&
         existingCw?.usedPercent === 0 &&
         (existingCw.remainingPercent === undefined ||
           existingCw.remainingPercent === 0 ||
           existingCw.remainingPercent === 100);
       const derivedCw = deriveContextWindow({
-        usedTokens: latestContextTokens,
+        usedTokens: sessionMetrics.latestContextTokens,
         maxTokens: existingCw?.maxTokens,
         usedPercent: staleZeroPct ? undefined : existingCw?.usedPercent,
         remainingPercent: staleZeroPct ? undefined : existingCw?.remainingPercent,
@@ -2473,8 +3231,13 @@ export async function enrichTranscript(
       nextContextWindow = derivedCw;
     }
 
-    const totalCompactions = compactionAuto + compactionManual + compactionUnknown;
-    const nextTurnCount = status.session.turnCount ?? (turnCount > 0 ? turnCount : undefined);
+    const totalCompactions =
+      sessionMetrics.compactionAuto +
+      sessionMetrics.compactionManual +
+      sessionMetrics.compactionUnknown;
+    const nextTurnCount =
+      status.session.turnCount ??
+      (sessionMetrics.turnCount > 0 ? sessionMetrics.turnCount : undefined);
     const nextCompactionCount =
       status.session.compactionCount ??
       (totalCompactions > 0 ? totalCompactions : options?.needCompactions ? 0 : undefined);
@@ -2482,10 +3245,10 @@ export async function enrichTranscript(
       status.session.compactionDetails ??
       (totalCompactions > 0 || options?.needCompactions
         ? {
-            auto: compactionAuto,
-            manual: compactionManual,
-            unknown: compactionUnknown,
-            reclaimedTokens: compactionReclaimedTokens,
+            auto: sessionMetrics.compactionAuto,
+            manual: sessionMetrics.compactionManual,
+            unknown: sessionMetrics.compactionUnknown,
+            reclaimedTokens: sessionMetrics.compactionReclaimedTokens,
           }
         : undefined);
 

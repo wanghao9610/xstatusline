@@ -214,29 +214,46 @@ export const turnCountWidget: WidgetDefinition = {
     const hasTurns = typeof rawTurns === 'number' && Number.isFinite(rawTurns) && rawTurns >= 0;
     const hideWhenZero = widgetConfig.hideWhenZero !== false;
 
-    if (!hasTurns && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
+    const details = ctx.status.session.compactionDetails;
+    const rawCompactions = ctx.status.session.compactionCount;
+    const hasCompactions =
+      typeof rawCompactions === 'number' && Number.isFinite(rawCompactions) && rawCompactions >= 0;
+    const detailAuto =
+      details && Number.isFinite(details.auto) && details.auto > 0 ? Math.floor(details.auto) : 0;
+    const detailManual =
+      details && Number.isFinite(details.manual) && details.manual > 0
+        ? Math.floor(details.manual)
+        : 0;
+    const detailUnknown =
+      details && Number.isFinite(details.unknown) && details.unknown > 0
+        ? Math.floor(details.unknown)
+        : 0;
+    const compactions = hasCompactions
+      ? Math.floor(rawCompactions)
+      : detailAuto + detailManual + detailUnknown;
+    const showCompactions = widgetConfig.showCompactions !== false && compactions > 0;
+
+    if (
+      !hasTurns &&
+      !showCompactions &&
+      (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))
+    ) {
       return null;
     }
 
     const turns = hasTurns ? Math.floor(rawTurns) : 0;
-    const isZero = turns <= 0;
+    const isZero = turns <= 0 && !showCompactions;
     if (hideWhenZero && isZero) {
       return null;
     }
 
-    const rawCompactions = ctx.status.session.compactionCount;
-    const compactions =
-      typeof rawCompactions === 'number' && Number.isFinite(rawCompactions) && rawCompactions > 0
-        ? Math.floor(rawCompactions)
-        : 0;
-    const showCompactions = widgetConfig.showCompactions !== false && compactions > 0;
     const raw = isEffectiveRawValue(widgetConfig, ctx);
 
     let text: string;
-    if (raw) {
+    if (showCompactions) {
+      text = raw ? `${turns}t·${compactions}c` : `${turns}t · ${compactions}c`;
+    } else if (raw) {
       text = String(turns);
-    } else if (showCompactions) {
-      text = `${turns}t · ${compactions}c`;
     } else {
       text = `${turns} ${turns === 1 ? 'turn' : 'turns'}`;
     }

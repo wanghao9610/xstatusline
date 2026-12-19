@@ -155,6 +155,7 @@ export interface CodexSessionStateInfo {
   durationMs?: number;
   turnDurationMs?: number;
   turnCount?: number;
+  compactionCount?: number;
 }
 
 export type GitUntrackedMode = 'auto' | 'normal' | 'no';

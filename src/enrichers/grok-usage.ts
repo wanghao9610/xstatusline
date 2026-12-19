@@ -27,6 +27,12 @@ export const GROK_TURNS_CACHE_NAMESPACE = 'grok-turns';
 export const GROK_TURNS_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const GROK_TURNS_CACHE_VERSION = 1;
 const GROK_PROMPT_HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+const GROK_COMPACTIONS_MAX_BYTES = 1024 * 1024;
+const GROK_SESSION_TALLY_MAX_BYTES = 64 * 1024;
+const GROK_MIN_COMPACTION_BASELINE_TOKENS = 1_000;
+const GROK_COMPACTION_DROP_RATIO = 0.4; // >40% context drop
+const GROK_GLITCH_MIN_RETAIN_RATIO = 0.01; // ignore <1% transient/side-call glitches
+const GROK_GLITCH_MAX_TOKENS = 2_000; // cap glitch ceiling so 900k-2M post-compaction turns (e.g. 5k-8k) aren't dismissed as glitches
 const GROK_LOCAL_SLASH_COMMAND_RE = /^\/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/;
 const GROK_CLOCK_HEARTBEAT_MS = 5 * 60 * 1_000;
 const GROK_CLOCK_DRIFT_REWRITE_MS = 500;
@@ -1610,6 +1616,10 @@ export interface GrokTurnsEnrichOptions {
   env?: NodeJS.ProcessEnv;
   cacheDir?: string;
   now?: number;
+  /** Populate `session.turnCount` when undefined (defaults to `true`). */
+  needTurns?: boolean;
+  /** Populate `session.compactionCount` when undefined (defaults to `true`). */
+  needCompactions?: boolean;
 }
 
 interface GrokTurnsCacheEntry {
@@ -1617,6 +1627,98 @@ interface GrokTurnsCacheEntry {
   turnCount: number;
   lastTurnStartedAtMs?: number;
   lastPromptId?: string;
+  lastContextTokens?: number;
+  heuristicCompactionCount?: number;
+}
+
+function isSafeSessionPathSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== '.' &&
+    segment !== '..' &&
+    path.basename(segment) === segment &&
+    !segment.includes('/') &&
+    !segment.includes('\\') &&
+    !segment.includes('\0')
+  );
+}
+
+function countGrokDiskCompactions(
+  sessionId: string,
+  workspaceDirs: string[],
+  grokHomeDir: string,
+): number {
+  if (!isSafeSessionPathSegment(sessionId)) {
+    return 0;
+  }
+
+  let compactionsLineCount = 0;
+  const agentHostSessionDir = path.join(grokHomeDir, 'agent-host', 'sessions', sessionId);
+  try {
+    const compactionsPath = path.join(agentHostSessionDir, 'grok-compactions');
+    const stat = fs.statSync(compactionsPath);
+    if (stat.isFile() && stat.size > 0 && stat.size <= GROK_COMPACTIONS_MAX_BYTES) {
+      const raw = fs.readFileSync(compactionsPath, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.trim().length > 0) {
+          compactionsLineCount += 1;
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable grok-compactions file
+  }
+
+  let tallyCompactions = 0;
+  try {
+    const tallyPath = path.join(agentHostSessionDir, 'grok-session-tally');
+    const stat = fs.statSync(tallyPath);
+    if (stat.isFile() && stat.size > 0 && stat.size <= GROK_SESSION_TALLY_MAX_BYTES) {
+      const raw = fs.readFileSync(tallyPath, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) {
+        const count = asNumber(parsed.compactions);
+        if (count !== undefined && count > 0) {
+          tallyCompactions = Math.floor(count);
+        }
+      }
+    }
+  } catch {
+    // Missing or malformed grok-session-tally file
+  }
+
+  let legacyCheckpointsCount = 0;
+  const seenDirs = new Set<string>();
+  for (const dir of workspaceDirs) {
+    const trimmedDir = dir.trim();
+    if (!trimmedDir) continue;
+    const checkpointsDir = path.join(
+      grokHomeDir,
+      'sessions',
+      encodeURIComponent(trimmedDir),
+      sessionId,
+      'compaction_checkpoints',
+    );
+    if (seenDirs.has(checkpointsDir)) continue;
+    seenDirs.add(checkpointsDir);
+
+    try {
+      const entries = fs.readdirSync(checkpointsDir);
+      let count = 0;
+      for (const entry of entries) {
+        if (entry.length > 0 && !entry.startsWith('.') && !entry.endsWith('.tmp')) {
+          count += 1;
+        }
+      }
+      if (count > legacyCheckpointsCount) {
+        legacyCheckpointsCount = count;
+      }
+    } catch {
+      // Missing or unreadable legacy compaction_checkpoints directory
+    }
+  }
+
+  return Math.max(compactionsLineCount, tallyCompactions, legacyCheckpointsCount);
 }
 
 function countGrokPromptHistoryTurns(
@@ -1683,20 +1785,33 @@ function countGrokPromptHistoryTurns(
 }
 
 /**
- * Enrich Grok's `session.turnCount` when no transcript JSONL file is available.
+ * Enrich Grok's `session.turnCount` and `session.compactionCount` when no transcript JSONL
+ * file is available (e.g. unified / `agent-host` daemon mode).
  *
- * Combines two complementary sources:
+ * Turn count combines:
  * 1. Grok CLI's `$GROK_HOME/sessions/<encodeURIComponent(cwd)>/prompt_history.jsonl`,
  *    which records every user prompt with `session_id` (accurate even on resumed sessions).
  * 2. Stateful per-session tracking of unique `turn.started_at_ms` / `prompt_id` signals
  *    in the local cache so live turns count immediately even before history flushes or when
  *    `prompt_history.jsonl` is absent.
+ *
+ * Compaction count combines:
+ * 1. On-disk Grok unified-mode compaction logs under `$GROK_HOME/agent-host/sessions/<sessionId>/`
+ *    (`grok-compactions` line count and `grok-session-tally.compactions`), plus legacy
+ *    `$GROK_HOME/sessions/<encodeURIComponent(cwd)>/<sessionId>/compaction_checkpoints/`.
+ * 2. Stateful `>40%` context-drop detection on `contextWindow.usedTokens` (from `>= 1000`
+ *    tokens, ignoring `<1%` transient glitches) cached alongside turn state, taking
+ *    `Math.max(diskCompactions, heuristicCompactions)` to avoid double-counting.
  */
 export function enrichGrokTurnCount(
   status: NormalizedStatusContext,
   options?: GrokTurnsEnrichOptions,
 ): NormalizedStatusContext {
-  if (status.harness.id !== 'grok' || status.session.turnCount !== undefined) {
+  const needTurnEnrich = options?.needTurns !== false && status.session.turnCount === undefined;
+  const needCompactionEnrich =
+    options?.needCompactions !== false && status.session.compactionCount === undefined;
+
+  if (status.harness.id !== 'grok' || (!needTurnEnrich && !needCompactionEnrich)) {
     return status;
   }
 
@@ -1716,10 +1831,15 @@ export function enrichGrokTurnCount(
     status.workspace.projectDir ?? '',
     status.workspace.repoRoot ?? '',
   ];
-  const historyCount = countGrokPromptHistoryTurns(sessionId, workspaceDirs, grokHomeDir);
+  const historyCount = needTurnEnrich
+    ? countGrokPromptHistoryTurns(sessionId, workspaceDirs, grokHomeDir)
+    : 0;
+  const diskCompactions = needCompactionEnrich
+    ? countGrokDiskCompactions(sessionId, workspaceDirs, grokHomeDir)
+    : 0;
 
-  const turnStartedAtMs = extractGrokTurnStartedAtMs(status, now);
-  const promptId = status.session.promptId;
+  const turnStartedAtMs = needTurnEnrich ? extractGrokTurnStartedAtMs(status, now) : undefined;
+  const promptId = needTurnEnrich ? status.session.promptId : undefined;
   const cacheOpts = options?.cacheDir ? { cacheDir: options.cacheDir, now } : { now };
 
   try {
@@ -1738,27 +1858,86 @@ export function enrichGrokTurnCount(
         ? rawPrev
         : null;
 
-    const isSameTurn =
-      prev !== null &&
-      ((turnStartedAtMs !== undefined && prev.lastTurnStartedAtMs === turnStartedAtMs) ||
-        (promptId !== undefined && prev.lastPromptId === promptId));
-    const hasTurnSignal = turnStartedAtMs !== undefined || promptId !== undefined;
-    const isNewTurn = hasTurnSignal && !isSameTurn;
+    let finalTurnCount = prev?.turnCount ?? 0;
+    let nextLastTurnStartedAtMs = prev?.lastTurnStartedAtMs;
+    let nextLastPromptId = prev?.lastPromptId;
 
-    const trackedCount = (prev?.turnCount ?? 0) + (isNewTurn ? 1 : 0);
-    const finalCount = Math.max(historyCount, trackedCount);
+    if (needTurnEnrich) {
+      const isSameTurn =
+        prev !== null &&
+        ((turnStartedAtMs !== undefined && prev.lastTurnStartedAtMs === turnStartedAtMs) ||
+          (promptId !== undefined && prev.lastPromptId === promptId));
+      const hasTurnSignal = turnStartedAtMs !== undefined || promptId !== undefined;
+      const isNewTurn = hasTurnSignal && !isSameTurn;
 
-    if (finalCount <= 0) {
-      return status;
+      const trackedCount = (prev?.turnCount ?? 0) + (isNewTurn ? 1 : 0);
+      finalTurnCount = Math.max(historyCount, trackedCount);
+      nextLastTurnStartedAtMs = turnStartedAtMs ?? prev?.lastTurnStartedAtMs;
+      nextLastPromptId = promptId ?? prev?.lastPromptId;
     }
 
-    const nextLastTurnStartedAtMs = turnStartedAtMs ?? prev?.lastTurnStartedAtMs;
-    const nextLastPromptId = promptId ?? prev?.lastPromptId;
+    const prevLastContextTokens =
+      prev &&
+      typeof prev.lastContextTokens === 'number' &&
+      Number.isFinite(prev.lastContextTokens) &&
+      prev.lastContextTokens > 0
+        ? prev.lastContextTokens
+        : undefined;
+    const prevHeuristicCompactions =
+      prev &&
+      typeof prev.heuristicCompactionCount === 'number' &&
+      Number.isFinite(prev.heuristicCompactionCount) &&
+      prev.heuristicCompactionCount >= 0
+        ? Math.floor(prev.heuristicCompactionCount)
+        : 0;
+
+    let nextLastContextTokens = prevLastContextTokens;
+    let nextHeuristicCompactions = prevHeuristicCompactions;
+
+    if (needCompactionEnrich) {
+      const rawUsedTokens = status.contextWindow?.usedTokens;
+      const usedTokens =
+        typeof rawUsedTokens === 'number' && Number.isFinite(rawUsedTokens) && rawUsedTokens > 0
+          ? rawUsedTokens
+          : undefined;
+
+      if (usedTokens !== undefined) {
+        if (
+          prevLastContextTokens !== undefined &&
+          prevLastContextTokens >= GROK_MIN_COMPACTION_BASELINE_TOKENS
+        ) {
+          const glitchThreshold = Math.min(
+            prevLastContextTokens * GROK_GLITCH_MIN_RETAIN_RATIO,
+            GROK_GLITCH_MAX_TOKENS,
+          );
+          const isTinyGlitch = usedTokens < glitchThreshold;
+          if (!isTinyGlitch) {
+            const retainRatio = usedTokens / prevLastContextTokens;
+            if (retainRatio < 1 - GROK_COMPACTION_DROP_RATIO) {
+              nextHeuristicCompactions += 1;
+            }
+            nextLastContextTokens = usedTokens;
+          }
+        } else {
+          nextLastContextTokens = usedTokens;
+        }
+      }
+    }
+
+    const finalCompactions = needCompactionEnrich
+      ? Math.max(diskCompactions, nextHeuristicCompactions)
+      : 0;
+
+    const hasCacheableState =
+      finalTurnCount > 0 || nextLastContextTokens !== undefined || nextHeuristicCompactions > 0;
     const shouldWrite =
-      !prev ||
-      prev.turnCount !== finalCount ||
-      prev.lastTurnStartedAtMs !== nextLastTurnStartedAtMs ||
-      prev.lastPromptId !== nextLastPromptId;
+      hasCacheableState &&
+      (!prev ||
+        prev.turnCount !== finalTurnCount ||
+        prev.lastTurnStartedAtMs !== nextLastTurnStartedAtMs ||
+        prev.lastPromptId !== nextLastPromptId ||
+        prevLastContextTokens !== nextLastContextTokens ||
+        prevHeuristicCompactions !== nextHeuristicCompactions);
 
     if (shouldWrite) {
       writeCache<GrokTurnsCacheEntry>(
@@ -1766,31 +1945,47 @@ export function enrichGrokTurnCount(
         sessionId,
         {
           v: GROK_TURNS_CACHE_VERSION,
-          turnCount: finalCount,
+          turnCount: finalTurnCount,
           ...(nextLastTurnStartedAtMs !== undefined
             ? { lastTurnStartedAtMs: nextLastTurnStartedAtMs }
             : {}),
           ...(nextLastPromptId !== undefined ? { lastPromptId: nextLastPromptId } : {}),
+          ...(nextLastContextTokens !== undefined
+            ? { lastContextTokens: nextLastContextTokens }
+            : {}),
+          ...(nextHeuristicCompactions > 0
+            ? { heuristicCompactionCount: nextHeuristicCompactions }
+            : {}),
         },
         GROK_TURNS_CACHE_TTL_MS,
         cacheOpts,
       );
     }
 
+    const setTurns = needTurnEnrich && finalTurnCount > 0;
+    const setCompactions = needCompactionEnrich && finalCompactions > 0;
+    if (!setTurns && !setCompactions) {
+      return status;
+    }
+
     return {
       ...status,
       session: {
         ...status.session,
-        turnCount: finalCount,
+        ...(setTurns ? { turnCount: finalTurnCount } : {}),
+        ...(setCompactions ? { compactionCount: finalCompactions } : {}),
       },
     };
   } catch {
-    if (historyCount > 0) {
+    const setTurns = needTurnEnrich && historyCount > 0;
+    const setCompactions = needCompactionEnrich && diskCompactions > 0;
+    if (setTurns || setCompactions) {
       return {
         ...status,
         session: {
           ...status.session,
-          turnCount: historyCount,
+          ...(setTurns ? { turnCount: historyCount } : {}),
+          ...(setCompactions ? { compactionCount: diskCompactions } : {}),
         },
       };
     }

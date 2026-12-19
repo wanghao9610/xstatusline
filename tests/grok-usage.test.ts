@@ -12,6 +12,8 @@ import type { WidgetContext } from '../src/core/types.js';
 import {
   GROK_ERROR_RETRY_BACKOFF_S,
   GROK_INFLIGHT_LOCK_TTL_S,
+  GROK_TURNS_CACHE_NAMESPACE,
+  GROK_TURNS_CACHE_TTL_MS,
   GROK_USAGE_CACHE_TTL_S,
   enrichGrokSessionClock,
   enrichGrokSpeed,
@@ -21,6 +23,7 @@ import {
   type GrokCliRunner,
   type GrokUsageCachePayload,
 } from '../src/enrichers/grok-usage.js';
+import { writeCache } from '../src/enrichers/cache.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
 import { rateLimit5hWidget, rateLimitWeeklyWidget } from '../src/widgets/quota.js';
 
@@ -1605,5 +1608,323 @@ describe('Grok turn count enricher (enrichGrokTurnCount)', () => {
     );
     expect(result.status.session.turnCount).toBe(3);
     expect(result.plain).toContain('3 turns');
+  });
+
+  it('detects unified-mode on-disk compactions from grok-compactions, grok-session-tally, and legacy compaction_checkpoints', () => {
+    const grokHomeDir = createTempDir('xsl-grok-compactions-disk-');
+    const cacheDir = createTempDir('xsl-grok-compactions-cache-');
+    const workspaceDir = '/Users/dev/grok-compact-repo';
+
+    // 1. grok-compactions newline-delimited UUIDs wins over stale grok-session-tally (compactions: 0)
+    const sess1Dir = path.join(grokHomeDir, 'agent-host', 'sessions', 'sess-uuid-lines');
+    fs.mkdirSync(sess1Dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sess1Dir, 'grok-compactions'),
+      '11111111-1111-7111-8111-111111111111\n\n22222222-2222-7222-8222-222222222222\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(sess1Dir, 'grok-session-tally'),
+      JSON.stringify({ toolCalls: 42, compactions: 0 }),
+      'utf8',
+    );
+    const r1 = enrichGrokTurnCount(
+      makeGrokStatus({ cwd: workspaceDir, session_id: 'sess-uuid-lines' }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(r1.session.compactionCount).toBe(2);
+
+    // 2. grok-session-tally wins when higher than grok-compactions (or grok-compactions absent)
+    const sess2Dir = path.join(grokHomeDir, 'agent-host', 'sessions', 'sess-tally');
+    fs.mkdirSync(sess2Dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sess2Dir, 'grok-session-tally'),
+      JSON.stringify({ toolCalls: 19, compactions: 3 }),
+      'utf8',
+    );
+    const r2 = enrichGrokTurnCount(
+      makeGrokStatus({ cwd: workspaceDir, session_id: 'sess-tally' }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(r2.session.compactionCount).toBe(3);
+
+    // 3. Legacy ~/.grok/sessions/<encoded-cwd>/<sessionId>/compaction_checkpoints/
+    const legacyDir = path.join(
+      grokHomeDir,
+      'sessions',
+      encodeURIComponent(workspaceDir),
+      'sess-legacy',
+      'compaction_checkpoints',
+    );
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'ckpt-1.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'ckpt-2.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, '.DS_Store'), '', 'utf8');
+    fs.writeFileSync(path.join(legacyDir, 'partial.tmp'), '', 'utf8');
+    const r3 = enrichGrokTurnCount(
+      makeGrokStatus({ cwd: workspaceDir, session_id: 'sess-legacy' }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(r3.session.compactionCount).toBe(2);
+
+    // 4. Path-traversal session ID is safely ignored
+    const unsafe = enrichGrokTurnCount(
+      makeGrokStatus({ cwd: workspaceDir, session_id: '../sess-tally' }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(unsafe.session.compactionCount).toBeUndefined();
+  });
+
+  it('tracks heuristic >40% context-drop compactions with glitch protection, avoids double-counting with disk logs, and preserves v1 turn cache', () => {
+    const grokHomeDir = createTempDir('xsl-grok-compactions-heur-');
+    const cacheDir = createTempDir('xsl-grok-compactions-heur-cache-');
+
+    // Seed an existing v1 grok-turns entry (without compaction fields) to verify in-place upgrade
+    writeCache(
+      GROK_TURNS_CACHE_NAMESPACE,
+      'heur-sess',
+      { v: 1, turnCount: 4, lastTurnStartedAtMs: NOW - 5_000, lastPromptId: 'p4' },
+      GROK_TURNS_CACHE_TTL_MS,
+      { cacheDir, now: NOW },
+    );
+
+    // Poll 1: baseline 100k context tokens -> preserves turnCount: 4, no compaction yet
+    const p1 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 100_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    expect(p1.session.turnCount).toBe(4);
+    expect(p1.session.compactionCount).toBeUndefined();
+
+    // Poll 2: tiny <1% glitch (500 tokens) -> ignored, does not clobber 100k baseline
+    const p2 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 500 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 1_000 },
+    );
+    expect(p2.session.compactionCount).toBeUndefined();
+
+    // Poll 3: zero context_tokens -> ignored, does not clobber 100k baseline
+    const p3 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 0 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 2_000 },
+    );
+    expect(p3.session.compactionCount).toBeUndefined();
+
+    // Poll 4: exact 40% drop (100k -> 60k) is NOT >40%, updates baseline to 60k
+    const p4 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 60_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 3_000 },
+    );
+    expect(p4.session.compactionCount).toBeUndefined();
+
+    // Poll 5: >40% drop (60k -> 20k) -> detects compaction #1
+    const p5 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 20_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 4_000 },
+    );
+    expect(p5.session.compactionCount).toBe(1);
+
+    // Poll 6: refresh_interval replay at 20k -> stays 1 (no double-count)
+    const p6 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        trigger: 'refresh_interval',
+        context_window: { context_window_size: 500_000, context_tokens: 20_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 5_000 },
+    );
+    expect(p6.session.compactionCount).toBe(1);
+
+    // Poll 7: disk grok-compactions also records that same 1 compaction -> Math.max(1, 1) = 1
+    const diskDir = path.join(grokHomeDir, 'agent-host', 'sessions', 'heur-sess');
+    fs.mkdirSync(diskDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(diskDir, 'grok-compactions'),
+      'aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa\n',
+      'utf8',
+    );
+    const p7 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 90_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 6_000 },
+    );
+    expect(p7.session.compactionCount).toBe(1);
+
+    // Poll 8: second >40% drop (90k -> 25k) even before disk catches up -> Math.max(1, 2) = 2
+    const p8 = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'heur-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 25_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 7_000 },
+    );
+    expect(p8.session.compactionCount).toBe(2);
+
+    // Sub-1000 baseline drop (800 -> 200) never triggers compaction
+    enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'small-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 800 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    const smallDrop = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'small-sess',
+        context_window: { context_window_size: 500_000, context_tokens: 200 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 1_000 },
+    );
+    expect(smallDrop.session.compactionCount).toBeUndefined();
+
+    // 900k-2M context window: 900k -> 500 is ignored as a tiny glitch (< 2k cap),
+    // while genuine post-compaction 900k -> 6k (< 1% ratio but >= 2k cap) counts as 1 compaction
+    enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'large-ctx-sess',
+        context_window: { context_window_size: 2_000_000, context_tokens: 900_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW },
+    );
+    const largeGlitch = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'large-ctx-sess',
+        context_window: { context_window_size: 2_000_000, context_tokens: 500 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 1_000 },
+    );
+    expect(largeGlitch.session.compactionCount).toBeUndefined();
+    const largeCompact = enrichGrokTurnCount(
+      makeGrokStatus({
+        session_id: 'large-ctx-sess',
+        context_window: { context_window_size: 2_000_000, context_tokens: 6_000 },
+      }),
+      { grokHomeDir, cacheDir, now: NOW + 2_000 },
+    );
+    expect(largeCompact.session.compactionCount).toBe(1);
+
+    // Preserves pre-populated turnCount while still enriching compactionCount, and vice versa
+    const prefilledTurns = makeGrokStatus({ session_id: 'heur-sess' });
+    prefilledTurns.session.turnCount = 12;
+    const enrichedCompOnly = enrichGrokTurnCount(prefilledTurns, {
+      grokHomeDir,
+      cacheDir,
+      now: NOW + 8_000,
+    });
+    expect(enrichedCompOnly.session.turnCount).toBe(12);
+    expect(enrichedCompOnly.session.compactionCount).toBe(2);
+
+    const prefilledComp = makeGrokStatus({ session_id: 'heur-sess' });
+    prefilledComp.session.compactionCount = 9;
+    const enrichedTurnsOnly = enrichGrokTurnCount(prefilledComp, {
+      grokHomeDir,
+      cacheDir,
+      now: NOW + 9_000,
+    });
+    expect(enrichedTurnsOnly.session.turnCount).toBe(4);
+    expect(enrichedTurnsOnly.session.compactionCount).toBe(9);
+  });
+
+  it('wires Grok compactions into runPipeline for both turn-count and standalone compaction-count widgets', async () => {
+    const grokHomeDir = createTempDir('xsl-grok-comp-pipe-');
+    const cacheDir = createTempDir('xsl-grok-comp-pipe-cache-');
+    const workspaceDir = '/Users/dev/grok-comp-pipe';
+    const sessionId = 'pipe-comp-sess';
+
+    // Write 3 prompts + 2 on-disk compactions (no transcript_path)
+    const promptDir = path.join(grokHomeDir, 'sessions', encodeURIComponent(workspaceDir));
+    fs.mkdirSync(promptDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(promptDir, 'prompt_history.jsonl'),
+      [
+        JSON.stringify({ session_id: sessionId, prompt: 't1', is_bash: false }),
+        JSON.stringify({ session_id: sessionId, prompt: 't2', is_bash: false }),
+        JSON.stringify({ session_id: sessionId, prompt: 't3', is_bash: false }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const agentHostDir = path.join(grokHomeDir, 'agent-host', 'sessions', sessionId);
+    fs.mkdirSync(agentHostDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentHostDir, 'grok-compactions'),
+      '00000001-0000-7000-8000-000000000001\n00000002-0000-7000-8000-000000000002\n',
+      'utf8',
+    );
+
+    const payload = JSON.stringify({
+      schema_version: 1,
+      version: '2.0.21',
+      cwd: workspaceDir,
+      session_id: sessionId,
+      trigger: 'state',
+      model: { id: 'grok-4.7', display_name: 'Grok 4.7' },
+      context_window: { context_window_size: 500_000, context_tokens: 45_000 },
+    });
+    const env = { ...process.env, GROK_HOME: grokHomeDir, XSTATUSLINE_NO_NETWORK: '1' };
+
+    // 1. turn-count renders turns + compactions ("3t · 2c")
+    const turnCfg = createDefaultConfig();
+    turnCfg.lines = [[{ id: 'turns', type: 'turn-count' }]];
+    const turnRes = await runPipeline(payload, { config: turnCfg, cacheDir, now: NOW, env });
+    expect(turnRes.status.session.turnCount).toBe(3);
+    expect(turnRes.status.session.compactionCount).toBe(2);
+    expect(turnRes.plain).toContain('3t · 2c');
+
+    // 2. compaction-count ALONE invokes Grok compaction enrichment without needing turn-count
+    const compOnlyCfg = createDefaultConfig();
+    compOnlyCfg.lines = [[{ id: 'cc', type: 'compaction-count' }]];
+    const compRes = await runPipeline(payload, {
+      config: compOnlyCfg,
+      cacheDir: createTempDir('xsl-grok-comp-only-cache-'),
+      now: NOW,
+      env,
+    });
+    expect(compRes.status.session.turnCount).toBeUndefined();
+    expect(compRes.status.session.compactionCount).toBe(2);
+    expect(compRes.plain).toContain('2 compacts');
+
+    // 3. Zero-turn session with compactions on disk still renders "0t · 1c" in turn-count
+    const zeroTurnSessDir = path.join(grokHomeDir, 'agent-host', 'sessions', 'zero-turn-comp');
+    fs.mkdirSync(zeroTurnSessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(zeroTurnSessDir, 'grok-compactions'),
+      '00000003-0000-7000-8000-000000000003\n',
+      'utf8',
+    );
+    const zeroTurnRes = await runPipeline(
+      JSON.stringify({
+        schema_version: 1,
+        version: '2.0.21',
+        cwd: workspaceDir,
+        session_id: 'zero-turn-comp',
+        trigger: 'state',
+        model: { id: 'grok-4.7', display_name: 'Grok 4.7' },
+      }),
+      {
+        config: turnCfg,
+        cacheDir: createTempDir('xsl-grok-zero-turn-cache-'),
+        now: NOW,
+        env,
+      },
+    );
+    expect(zeroTurnRes.status.session.compactionCount).toBe(1);
+    expect(zeroTurnRes.plain).toContain('0t · 1c');
   });
 });

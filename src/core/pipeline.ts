@@ -16,7 +16,10 @@ import {
   readClaudeLocalGlobalConfig,
 } from '../enrichers/claude-settings.js';
 import { enrichClaudeStatus } from '../enrichers/claude-status.js';
-import { enrichCodexSubagentTokens } from '../enrichers/codex-subagents.js';
+import {
+  enrichCodexRolloutCompactions,
+  enrichCodexSubagentTokens,
+} from '../enrichers/codex-subagents.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import {
   enrichGrokSessionClock,
@@ -407,7 +410,7 @@ export async function runPipeline(
   }
 
   if (options?.codexSessionState) {
-    const { durationMs, turnDurationMs, turnCount } = options.codexSessionState;
+    const { durationMs, turnDurationMs, turnCount, compactionCount } = options.codexSessionState;
     const mergeDurationMs =
       status.session.durationMs === undefined &&
       durationMs !== undefined &&
@@ -423,8 +426,13 @@ export async function runPipeline(
       turnCount !== undefined &&
       Number.isFinite(turnCount) &&
       turnCount >= 0;
+    const mergeCompactionCount =
+      status.session.compactionCount === undefined &&
+      compactionCount !== undefined &&
+      Number.isFinite(compactionCount) &&
+      compactionCount >= 0;
 
-    if (mergeDurationMs || mergeTurnDurationMs || mergeTurnCount) {
+    if (mergeDurationMs || mergeTurnDurationMs || mergeTurnCount || mergeCompactionCount) {
       status = {
         ...status,
         session: {
@@ -432,6 +440,7 @@ export async function runPipeline(
           ...(mergeDurationMs ? { durationMs } : {}),
           ...(mergeTurnDurationMs ? { turnDurationMs } : {}),
           ...(mergeTurnCount ? { turnCount } : {}),
+          ...(mergeCompactionCount ? { compactionCount: Math.floor(compactionCount) } : {}),
         },
       };
     }
@@ -594,6 +603,23 @@ export async function runPipeline(
       });
     }
 
+    if (needCompactions && status.harness.id === 'codex') {
+      const codexRolloutSoftTimeoutMs =
+        softDeadlineMs !== undefined
+          ? Math.max(0, Math.min(100, Math.floor(softDeadlineMs - performance.now())))
+          : undefined;
+      if (codexRolloutSoftTimeoutMs === undefined || codexRolloutSoftTimeoutMs > 5) {
+        status = await enrichCodexRolloutCompactions(status, {
+          now,
+          ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+          ...(options?.env ? { env: options.env } : {}),
+          ...(codexRolloutSoftTimeoutMs !== undefined
+            ? { softTimeoutMs: codexRolloutSoftTimeoutMs }
+            : {}),
+        });
+      }
+    }
+
     if (activeWidgets.has('session-name') && !status.session.name) {
       if (status.harness.id === 'agy') {
         status = enrichAgySessionName(status, options?.env ? { env: options.env } : undefined);
@@ -640,10 +666,16 @@ export async function runPipeline(
       status = enrichGrokSpeed(status, { now, cacheDir: effectiveCacheDir });
     }
 
-    if (status.harness.id === 'grok' && needTurns && status.session.turnCount === undefined) {
+    if (
+      status.harness.id === 'grok' &&
+      ((needTurns && status.session.turnCount === undefined) ||
+        (needCompactions && status.session.compactionCount === undefined))
+    ) {
       status = enrichGrokTurnCount(status, {
         now,
         cacheDir: effectiveCacheDir,
+        needTurns,
+        needCompactions,
         ...(options?.env ? { env: options.env } : {}),
       });
     }

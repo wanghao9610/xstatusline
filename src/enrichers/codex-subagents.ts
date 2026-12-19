@@ -24,6 +24,11 @@ const PARENT_INDEX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const CHILD_USAGE_NAMESPACE = 'codex-child-usage';
 const CHILD_USAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CHILD_USAGE_CACHE_VERSION = 1;
+const THREAD_COMPACTIONS_NAMESPACE = 'codex-thread-compactions';
+const THREAD_COMPACTIONS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const THREAD_COMPACTIONS_CACHE_VERSION = 1;
+const MAX_ROLLOUT_COMPACTION_DELTA_BYTES = 128 * 1024 * 1024;
+const CONTEXT_COMPACTED_NEEDLE = Buffer.from('"context_compacted"');
 const FIRST_LINE_MAX_BYTES = 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const MAX_CHILD_FILE_BYTES = 64 * 1024 * 1024;
@@ -40,6 +45,27 @@ export interface CodexSubagentEnrichOptions {
   cacheDir?: string;
   now?: number;
 }
+
+export interface CodexRolloutCompactionEnrichOptions extends CodexSubagentEnrichOptions {
+  /**
+   * Optional soft timeout (ms) for rollout compaction scanning in long-lived MCP daemons.
+   * When exceeded, returns `status` immediately while letting the scan finish warming the
+   * disk cache in the background for the next poll.
+   */
+  softTimeoutMs?: number;
+}
+
+interface ThreadCompactionsCacheEntry {
+  version: number;
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+  offset: number;
+  compactionCount: number;
+  trailingCompactions?: number;
+}
+
+const inFlightCompactionScans = new Map<string, Promise<number | undefined>>();
 
 interface UsageFields {
   input: number;
@@ -403,6 +429,302 @@ export async function enrichCodexSubagentTokens(
     };
     setTokenCacheSemantics(nextTokens, getTokenCacheSemantics(tokens) ?? {});
     return { ...status, tokens: nextTokens };
+  } catch {
+    return status;
+  }
+}
+
+async function findThreadRolloutFile(
+  codexHome: string,
+  threadId: string,
+  now: number,
+): Promise<string | undefined> {
+  const targetId = threadId.toLowerCase();
+  const createdMs = uuidV7TimestampMs(threadId);
+  const dirs: string[] = [];
+
+  if (createdMs !== undefined) {
+    for (const t of [createdMs - DAY_MS, createdMs, createdMs + DAY_MS]) {
+      const d = new Date(t);
+      dirs.push(
+        path.join(
+          codexHome,
+          'sessions',
+          String(d.getFullYear()),
+          pad2(d.getMonth() + 1),
+          pad2(d.getDate()),
+        ),
+      );
+    }
+  } else {
+    const end = new Date(now + DAY_MS);
+    for (let t = now - DEFAULT_LOOKBACK_MS - DAY_MS; t <= end.getTime(); t += DAY_MS) {
+      const d = new Date(t);
+      dirs.push(
+        path.join(
+          codexHome,
+          'sessions',
+          String(d.getFullYear()),
+          pad2(d.getMonth() + 1),
+          pad2(d.getDate()),
+        ),
+      );
+    }
+  }
+  dirs.push(path.join(codexHome, 'archived_sessions'));
+
+  for (const dir of [...new Set(dirs)]) {
+    try {
+      for (const name of await fs.readdir(dir)) {
+        if (!ROLLOUT_NAME_RE.test(name)) {
+          continue;
+        }
+        if (rolloutIdFromName(name)?.toLowerCase() === targetId) {
+          return path.join(dir, name);
+        }
+      }
+    } catch {
+      // Missing day directory.
+    }
+  }
+
+  return undefined;
+}
+
+function isCodexContextCompactedLine(lineBuf: Buffer): boolean {
+  if (lineBuf.length < 2 || lineBuf.indexOf(CONTEXT_COMPACTED_NEEDLE) === -1) {
+    return false;
+  }
+  let record: unknown;
+  try {
+    record = JSON.parse(lineBuf.toString('utf8'));
+  } catch {
+    return false;
+  }
+  return (
+    isRecord(record) &&
+    record.type === 'event_msg' &&
+    isRecord(record.payload) &&
+    record.payload.type === 'context_compacted'
+  );
+}
+
+async function scanThreadRolloutCompactions(
+  codexHome: string,
+  threadId: string,
+  cacheOpts: { cacheDir?: string; now: number },
+): Promise<number | undefined> {
+  const cacheKey = `${codexHome}\0${threadId.toLowerCase()}`;
+  const cached = readCache<ThreadCompactionsCacheEntry>(
+    THREAD_COMPACTIONS_NAMESPACE,
+    cacheKey,
+    THREAD_COMPACTIONS_TTL_MS,
+    cacheOpts,
+  );
+  const validCached =
+    cached &&
+    cached.version === THREAD_COMPACTIONS_CACHE_VERSION &&
+    typeof cached.filePath === 'string' &&
+    cached.filePath.length > 0 &&
+    Number.isInteger(cached.offset) &&
+    cached.offset >= 0 &&
+    Number.isInteger(cached.compactionCount) &&
+    cached.compactionCount >= 0
+      ? cached
+      : undefined;
+
+  let filePath = validCached?.filePath;
+  let cachedStat: Awaited<ReturnType<typeof fs.stat>> | undefined;
+  if (filePath) {
+    try {
+      const s = await fs.stat(filePath);
+      if (s.isFile()) {
+        cachedStat = s;
+      } else {
+        filePath = undefined;
+      }
+    } catch {
+      filePath = undefined;
+    }
+  }
+
+  if (!filePath) {
+    filePath = await findThreadRolloutFile(codexHome, threadId, cacheOpts.now);
+    if (!filePath) {
+      return undefined;
+    }
+  }
+
+  // Fast path: unchanged file on cached path -> zero opens or reads.
+  if (
+    validCached &&
+    validCached.filePath === filePath &&
+    cachedStat &&
+    cachedStat.size === validCached.size &&
+    cachedStat.mtimeMs === validCached.mtimeMs
+  ) {
+    return validCached.compactionCount + (validCached.trailingCompactions ?? 0);
+  }
+
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const fileStat = await handle.stat();
+    if (!fileStat.isFile() || fileStat.size <= 0) {
+      return undefined;
+    }
+
+    const canResume =
+      validCached !== undefined &&
+      validCached.filePath === filePath &&
+      validCached.offset <= fileStat.size &&
+      (fileStat.size > validCached.size ||
+        (fileStat.size === validCached.size && fileStat.mtimeMs === validCached.mtimeMs));
+
+    if (
+      canResume &&
+      fileStat.size === validCached.size &&
+      fileStat.mtimeMs === validCached.mtimeMs
+    ) {
+      return validCached.compactionCount + (validCached.trailingCompactions ?? 0);
+    }
+
+    let offset = canResume ? validCached.offset : 0;
+    let compactionCount = canResume ? validCached.compactionCount : 0;
+
+    if (fileStat.size - offset > MAX_ROLLOUT_COMPACTION_DELTA_BYTES) {
+      return compactionCount > 0 ? compactionCount : undefined;
+    }
+
+    let readPos = offset;
+    let carry = Buffer.alloc(0);
+    while (readPos < fileStat.size) {
+      const buf = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, fileStat.size - readPos));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, readPos);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const chunk =
+        carry.length > 0
+          ? Buffer.concat([carry, buf.subarray(0, bytesRead)])
+          : buf.subarray(0, bytesRead);
+      const chunkStart = readPos - carry.length;
+      let cursor = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, cursor);
+        if (nl === -1) {
+          break;
+        }
+        if (isCodexContextCompactedLine(chunk.subarray(cursor, nl))) {
+          compactionCount += 1;
+        }
+        cursor = nl + 1;
+        offset = chunkStart + cursor;
+      }
+      carry = Buffer.from(chunk.subarray(cursor));
+      readPos += bytesRead;
+    }
+
+    const trailingCompactions = carry.length > 0 && isCodexContextCompactedLine(carry) ? 1 : 0;
+
+    writeCache<ThreadCompactionsCacheEntry>(
+      THREAD_COMPACTIONS_NAMESPACE,
+      cacheKey,
+      {
+        version: THREAD_COMPACTIONS_CACHE_VERSION,
+        filePath,
+        size: fileStat.size,
+        mtimeMs: fileStat.mtimeMs,
+        offset,
+        compactionCount,
+        ...(trailingCompactions > 0 ? { trailingCompactions } : {}),
+      },
+      THREAD_COMPACTIONS_TTL_MS,
+      cacheOpts,
+    );
+
+    return compactionCount + trailingCompactions;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Incrementally scan the active Codex thread's rollout JSONL for explicit
+ * `event_msg` (`payload.type === 'context_compacted'`) records and merge the count into
+ * `status.session.compactionCount` (taking `Math.max` with any live tracker count so
+ * resumed sessions recover prior compactions without double-counting live drops).
+ */
+export async function enrichCodexRolloutCompactions(
+  status: NormalizedStatusContext,
+  options?: CodexRolloutCompactionEnrichOptions,
+): Promise<NormalizedStatusContext> {
+  const threadId = status.session.id?.trim();
+  if (status.harness.id !== 'codex' || !threadId || !UUID_RE.test(threadId)) {
+    return status;
+  }
+
+  try {
+    const now = options?.now ?? Date.now();
+    const cacheOpts = { cacheDir: options?.cacheDir, now };
+    const codexHome = resolveCodexHome(options);
+    const scanKey = `${options?.cacheDir ?? ''}\0${codexHome}\0${threadId.toLowerCase()}`;
+
+    let scanPromise = inFlightCompactionScans.get(scanKey);
+    if (!scanPromise) {
+      scanPromise = scanThreadRolloutCompactions(codexHome, threadId, cacheOpts)
+        .catch(() => undefined)
+        .finally(() => {
+          if (inFlightCompactionScans.get(scanKey) === scanPromise) {
+            inFlightCompactionScans.delete(scanKey);
+          }
+        });
+      inFlightCompactionScans.set(scanKey, scanPromise);
+    }
+
+    let rolloutCount: number | undefined;
+    const softTimeoutMs = options?.softTimeoutMs;
+    if (softTimeoutMs !== undefined && Number.isFinite(softTimeoutMs)) {
+      if (softTimeoutMs <= 0) {
+        return status;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutPromise = new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), softTimeoutMs);
+          timer.unref?.();
+        });
+        rolloutCount = await Promise.race([scanPromise, timeoutPromise]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    } else {
+      rolloutCount = await scanPromise;
+    }
+
+    if (rolloutCount === undefined || rolloutCount <= 0) {
+      return status;
+    }
+
+    const existing =
+      typeof status.session.compactionCount === 'number' &&
+      Number.isFinite(status.session.compactionCount) &&
+      status.session.compactionCount >= 0
+        ? Math.floor(status.session.compactionCount)
+        : 0;
+    const merged = Math.max(existing, rolloutCount);
+    if (merged === status.session.compactionCount) {
+      return status;
+    }
+
+    return {
+      ...status,
+      session: {
+        ...status.session,
+        compactionCount: merged,
+      },
+    };
   } catch {
     return status;
   }

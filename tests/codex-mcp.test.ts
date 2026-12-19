@@ -11,6 +11,11 @@ import { createDefaultConfig } from '../src/config/defaults.js';
 import { runPipeline } from '../src/core/pipeline.js';
 import { APP_VERSION } from '../src/core/version.js';
 import {
+  enrichCodexRolloutCompactions,
+  uuidV7TimestampMs,
+} from '../src/enrichers/codex-subagents.js';
+import { codexAdapter } from '../src/adapters/codex.js';
+import {
   CODEX_PROTOCOL_VERSION,
   CODEX_RESOURCE_URI,
   CODEX_STATE_META_KEY,
@@ -702,6 +707,250 @@ describe('createCodexSessionTracker & Codex session/turn pipeline integration', 
       expect(tree5).toContain('2 turns');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks >40% context-drop compactions per thread with glitch protection in createCodexSessionTracker and renders them via live MCP polls', async () => {
+    const makeCtxState = (id: string, state: string, usedTokens?: number) => ({
+      app: { cli_version: '0.179.0', display_mode: 'standard' },
+      thread: {
+        id,
+        model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+        workspace: { cwd: '/Users/dev/xstatusline' },
+        agent: { state },
+        ...(usedTokens !== undefined
+          ? { usage: { context: { context_window_size: 1_000_000, used_tokens: usedTokens } } }
+          : {}),
+      },
+    });
+
+    const tracker = createCodexSessionTracker();
+
+    // 1. Turn 1 grows to 150k tokens -> no compaction yet
+    expect(tracker.record(makeCtxState('t-comp', 'thinking', 150_000), 1_000)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+
+    // 2. Tiny <1% glitch (800 tokens) and 0 tokens are ignored without clobbering 150k baseline
+    expect(tracker.record(makeCtxState('t-comp', 'working', 800), 2_000)).toEqual({
+      durationMs: 1_000,
+      turnDurationMs: 1_000,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeCtxState('t-comp', 'working', 0), 3_000)).toEqual({
+      durationMs: 2_000,
+      turnDurationMs: 2_000,
+      turnCount: 1,
+    });
+
+    // 3. Exact 40% drop (150k -> 90k) is NOT >40%, updates baseline to 90k
+    expect(tracker.record(makeCtxState('t-comp', 'working', 90_000), 4_000)).toEqual({
+      durationMs: 3_000,
+      turnDurationMs: 3_000,
+      turnCount: 1,
+    });
+
+    // 4. >40% drop (90k -> 25k) detects compaction #1
+    expect(tracker.record(makeCtxState('t-comp', 'idle', 25_000), 5_000)).toEqual({
+      durationMs: 4_000,
+      turnCount: 1,
+      compactionCount: 1,
+    });
+
+    // 5. Repeated poll at 25k preserves compactionCount without double-counting
+    expect(tracker.record(makeCtxState('t-comp', 'idle', 25_000), 6_000)).toEqual({
+      durationMs: 5_000,
+      turnCount: 1,
+      compactionCount: 1,
+    });
+
+    // 6. Second cycle grows to 120k then drops to 30k -> compactionCount: 2
+    tracker.record(makeCtxState('t-comp', 'thinking', 120_000), 10_000);
+    expect(tracker.record(makeCtxState('t-comp', 'working', 30_000), 12_000)).toEqual({
+      durationMs: 11_000,
+      turnDurationMs: 2_000,
+      turnCount: 2,
+      compactionCount: 2,
+    });
+
+    // 7. Other thread is isolated and sub-1000 baseline drops never count
+    expect(tracker.record(makeCtxState('t-other', 'idle', 900), 13_000)).toEqual({ durationMs: 0 });
+    expect(tracker.record(makeCtxState('t-other', 'idle', 200), 14_000)).toEqual({
+      durationMs: 1_000,
+    });
+
+    // 7b. 900k-1M context window: 900k -> 500 is ignored as a tiny glitch (< 2k cap),
+    //     while genuine post-compaction 900k -> 6k (< 1% ratio but >= 2k cap) counts as 1 compaction
+    expect(tracker.record(makeCtxState('t-large', 'thinking', 900_000), 15_000)).toEqual({
+      durationMs: 0,
+      turnDurationMs: 0,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeCtxState('t-large', 'working', 500), 16_000)).toEqual({
+      durationMs: 1_000,
+      turnDurationMs: 1_000,
+      turnCount: 1,
+    });
+    expect(tracker.record(makeCtxState('t-large', 'idle', 6_000), 17_000)).toEqual({
+      durationMs: 2_000,
+      turnCount: 1,
+      compactionCount: 1,
+    });
+
+    // 8. End-to-end live MCP renderFn displays "2t · 1c" after a >40% context drop
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-comp-mcp-'));
+    const cfgPath = path.join(tmpDir, 'settings.json');
+    try {
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [[{ id: '1', type: 'turn-count' }]],
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg), 'utf8');
+
+      let clock = 2_000_000;
+      const renderFn = createCodexMcpRenderFn({
+        configPath: cfgPath,
+        skipEnrichers: true,
+        now: () => clock,
+      });
+
+      const poll1 = JSON.stringify(await renderFn(makeCtxState('thr_live_c', 'thinking', 180_000)));
+      expect(poll1).toContain('1 turn');
+      clock += 3_000;
+      await renderFn(makeCtxState('thr_live_c', 'idle', 180_000));
+      clock += 5_000;
+      const poll3 = JSON.stringify(await renderFn(makeCtxState('thr_live_c', 'thinking', 32_000)));
+      expect(poll3).toContain('2t · 1c');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('incrementally reads explicit context_compacted events from Codex rollout JSONL and merges with codexSessionState without double-counting', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-codex-rollout-comp-'));
+    const codexHome = path.join(tmpRoot, 'codex-home');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const threadId = '01a22b58-94c2-7b20-a662-a1434f6f4dd7';
+    const created = new Date(uuidV7TimestampMs(threadId)!);
+    const now = created.getTime() + 60_000;
+    const dayDir = path.join(
+      codexHome,
+      'sessions',
+      String(created.getFullYear()),
+      String(created.getMonth() + 1).padStart(2, '0'),
+      String(created.getDate()).padStart(2, '0'),
+    );
+    const rolloutPath = path.join(dayDir, `rollout-2026-11-30T00-00-00-${threadId}.jsonl`);
+    fs.mkdirSync(dayDir, { recursive: true });
+
+    try {
+      // Paired `compacted` + `event_msg/context_compacted` counts once, not twice
+      fs.writeFileSync(
+        rolloutPath,
+        [
+          JSON.stringify({ ordinal: 0, type: 'session_meta', payload: { id: threadId } }),
+          JSON.stringify({ ordinal: 1, type: 'compacted', payload: { message: 'summary' } }),
+          JSON.stringify({
+            ordinal: 2,
+            type: 'event_msg',
+            payload: { type: 'context_compacted' },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const baseStatus = codexAdapter.parse(
+        { thread: { id: threadId, workspace: { cwd: tmpRoot } } },
+        { terminalWidth: 120 },
+      );
+      const env = { HOME: tmpRoot, CODEX_HOME: codexHome };
+
+      // 1. Cold scan finds 1 compaction
+      const cold = await enrichCodexRolloutCompactions(baseStatus, { env, cacheDir, now });
+      expect(cold.session.compactionCount).toBe(1);
+
+      // 2. Warm cache hit returns 1 without rescanning
+      const warm = await enrichCodexRolloutCompactions(baseStatus, {
+        env,
+        cacheDir,
+        now: now + 1_000,
+      });
+      expect(warm.session.compactionCount).toBe(1);
+
+      // 3. Incremental append adds a second context_compacted event -> 2
+      fs.appendFileSync(
+        rolloutPath,
+        `${JSON.stringify({ ordinal: 5, type: 'event_msg', payload: { type: 'context_compacted' } })}\n`,
+        'utf8',
+      );
+      const appended = await enrichCodexRolloutCompactions(baseStatus, {
+        env,
+        cacheDir,
+        now: now + 2_000,
+      });
+      expect(appended.session.compactionCount).toBe(2);
+
+      // 4. runPipeline merges Math.max(codexSessionState.compactionCount, rolloutCount) -> 2
+      const cfg = createDefaultConfig();
+      cfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [[{ id: '1', type: 'turn-count' }]],
+      };
+      const pipeRes = await runPipeline(
+        {
+          app: { cli_version: '0.179.0', display_mode: 'standard' },
+          thread: {
+            id: threadId,
+            model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+            workspace: { cwd: tmpRoot },
+          },
+        },
+        {
+          harness: 'codex',
+          config: cfg,
+          cacheDir,
+          env,
+          now: now + 3_000,
+          terminalWidth: 120,
+          codexSessionState: { durationMs: 90_000, turnCount: 6, compactionCount: 1 },
+        },
+      );
+      expect(pipeRes.status.session.compactionCount).toBe(2);
+      expect(pipeRes.plain).toContain('6t · 2c');
+
+      // 5. Lazy gating: without turn-count or compaction-count, rollout compaction scan does not run
+      const noTurnCfg = createDefaultConfig();
+      noTurnCfg.overrides.codex = {
+        powerline: { enabled: false },
+        maxLines: 1,
+        lines: [[{ id: '1', type: 'model' }]],
+      };
+      const gatedRes = await runPipeline(
+        {
+          app: { cli_version: '0.179.0', display_mode: 'standard' },
+          thread: {
+            id: threadId,
+            model: { display_name: 'GPT-6.2-Sol', id: 'gpt-6.2-sol' },
+            workspace: { cwd: tmpRoot },
+          },
+        },
+        {
+          harness: 'codex',
+          config: noTurnCfg,
+          cacheDir,
+          env,
+          now: now + 4_000,
+          terminalWidth: 120,
+        },
+      );
+      expect(gatedRes.status.session.compactionCount).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
