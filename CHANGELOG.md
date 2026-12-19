@@ -4,6 +4,15 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-18
+
+### Fixed
+
+- **Full-Session Transcript Turn & Compaction Tracking (Claude Code, AGY & Codex)**: Upgraded the incremental full-session transcript scan cache to v5 so `turn-count` and `compaction-count` track turns and compactions accurately beyond the 128 KiB tail window, raised the default scan cap to 256 MiB with delta-bounded incremental resume, and added a strict RFC 8259 fast-path byte scanner for large transcript lines.
+- **AGY `CHECKPOINT` & Claude `advisorModel` Accuracy**: Recognized AGY `CHECKPOINT` records as explicit compactions while keeping summarizer usage in cumulative session totals without overwriting post-compaction context or double-counting; extracted Claude `advisorModel` multi-iteration step context from `usage.iterations` and excluded `microcompact_boundary` events from full compaction counts.
+- **Grok & Codex Compaction Detection**: Added disk-backed compaction detection for Grok (`grok-compactions`, `grok-session-tally`, and legacy `compaction_checkpoints`) plus heuristic drop fallback, and rollout `context_compacted` scanning plus MCP session tracking for Codex, aligning the `GLITCH_MAX_TOKENS = 2_000` drop cap across all enrichers so 1M-context compactions are not missed.
+- **`turn-count` Widget Edge Cases**: Added `compactionDetails` fallback when `compactionCount` is unset, kept `0t · Nc` visible under `hideWhenZero` when compactions are present, and rendered compact `Nt·Mc` under `rawValue`/`minimalistMode` so compactions are never silently dropped.
+
 ## [0.5.1] - 2026-12-18
 
 ### Fixed
