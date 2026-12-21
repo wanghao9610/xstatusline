@@ -386,6 +386,34 @@ describe('resolveCommandSpec & ownership detection', () => {
     expect(isXStatuslineCommand(undefined)).toBe(false);
   });
 
+  it('recognizes every generated command form but not foreign commands that merely look similar', () => {
+    for (const harness of ['claude', 'agy', 'grok', 'codex'] as const) {
+      for (const mode of ['global', 'npx', 'local'] as const) {
+        expect(isXStatuslineCommand(resolveCommandSpec(mode, harness).shellCommand)).toBe(true);
+      }
+      expect(
+        isXStatuslineCommand(
+          resolveCommandSpec('local', harness, '/tmp/my dir/cli.js').shellCommand,
+        ),
+      ).toBe(true);
+    }
+    expect(isXStatuslineCommand('/usr/bin/node /opt/xsl-dev/dist/cli.js --hook')).toBe(true);
+    expect(
+      isXStatuslineCommand('"C:\\nodejs\\node.exe" "C:\\my repo\\dist\\cli.js" --harness claude'),
+    ).toBe(true);
+    expect(isXStatuslineCommand('C:\\Users\\me\\AppData\\Roaming\\npm\\xstatusline.cmd')).toBe(
+      true,
+    );
+    expect(isXStatuslineCommand('/usr/local/lib/node_modules/xstatusline/dist/cli.js')).toBe(true);
+    expect(isXStatuslineCommand('pnpm dlx xstatusline@0.6.1 --harness claude')).toBe(true);
+
+    expect(isXStatuslineCommand('ccstatusline --harness claude')).toBe(false);
+    expect(isXStatuslineCommand('my-statusline --harness=codex')).toBe(false);
+    expect(isXStatuslineCommand('node mycli.js --harness claude')).toBe(false);
+    expect(isXStatuslineCommand('~/Projects/xstatusline-fork/run.sh')).toBe(false);
+    expect(isXStatuslineCommand('~/xstatusline/scripts/statusline.sh')).toBe(false);
+  });
+
   it('honors $GROK_HOME for Grok config ONLY when homeDir is not overridden', () => {
     const withHomeDir = getHarnessConfigPath('grok', {
       homeDir,
@@ -511,6 +539,54 @@ describe('Claude Code installer (~/.claude/settings.json)', () => {
     expect(forced.success).toBe(true);
     expect(forced.changed).toBe(true);
     expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).statusLine).toBeUndefined();
+  });
+
+  it('removes managed hooks but keeps a custom statusLine when uninstalling without force', async () => {
+    const configPath = getHarnessConfigPath('claude', { homeDir });
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    const userHook = { hooks: [{ type: 'command', command: '~/my-prompt-hook.sh' }] };
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        {
+          statusLine: { type: 'command', command: 'ccstatusline --harness claude' },
+          hooks: {
+            UserPromptSubmit: [
+              userHook,
+              {
+                _tag: XSTATUSLINE_HOOK_TAG,
+                hooks: [{ type: 'command', command: 'xstatusline --hook' }],
+              },
+            ],
+            PreToolUse: [
+              {
+                _tag: XSTATUSLINE_HOOK_TAG,
+                matcher: 'Skill',
+                hooks: [{ type: 'command', command: 'xstatusline --hook' }],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    );
+
+    const planned = await planUninstall('claude', { homeDir });
+    expect(planned.success).toBe(true);
+    expect(planned.changed).toBe(true);
+    expect(planned.diff).toContain(XSTATUSLINE_HOOK_TAG);
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).hooks.PreToolUse).toHaveLength(1);
+
+    const result = await applyUninstall('claude', { homeDir });
+    expect(result.success).toBe(true);
+    expect(result.changed).toBe(true);
+    expect(result.backupPath).toBeDefined();
+    expect(result.warnings?.join('\n')).toContain('--force');
+    const after = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(after.statusLine).toEqual({ type: 'command', command: 'ccstatusline --harness claude' });
+    expect(after.hooks).toEqual({ UserPromptSubmit: [userHook] });
   });
 });
 

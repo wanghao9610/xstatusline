@@ -287,17 +287,31 @@ export function getHarnessConfigPath(
   }
 }
 
+// `xstatusline` / `xsl` as a whole command token (bare, path basename, npm shim, or `pkg@version`).
+const XSL_EXECUTABLE_TOKEN_RE =
+  /(?:^|[\s/\\"'=])(?:xstatusline|xsl)(?:@[^\s"'/\\]*)?(?:\.(?:[cm]?js|cmd|exe|ps1))?(?=$|[\s"'=])/i;
+// Package layout path, e.g. `.../node_modules/xstatusline/dist/cli.js`.
+const XSL_PACKAGE_SCRIPT_RE = /(?:^|[\s/\\"'=])xstatusline[/\\]dist[/\\]cli\.[cm]?js(?=$|[\s"'])/i;
+// Local-mode install (`node <any dir>/cli.js [mcp] --harness <id>`, or its `--hook` variant).
+const XSL_LOCAL_SCRIPT_ARGS_RE =
+  /(?:^|[\s/\\"'])cli\.[cm]?js['"]?\s+(?:mcp\s+)?(?:--harness(?:=|\s+)['"]?(?:claude|agy|grok|codex|generic)['"]?|--hook)(?=\s|$)/i;
+
 /**
  * Determine whether a command string belongs to `xstatusline` / `xsl`.
+ * Requires an `xstatusline`/`xsl` command token, the package's `dist/cli.js` path, or a
+ * `cli.js` script invoked with xstatusline's `--harness` / `--hook` arguments, so foreign
+ * statusline commands that merely mention `--harness` or a directory named `xstatusline-*`
+ * are never mistaken for (and silently removed as) xstatusline's own.
  */
 export function isXStatuslineCommand(command: string | undefined): boolean {
   if (!command) return false;
   const trimmed = command.trim();
   if (!trimmed) return false;
-  if (/xstatusline/i.test(trimmed)) return true;
-  if (/(?:^|[\s/\\"'=])xsl(?:\.(?:[cm]?js|cmd|exe))?(?:$|[\s"'=])/i.test(trimmed)) return true;
-  if (/(?:^|\s)--harness(?:=|\s+)(?:claude|agy|grok|codex)(?:\s|$)/i.test(trimmed)) return true;
-  return false;
+  return (
+    XSL_EXECUTABLE_TOKEN_RE.test(trimmed) ||
+    XSL_PACKAGE_SCRIPT_RE.test(trimmed) ||
+    XSL_LOCAL_SCRIPT_ARGS_RE.test(trimmed)
+  );
 }
 
 /**
@@ -322,7 +336,9 @@ export function deriveCodexLegacyItems(config?: StatuslineConfig): string[] {
           ? widget.showReasoning === false
             ? 'model'
             : 'model-with-reasoning'
-          : CODEX_LEGACY_WIDGET_MAP[widgetType];
+          : Object.hasOwn(CODEX_LEGACY_WIDGET_MAP, widgetType)
+            ? CODEX_LEGACY_WIDGET_MAP[widgetType]
+            : undefined;
 
       if (mapped && !seen.has(mapped)) {
         seen.add(mapped);
@@ -1824,6 +1840,42 @@ function uninstallJsonHarness(
   const existing = readResult.data.statusLine;
   const existingCmd =
     isPlainObject(existing) && typeof existing.command === 'string' ? existing.command.trim() : '';
+  const statusLineIsForeign =
+    typeof existing === 'boolean' || (existingCmd.length > 0 && !isXStatuslineCommand(existingCmd));
+
+  // A foreign statusLine is kept without `--force`, but xstatusline-managed Claude hooks are
+  // still removed so they never keep invoking `xstatusline --hook` after uninstall.
+  if (statusLineIsForeign && !force && hasManagedHooks) {
+    const updateResult = updateJsonFile(
+      configPath,
+      (draft) => {
+        stripManagedClaudeHooksFromDraft(draft);
+      },
+      { dryRun, backup: true },
+    );
+    const keptDescription =
+      typeof existing === 'boolean'
+        ? `a boolean (${String(existing)}) setting`
+        : `a custom command ("${existingCmd}")`;
+    return {
+      harnessId,
+      action: 'uninstall',
+      success: true,
+      changed: updateResult.changed,
+      dryRun,
+      configPath,
+      backupPath: updateResult.backupPath,
+      diff: updateResult.diff,
+      beforeContent: updateResult.beforeContent,
+      afterContent: updateResult.afterContent,
+      message: dryRun
+        ? `Planned removal of xstatusline-managed ${displayName} hooks from ${configPath}; the existing statusLine is kept.`
+        : `Removed xstatusline-managed ${displayName} hooks from ${configPath}; the existing statusLine is kept.`,
+      warnings: [
+        `Kept existing ${displayName} statusLine (${keptDescription}). Pass --force to remove it too.`,
+      ],
+    };
+  }
 
   if (typeof existing === 'boolean' && !force) {
     const warning = `Existing ${displayName} statusLine is a boolean (${String(existing)}, not xstatusline). Pass --force to remove it.`;
