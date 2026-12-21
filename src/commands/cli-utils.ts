@@ -142,8 +142,7 @@ export function readFlagValue(
 
 export function parseHarnessId(raw: string): HarnessId | undefined {
   const lower = raw.trim().toLowerCase();
-  const aliased = HARNESS_ALIASES[lower];
-  if (aliased) return aliased;
+  if (Object.hasOwn(HARNESS_ALIASES, lower)) return HARNESS_ALIASES[lower];
   if (HARNESS_SET.has(lower)) return lower as HarnessId;
   return undefined;
 }
@@ -157,7 +156,8 @@ export function parsePrimaryHarnessId(raw: string): PrimaryHarnessId | undefined
 }
 
 export function parseColorLevelArg(raw: string): (0 | 1 | 2 | 3) | undefined {
-  return COLOR_LEVEL_MAP[raw.trim().toLowerCase()];
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(COLOR_LEVEL_MAP, key) ? COLOR_LEVEL_MAP[key] : undefined;
 }
 
 export function parsePositiveInt(

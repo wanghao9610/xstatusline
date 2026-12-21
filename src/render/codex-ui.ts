@@ -199,7 +199,7 @@ function toCodexColor(
   if (VALID_NAMED_CODEX_COLORS.has(normalizedAnsi)) {
     return normalizedAnsi as CodexColor;
   }
-  if (normalizedAnsi in BRIGHT_ANSI_FALLBACK_HEX) {
+  if (Object.hasOwn(BRIGHT_ANSI_FALLBACK_HEX, normalizedAnsi)) {
     return BRIGHT_ANSI_FALLBACK_HEX[normalizedAnsi];
   }
   if (lower.startsWith('ansi256:')) {

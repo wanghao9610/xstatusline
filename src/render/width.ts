@@ -22,6 +22,10 @@ const SAFE_TTY_NAME_REGEX = /^(?:\/dev\/)?[A-Za-z0-9/_-]+$/;
 const SAFE_TMUX_PANE_REGEX = /^%[0-9]+$/;
 const MAX_TTY_PROBE_HOPS = 5;
 const TTY_PROBE_TIMEOUT_MS = 250;
+// Total wall-clock budget for the synchronous ancestor `ps`/`stty` walk, so a slow system
+// cannot block the render for `MAX_TTY_PROBE_HOPS * 2 * TTY_PROBE_TIMEOUT_MS` (~2.5s).
+const TTY_PROBE_TOTAL_BUDGET_MS = 400;
+const MIN_TTY_PROBE_STEP_MS = 20;
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
@@ -258,8 +262,12 @@ export interface ProbeLiveTerminalWidthOptions {
   /** Injectable hooks for deterministic unit testing. */
   probeTmuxPane?: () => number | undefined;
   probeControllingTty?: () => number | undefined;
-  readParentProcess?: (pid: number) => string | undefined;
-  readSttySize?: (devPath: string, flag: '-f' | '-F') => string | undefined;
+  readParentProcess?: (pid: number, timeoutMs: number) => string | undefined;
+  readSttySize?: (devPath: string, flag: '-f' | '-F', timeoutMs: number) => string | undefined;
+  /** Total budget (ms) for the ancestor `ps`/`stty` walk (default `TTY_PROBE_TOTAL_BUDGET_MS`). */
+  totalBudgetMs?: number;
+  /** Injectable monotonic clock (ms) for deterministic budget tests. */
+  clock?: () => number;
 }
 
 export interface GetTerminalWidthOptions {
@@ -407,11 +415,11 @@ function defaultProbeControllingTty(): number | undefined {
   return undefined;
 }
 
-function defaultReadParentProcess(pid: number): string | undefined {
+function defaultReadParentProcess(pid: number, timeoutMs: number): string | undefined {
   try {
     return execFileSync('ps', ['-o', 'ppid=,tty=', '-p', String(pid)], {
       encoding: 'utf8',
-      timeout: TTY_PROBE_TIMEOUT_MS,
+      timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
@@ -419,11 +427,15 @@ function defaultReadParentProcess(pid: number): string | undefined {
   }
 }
 
-function defaultReadSttySize(devPath: string, flag: '-f' | '-F'): string | undefined {
+function defaultReadSttySize(
+  devPath: string,
+  flag: '-f' | '-F',
+  timeoutMs: number,
+): string | undefined {
   try {
     return execFileSync('stty', [flag, devPath, 'size'], {
       encoding: 'utf8',
-      timeout: TTY_PROBE_TIMEOUT_MS,
+      timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
@@ -475,6 +487,17 @@ export function probeLiveTerminalWidth(
   const sttyFlag: '-f' | '-F' = platform === 'linux' ? '-F' : '-f';
   const maxHops = options.maxHops ?? MAX_TTY_PROBE_HOPS;
 
+  const clock = options.clock ?? (() => performance.now());
+  const totalBudgetMs = Math.max(0, options.totalBudgetMs ?? TTY_PROBE_TOTAL_BUDGET_MS);
+  const deadline = clock() + totalBudgetMs;
+  // Per-call timeout capped by the remaining walk budget; `undefined` once it is exhausted.
+  const nextStepTimeoutMs = (): number | undefined => {
+    const remaining = Math.floor(deadline - clock());
+    return remaining >= MIN_TTY_PROBE_STEP_MS
+      ? Math.min(TTY_PROBE_TIMEOUT_MS, remaining)
+      : undefined;
+  };
+
   let pid = options.startPpid ?? process.ppid;
   const visited = new Set<number>();
 
@@ -484,9 +507,13 @@ export function probeLiveTerminalWidth(
     }
     visited.add(pid);
 
+    const psTimeoutMs = nextStepTimeoutMs();
+    if (psTimeoutMs === undefined) {
+      break;
+    }
     let psOut: string | undefined;
     try {
-      psOut = readParentProcess(pid);
+      psOut = readParentProcess(pid, psTimeoutMs);
     } catch {
       break;
     }
@@ -501,8 +528,12 @@ export function probeLiveTerminalWidth(
 
     if (parsed.tty) {
       const devPath = parsed.tty.startsWith('/dev/') ? parsed.tty : `/dev/${parsed.tty}`;
+      const sttyTimeoutMs = nextStepTimeoutMs();
+      if (sttyTimeoutMs === undefined) {
+        break;
+      }
       try {
-        const sttyOut = readSttySize(devPath, sttyFlag);
+        const sttyOut = readSttySize(devPath, sttyFlag, sttyTimeoutMs);
         if (sttyOut) {
           const cols = parseSttySizeOutput(sttyOut);
           if (cols !== undefined) {

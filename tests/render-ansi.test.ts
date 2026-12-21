@@ -88,6 +88,16 @@ describe('ANSI color helpers', () => {
     expect(ansiColorCode('ansi256:141', false, 1, mocha)).toMatch(/^\u001B\[(3\d|9\d)m$/);
 
     expect(ansiColorCode('brightGreen', false, 1, mocha)).toBe('\u001B[92m');
+
+    // Object.prototype member names never leak into SGR output (or throw on `widgets.*`).
+    for (const protoColor of [
+      'constructor',
+      'bgconstructor',
+      'widgets.constructor',
+      'widgets.__proto__',
+    ]) {
+      expect(ansiColorCode(protoColor, false, 3, mocha)).toBe('');
+    }
     expect(ansiColorCode('red', true, 1, mocha)).toBe('\u001B[41m');
     expect(ansiColorCode('warn', false, 3, mocha)).toBe('\u001B[38;2;249;226;175m');
 
@@ -1097,6 +1107,30 @@ describe('Width utilities, OSC 8 stripping, live TTY probing & Claude chrome mar
         readParentProcess: () => '1 ??\n',
       }),
     ).toBeUndefined();
+
+    // 4b. The synchronous ancestor walk stops once its total time budget is spent
+    let fakeNow = 0;
+    const budgetCalls: Array<{ pid: number; timeoutMs: number }> = [];
+    expect(
+      probeLiveTerminalWidth({
+        platform: 'darwin',
+        startPpid: 900,
+        maxHops: 5,
+        totalBudgetMs: 400,
+        clock: () => fakeNow,
+        probeTmuxPane: () => undefined,
+        probeControllingTty: () => undefined,
+        readParentProcess: (pid, timeoutMs) => {
+          budgetCalls.push({ pid, timeoutMs });
+          fakeNow += 250; // every `ps` call is slow
+          return `${pid - 1} ??\n`;
+        },
+      }),
+    ).toBeUndefined();
+    expect(budgetCalls).toEqual([
+      { pid: 900, timeoutMs: 250 },
+      { pid: 899, timeoutMs: 150 },
+    ]);
 
     // 5. getTerminalWidth honors custom env COLUMNS without probing host TTY
     expect(getTerminalWidth(120, { COLUMNS: '96' })).toBe(96);

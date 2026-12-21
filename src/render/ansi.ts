@@ -261,8 +261,8 @@ function parseColorSgrParams(
     .toLowerCase()
     .replace(/^bg/, '')
     .replace(/[-_\s]/g, '');
-  if (lowered in NAMED_FG_CODES) {
-    const fgCode = NAMED_FG_CODES[lowered];
+  if (Object.hasOwn(NAMED_FG_CODES, lowered)) {
+    const fgCode = NAMED_FG_CODES[lowered]!;
     return String(isBg ? fgCodeToBgCode(fgCode) : fgCode);
   }
 

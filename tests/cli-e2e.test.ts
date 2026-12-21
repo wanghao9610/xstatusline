@@ -9,7 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
 import { runCli } from '../src/cli.js';
 import { redactPayload } from '../src/commands/capture-cmd.js';
-import { detectEnvColorLevel, shouldUseColor } from '../src/commands/cli-utils.js';
+import {
+  detectEnvColorLevel,
+  parseColorLevelArg,
+  parseHarnessId,
+  parsePrimaryHarnessId,
+  shouldUseColor,
+} from '../src/commands/cli-utils.js';
 import { collectDoctorReport, formatDoctorReport } from '../src/commands/doctor-cmd.js';
 import { runPreviewCommand } from '../src/commands/preview-cmd.js';
 import { runRenderCommand } from '../src/commands/render-cmd.js';
@@ -999,6 +1005,17 @@ describe('CLI E2E (dist/cli.js)', () => {
 });
 
 describe('CLI & Commands Unit Checks (direct imports)', () => {
+  it('rejects Object.prototype member names as --harness / --color-level values', () => {
+    expect(parseHarnessId('cc')).toBe('claude');
+    expect(parseHarnessId(' Codex ')).toBe('codex');
+    expect(parseColorLevelArg('truecolor')).toBe(3);
+    for (const protoKey of ['constructor', '__proto__', 'hasOwnProperty', 'toString']) {
+      expect(parseHarnessId(protoKey)).toBeUndefined();
+      expect(parsePrimaryHarnessId(protoKey)).toBeUndefined();
+      expect(parseColorLevelArg(protoKey)).toBeUndefined();
+    }
+  });
+
   it('handles FORCE_COLOR/NO_COLOR/TERM accurately in shouldUseColor and detectEnvColorLevel', () => {
     expect(shouldUseColor({ env: { FORCE_COLOR: '0' }, isTTY: true })).toBe(false);
     expect(shouldUseColor({ env: { FORCE_COLOR: '' }, isTTY: false })).toBe(false);

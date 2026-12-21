@@ -669,7 +669,7 @@ export function resolveSemanticColor(
   }
   if (color.startsWith('widgets.')) {
     const widgetKey = color.slice('widgets.'.length) as keyof ThemePalette['widgets'];
-    if (widgetKey in theme.widgets) {
+    if (Object.hasOwn(theme.widgets, widgetKey)) {
       return theme.widgets[widgetKey];
     }
   }
