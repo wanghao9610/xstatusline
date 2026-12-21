@@ -535,13 +535,17 @@ function patchSampleContextForWidget(
   if (widgetType === 'account' && harness === 'claude' && !cloned.harness.planTier) {
     cloned.harness.planTier = 'Max';
   }
-  if (
-    harness === 'codex' &&
-    (widgetType === 'turn-timer' || widgetType === 'session-clock' || widgetType === 'turn-count')
-  ) {
-    cloned.session.durationMs = cloned.session.durationMs ?? 512_000;
-    cloned.session.turnDurationMs = cloned.session.turnDurationMs ?? 2_800;
-    cloned.session.turnCount = cloned.session.turnCount ?? 6;
+  // Grok routes short `grok usage` plan cycles into `quotas.fiveHour`.
+  if (widgetType === 'rate-limit-5h' && harness === 'grok' && !cloned.quotas?.fiveHour) {
+    cloned.quotas = {
+      ...cloned.quotas,
+      fiveHour: {
+        label: 'plan',
+        usedPercent: 41,
+        remainingPercent: 59,
+        resetsAt: Date.now() + 2.5 * 3_600_000,
+      },
+    };
   }
   if (widgetType === 'git-worktree' && cloned.vcs && !cloned.vcs.worktree) {
     cloned.vcs.worktree = 'feat-statusline';

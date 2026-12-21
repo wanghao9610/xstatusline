@@ -115,14 +115,14 @@ const HARNESS_SPECS: readonly HarnessSpec[] = [
     highlightsEn: [
       'Built-in zero-dep MCP server: xstatusline mcp --harness codex',
       'Live settings.json hot-reload on next poll without restarting Codex',
-      'Stateful per-thread session-clock, turn-timer, turn-count & EMA speed',
+      'Stateful per-thread session-clock, turn-timer, turn-count, compactions & EMA speed',
       'Per-pill OKLab gradient sampling strictly within 256-node tree cap',
       '--codex-mode legacy auto-maps layout to built-in tui.status_line',
     ],
     highlightsZh: [
       '内置零依赖 MCP 服务：xstatusline mcp --harness codex',
       '修改 settings.json 后自动热重载，无需重启 Codex 会话',
-      '按 Thread 状态化追踪 session-clock、turn-timer、turn-count 与 EMA 速率',
+      '按 Thread 状态化追踪 session-clock、turn-timer、turn-count、压缩次数与 EMA 速率',
       '按胶囊采样 OKLab 渐变色，严格遵守 256 节点 UI Tree 上限',
       '--codex-mode legacy 自动映射当前布局至旧版内置 tui.status_line',
     ],
