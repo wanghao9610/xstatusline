@@ -618,6 +618,11 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
+### v0.6.0
+
+- **Weekly-Only Quotas Without Fake 5h**: `rate-limit-5h` is now omitted when no 5h bucket is reported (weekly-only plans on Claude, Codex, and AGY) instead of showing the v0.4.0 dimmed `5h 0%` baseline.
+- **No Cross-Entry Quota Bleed**: Codex takes 5h/weekly from a single best-matching populated rate-limit entry, AGY rolling windows stay within the active model family, disabled Claude/Codex windows are ignored, and the startup cache evicts stale sibling windows.
+
 ### v0.5.0
 
 - **Git & JJ Subprocess Hardening, Single-Flight Locks & Adaptive Background Refresh**: Replaced `execFile` with detached process-group `SIGKILL` + pipe cleanup (`bounded-spawn.ts`) and cross-process single-flight locks (`proc-lock.ts`, tracking `workerPid` and live/D-state `childPids`) shared across Claude, AGY, Grok, and Codex MCP. One-shot `render` now enforces a 300ms soft budget and automatically transitions slow repos to zero-blocking foreground rendering backed by a single lock-protected detached `__git-refresh` worker.

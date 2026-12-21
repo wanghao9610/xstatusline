@@ -618,6 +618,11 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
+### v0.6.0
+
+- **仅周额度订阅不再伪造 5h**：未上报 5h 额度时（Claude、Codex、AGY 的仅周额度套餐），`rate-limit-5h` 直接隐藏，不再显示 v0.4.0 引入的暗色 `5h 0%` 基线。
+- **额度不再跨条目串用**：Codex 的 5h/周额度只取自单个最匹配且有数据的限额条目，AGY 的滚动窗口限定在当前模型系列内，忽略 Claude/Codex 中被禁用的窗口，启动缓存会清除过期的同级窗口。
+
 ### v0.5.0
 
 - **Git 与 JJ 子进程加固、跨进程单飞锁与自适应后台刷新**：以独立进程组 `SIGKILL` + 管道销毁（`bounded-spawn.ts`）和跨进程单飞锁（`proc-lock.ts`，追踪 `workerPid` 与存活/D 状态 `childPids`）替代 `execFile`，并在 Claude、AGY、Grok 与 Codex MCP 间共享。一次渲染热路径默认启用 300ms 软预算，慢仓库自动切换为前台零阻塞降级 + 单个受锁保护的后台 `__git-refresh` 刷新。
