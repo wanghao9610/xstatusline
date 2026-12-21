@@ -34,6 +34,14 @@ const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const DIST_CLI = path.join(ROOT_DIR, 'dist', 'cli.js');
 const IS_POSIX = process.platform !== 'win32';
 
+/**
+ * Coarse wall-clock hang guard for renders. GitHub macOS runners can spend 300-1000ms on Node
+ * startup alone, so bounds near the 300ms git soft budget are flaky there. Regressions (spawning
+ * or waiting on git) are caught deterministically by the PID-log / call-log / PPID assertions;
+ * this bound only catches outright hangs (the fake git scripts block for 5-30s).
+ */
+const RENDER_HANG_GUARD_MS = 2_000;
+
 const tempDirs: string[] = [];
 const pidsToCleanup: number[] = [];
 const childrenToCleanup: ChildProcess[] = [];
@@ -144,7 +152,13 @@ function runDistCli(
   args: string[],
   stdinText: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ code: number | null; stdout: string; stderr: string; elapsedMs: number }> {
+): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  elapsedMs: number;
+  pid: number | undefined;
+}> {
   const start = performance.now();
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [DIST_CLI, ...args], {
@@ -171,6 +185,7 @@ function runDistCli(
         stdout,
         stderr,
         elapsedMs: performance.now() - start,
+        pid: child.pid,
       });
     });
     child.stdin.end(stdinText);
@@ -320,7 +335,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
         env,
       );
       expect(followUp.code).toBe(0);
-      expect(followUp.elapsedMs).toBeLessThan(500);
+      expect(followUp.elapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
       expect(followUp.stdout).toContain('main');
       expect(followUp.stdout).not.toContain('✓');
       expect(readNonEmptyLines(pidLogPath).length).toBe(beforeFollowUpCount);
@@ -499,7 +514,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
         [
           '#!/bin/sh',
           'MODE=$(cat "$FAKE_GIT_MODE_FILE" 2>/dev/null || echo "hang")',
-          'echo "CALL:$MODE:$*" >> "$FAKE_GIT_LOG"',
+          'echo "CALL:$MODE:ppid=$PPID:$*" >> "$FAKE_GIT_LOG"',
           'if [ "$MODE" = "hang" ]; then',
           "  trap '' TERM",
           '  sleep 30 &',
@@ -569,13 +584,16 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       fs.writeFileSync(modeFilePath, 'slow-dirty', 'utf8');
       fs.writeFileSync(callLogPath, '', 'utf8');
 
-      // Step 3: Foreground render returns IMMEDIATELY (< 450ms, well below 500ms fake git sleep)
-      // while spawning 1 detached `__git-refresh` worker.
+      // Step 3: Foreground render returns immediately without spawning or waiting on git itself
+      // (git is spawned directly, so the fake git's $PPID attributes each call to its spawner),
+      // while spawning 1 detached `__git-refresh` worker that runs the 500ms fake git.
       const fgRes = await runDistCli(['render', '--plain', '--config', configPath], payload, env);
       expect(fgRes.code).toBe(0);
-      expect(fgRes.elapsedMs).toBeLessThan(450);
+      expect(fgRes.pid).toBeGreaterThan(0);
+      expect(fgRes.elapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
       expect(fgRes.stdout).toContain('main');
       expect(fgRes.stdout).not.toContain('✓');
+      expect(fgRes.stdout).not.toContain('*+2');
 
       // Step 4: Wait for detached `__git-refresh` worker to finish warming disk cache
       const warmed = await waitForCondition(
@@ -598,6 +616,8 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
 
       // Step 5: Verify detached worker passed `--untracked-files=no --ignore-submodules=dirty` directly
       const refreshCalls = readNonEmptyLines(callLogPath);
+      expect(refreshCalls.length).toBeGreaterThan(0);
+      expect(refreshCalls.filter((line) => line.includes(`:ppid=${fgRes.pid}:`))).toEqual([]);
       const statusCalls = refreshCalls.filter((line) => line.includes(' status '));
       expect(statusCalls).toHaveLength(1);
       expect(statusCalls[0]).toContain('--untracked-files=no');
@@ -608,7 +628,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       fs.writeFileSync(callLogPath, '', 'utf8');
       const warmRes = await runDistCli(['render', '--plain', '--config', configPath], payload, env);
       expect(warmRes.code).toBe(0);
-      expect(warmRes.elapsedMs).toBeLessThan(450);
+      expect(warmRes.elapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
       expect(warmRes.stdout).toContain('main');
       expect(warmRes.stdout).toContain('*+2');
       expect(readNonEmptyLines(callLogPath)).toHaveLength(0);
@@ -1333,7 +1353,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
         const mcpElapsedMs = performance.now() - mcpStart;
 
         const lockedTreeJson = JSON.stringify(lockedTree);
-        expect(mcpElapsedMs).toBeLessThan(300);
+        expect(mcpElapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
         expect(lockedTreeJson).toContain('main');
         expect(lockedTreeJson).not.toContain('✓');
         expect(readNonEmptyLines(gitLogPath)).toHaveLength(0);
@@ -1357,7 +1377,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
         });
         const renderElapsedMs = performance.now() - renderStart;
         expect(exitCode).toBe(0);
-        expect(renderElapsedMs).toBeLessThan(300);
+        expect(renderElapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
         expect(renderOut).toContain('main');
         expect(renderOut).not.toContain('✓');
         expect(readNonEmptyLines(gitLogPath)).toHaveLength(0);
