@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs';
+import nodeModule from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -18,6 +19,7 @@ import {
   type PrimaryHarnessId,
 } from './core/types.js';
 import { APP_VERSION } from './core/version.js';
+import { COMPILE_CACHE_SUBDIR, getDefaultCacheDir, isSecureCacheDir } from './enrichers/cache.js';
 import { THEME_IDS, type ThemeId } from './render/themes.js';
 
 const THEME_SET = new Set<string>(THEME_IDS);
@@ -936,7 +938,36 @@ function isDirectExecution(): boolean {
   }
 }
 
+/**
+ * Enable Node's on-disk V8 compile cache (Node >= 22.1) so the lazily imported render chunks
+ * skip recompilation on every statusline refresh. Stored in the private `0o700` xstatusline
+ * cache directory (not the shared `os.tmpdir()` default); an explicit `NODE_COMPILE_CACHE`
+ * is honored as-is and `NODE_DISABLE_COMPILE_CACHE` still disables it. Feature-detected
+ * (no-op on Node 20) and never throws.
+ */
+function enableCompileCacheSafely(): void {
+  try {
+    const enable = (nodeModule as { enableCompileCache?: (cacheDir?: string) => unknown })
+      .enableCompileCache;
+    if (typeof enable !== 'function') {
+      return;
+    }
+    if (process.env.NODE_COMPILE_CACHE?.trim()) {
+      enable();
+      return;
+    }
+    const cacheDir = path.join(getDefaultCacheDir(), COMPILE_CACHE_SUBDIR);
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    if (isSecureCacheDir(cacheDir, { requirePrivateMode: true })) {
+      enable(cacheDir);
+    }
+  } catch {
+    // Compile cache is a pure optimization.
+  }
+}
+
 if (isDirectExecution()) {
+  enableCompileCacheSafely();
   let forceExitNeeded = false;
   void runCli(process.argv.slice(2), {
     onForceExitNeeded: () => {

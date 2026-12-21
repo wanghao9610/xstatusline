@@ -7,7 +7,6 @@ import {
   recordClaudeHookEvent,
 } from '../enrichers/claude-hooks.js';
 import { renderJsonDebug } from '../render/plain.js';
-import { maybeScheduleBackgroundUpdate } from '../update/updater.js';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS = 300;
@@ -162,7 +161,9 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
 
     // Opt-in automatic update scheduling: runs strictly AFTER stdout output, only when
     // `update.mode === 'auto'`, throttled to once per checkIntervalHours via private cache.
+    // The updater (and its network stack) is loaded only when auto-update is enabled.
     if (!options.skipEnrichers && result.config.update?.mode === 'auto') {
+      const { maybeScheduleBackgroundUpdate } = await import('../update/updater.js');
       maybeScheduleBackgroundUpdate({
         updateSettings: result.config.update,
         configPath: options.configPath,

@@ -124,6 +124,7 @@ describe('runPipeline & renderPreviewForHarness', () => {
 
   it('enriches git info in runPipeline when skipEnrichers is false', async () => {
     const repoDir = createTempDir('xsl-pipe-git-');
+    const cacheDir = createTempDir('xsl-pipe-git-cache-');
     execFileSync('git', ['init', '-b', 'feat/pipeline'], { cwd: repoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
     execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
@@ -138,7 +139,7 @@ describe('runPipeline & renderPreviewForHarness', () => {
         output_style: { name: 'default' },
         model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
       },
-      { config: createDefaultConfig(), terminalWidth: 120 },
+      { config: createDefaultConfig(), terminalWidth: 120, cacheDir },
     );
 
     expect(res.status.vcs?.branch).toBe('feat/pipeline');

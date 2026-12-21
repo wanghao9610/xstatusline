@@ -15,7 +15,6 @@ import {
   enrichClaudeSettings,
   readClaudeLocalGlobalConfig,
 } from '../enrichers/claude-settings.js';
-import { enrichClaudeStatus } from '../enrichers/claude-status.js';
 import {
   enrichCodexRolloutCompactions,
   enrichCodexSubagentTokens,
@@ -324,6 +323,7 @@ async function renderFromContext(
   allowCustomCommands?: boolean,
   configWarnings?: string[],
   hasAbandonedChildren?: boolean,
+  cacheDir?: string,
 ): Promise<PipelineResult> {
   const theme = getTheme(resolvedConfig.theme);
   const icons = getIconSet(resolvedConfig.iconStyle);
@@ -335,6 +335,7 @@ async function renderFromContext(
     icons,
     now,
     ...(allowCustomCommands !== undefined ? { allowCustomCommands } : {}),
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
   };
 
   const renderOpts = configWarnings && configWarnings.length > 0 ? { configWarnings } : undefined;
@@ -449,6 +450,14 @@ export async function runPipeline(
   const resolvedConfig = resolveConfigForHarness(rawConfig, status.harness.id);
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
   let hasAbandonedChildren = false;
+  const explicitCacheDir = options?.cacheDir?.trim() || undefined;
+  const envCacheDir =
+    !explicitCacheDir && options?.env && options.env !== process.env
+      ? getDefaultCacheDir(options.env)
+      : undefined;
+  const effectiveCacheDir =
+    explicitCacheDir ??
+    (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
 
   if (!options?.skipEnrichers) {
     const softBudgetMs =
@@ -458,14 +467,6 @@ export async function runPipeline(
         ? Math.max(1, Math.floor(options.gitSoftTimeoutMs))
         : undefined;
     const softDeadlineMs = softBudgetMs !== undefined ? startMs + softBudgetMs : undefined;
-    const explicitCacheDir = options?.cacheDir?.trim() || undefined;
-    const envCacheDir =
-      !explicitCacheDir && options?.env && options.env !== process.env
-        ? getDefaultCacheDir(options.env)
-        : undefined;
-    const effectiveCacheDir =
-      explicitCacheDir ??
-      (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
     const gitRequirements = resolveGitProbeRequirements(resolvedConfig);
     const needVcs = gitRequirements !== null;
     const needTurns = activeWidgets.has('turn-count');
@@ -502,7 +503,13 @@ export async function runPipeline(
     const needClaudeStatus = status.harness.id === 'claude' && activeWidgets.has('claude-status');
     const needClaudeSettings =
       status.harness.id === 'claude' && hasAnyWidget(activeWidgets, CLAUDE_SETTINGS_WIDGET_TYPES);
-    const claudeSettingsOpts = options?.env ? { env: options.env } : undefined;
+    const claudeSettingsOpts =
+      options?.env || effectiveCacheDir !== undefined
+        ? {
+            ...(options?.env ? { env: options.env } : {}),
+            ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+          }
+        : undefined;
     // Resolve local Claude `.claude.json` once before `enrichStartupCache` so startup-cache
     // lookups and writes use the email-scoped key and `enrichClaudeSettings` never re-reads
     // `.claude.json` (`enrichClaudeSettings` still runs after `enrichTranscript` and
@@ -519,6 +526,7 @@ export async function runPipeline(
       }
     }
 
+    const statusBeforeEnrich = status;
     const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
       await Promise.allSettled([
         needVcs
@@ -561,12 +569,16 @@ export async function runPipeline(
               ...(options?.env ? { env: options.env } : {}),
             })
           : Promise.resolve(status),
+        // Loaded on demand: `claude-status` pulls in `http`/`https`/`net`/`tls` (~30ms of
+        // module loading) that the hot render path must not pay unless the widget is active.
         needClaudeStatus
-          ? enrichClaudeStatus(status, {
-              now,
-              cacheDir: effectiveCacheDir,
-              ...(options?.env ? { env: options.env } : {}),
-            })
+          ? import('../enrichers/claude-status.js').then(({ enrichClaudeStatus }) =>
+              enrichClaudeStatus(statusBeforeEnrich, {
+                now,
+                cacheDir: effectiveCacheDir,
+                ...(options?.env ? { env: options.env } : {}),
+              }),
+            )
           : Promise.resolve(status),
       ]);
 
@@ -755,6 +767,7 @@ export async function runPipeline(
     options?.allowCustomCommands,
     configWarnings,
     hasAbandonedChildren,
+    effectiveCacheDir,
   );
 }
 
