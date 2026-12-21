@@ -40,6 +40,26 @@ export interface SaveConfigResult {
 }
 
 export const MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+/** Upper bound for the hot-path `settings.json` read (far above any realistic config). */
+export const MAX_CONFIG_BYTES = 4 * 1024 * 1024;
+
+/**
+ * `O_NONBLOCK` keeps `open()` from blocking forever on a FIFO with no writer; it has no effect
+ * on regular files. Falls back to `'r'` on Windows (no FIFOs reachable through plain paths) and
+ * in the browser preview build, whose `fs` shim has no `constants`.
+ */
+function resolveNonBlockingReadFlags(): number | string {
+  const constants = (fs as { constants?: Partial<typeof fs.constants> }).constants;
+  if (
+    typeof process !== 'undefined' &&
+    process.platform !== 'win32' &&
+    typeof constants?.O_RDONLY === 'number' &&
+    typeof constants.O_NONBLOCK === 'number'
+  ) {
+    return constants.O_RDONLY | constants.O_NONBLOCK;
+  }
+  return 'r';
+}
 
 const DANGEROUS_OBJECT_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
 
@@ -91,7 +111,7 @@ export function readRegularFileBounded(
 ): string {
   let fd: number;
   try {
-    fd = fs.openSync(filePath, 'r');
+    fd = fs.openSync(filePath, resolveNonBlockingReadFlags());
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') {
@@ -275,7 +295,13 @@ export function loadConfigSafe(options: ConfigLoadOptions = {}): LoadConfigResul
 
   let rawText: string;
   try {
-    rawText = fs.readFileSync(targetPath, 'utf8');
+    rawText = readRegularFileBounded(targetPath, MAX_CONFIG_BYTES, {
+      missing: 'file does not exist',
+      directory: 'path is a directory',
+      nonRegular: 'not a regular file',
+      tooLarge: `file exceeds ${MAX_CONFIG_BYTES} bytes`,
+      readFailedPrefix: 'read failed',
+    });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     warnings.push(`Failed to read config at ${targetPath}: ${msg}. Using defaults.`);

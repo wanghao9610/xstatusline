@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -695,6 +696,24 @@ describe('config store & resolveConfigForHarness', () => {
     grokResolved.lines[0]![0]!.fg = '#ff0000';
     expect(config).toEqual(snapshotBefore);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'never blocks on a FIFO or reads an oversized config file on the hot path',
+    () => {
+      const fifoPath = path.join(tempDir, 'fifo-settings.json');
+      execFileSync('mkfifo', [fifoPath]);
+      const fifo = loadConfigSafe({ configPath: fifoPath });
+      expect(fifo.hasError).toBe(true);
+      expect(fifo.warnings.join('\n')).toContain('not a regular file');
+      expect(fifo.config).toEqual(createDefaultConfig());
+
+      const hugePath = path.join(tempDir, 'huge-settings.json');
+      fs.writeFileSync(hugePath, `{"pad":"${'x'.repeat(4 * 1024 * 1024)}"}`);
+      const huge = loadConfigSafe({ configPath: hugePath });
+      expect(huge.hasError).toBe(true);
+      expect(huge.warnings.join('\n')).toContain('exceeds');
+    },
+  );
 
   it('safely loads missing/corrupted configs and saves atomically with optional .bak backup', () => {
     const configPath = path.join(tempDir, 'xstatusline', 'settings.json');
