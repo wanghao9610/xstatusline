@@ -4,11 +4,15 @@ import path from 'node:path';
 import { getContextWindowMeta, setContextWindowMeta } from '../adapters/shared.js';
 import { expandHome } from '../config/defaults.js';
 import type { NormalizedStatusContext } from '../core/types.js';
-import { hashCacheKey } from './cache.js';
+import { getDefaultCacheDir, hashCacheKey, readCache, writeCache } from './cache.js';
 
 export const CLAUDE_DEFAULT_USABLE_RATIO = 0.8;
 export const CLAUDE_AUTO_COMPACT_WINDOW_MIN = 100_000;
 const MAX_SETTINGS_FILE_BYTES = 2 * 1024 * 1024;
+// `~/.claude.json` also stores per-project history and routinely grows past several MiB.
+const MAX_CLAUDE_GLOBAL_CONFIG_BYTES = 64 * 1024 * 1024;
+const CLAUDE_GLOBAL_CONFIG_CACHE_NAMESPACE = 'claude-global-config';
+const CLAUDE_GLOBAL_CONFIG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const TOKEN_COUNT_RE = /^(\d+(?:[,_]\d+)*(?:\.\d+)?|\.\d+)\s*([kKmM])?$/;
 
 export interface ClaudeSettingsOptions {
@@ -29,6 +33,8 @@ export interface ClaudeSettingsOptions {
    * inspected `.claude.json` and found no valid boolean, avoiding a duplicate disk read).
    */
   legacyAutoCompactEnabled?: boolean | null;
+  /** Optional isolated cache directory (fields extracted from large `.claude.json` files). */
+  cacheDir?: string;
 }
 
 export interface ClaudeLayeredSettings {
@@ -155,10 +161,13 @@ function parseTokenCount(raw: unknown): number | undefined {
   return scaled;
 }
 
-function readJsonRecordSafe(filePath: string): Record<string, unknown> | null {
+function readJsonRecordSafe(
+  filePath: string,
+  maxBytes: number = MAX_SETTINGS_FILE_BYTES,
+): Record<string, unknown> | null {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > MAX_SETTINGS_FILE_BYTES) {
+    if (!stat.isFile() || stat.size > maxBytes) {
       return null;
     }
     const raw = fs.readFileSync(filePath, 'utf8');
@@ -720,6 +729,90 @@ export interface ClaudeLocalGlobalConfig {
  * and legacy top-level `autoCompactEnabled`) in a single disk pass without network calls.
  * Never throws.
  */
+function extractClaudeGlobalConfigFields(parsed: Record<string, unknown>): ClaudeLocalGlobalConfig {
+  const email = isRecord(parsed.oauthAccount)
+    ? asTrimmedString(parsed.oauthAccount.emailAddress)
+    : undefined;
+  const autoCompactEnabled = asBoolean(parsed.autoCompactEnabled);
+  return {
+    ...(email ? { accountEmail: email } : {}),
+    ...(autoCompactEnabled !== undefined ? { autoCompactEnabled } : {}),
+  };
+}
+
+/**
+ * Cache location for fields extracted from large `.claude.json` files, or `null` to skip
+ * caching (explicit `homeDir` overrides without a `cacheDir` stay fully isolated on disk).
+ */
+function resolveGlobalConfigCacheOptions(
+  options?: ClaudeSettingsOptions,
+): { cacheDir?: string } | null {
+  const explicit = options?.cacheDir?.trim();
+  if (explicit) {
+    return { cacheDir: explicit };
+  }
+  if (options?.homeDir?.trim()) {
+    return null;
+  }
+  if (options?.env && options.env !== process.env) {
+    return { cacheDir: getDefaultCacheDir(options.env) };
+  }
+  return {};
+}
+
+/**
+ * Read `oauthAccount.emailAddress` and top-level `autoCompactEnabled` from one `.claude.json`.
+ * Files above the 2 MiB settings cap (up to 64 MiB) are still read, and their extracted fields
+ * are cached keyed by path, inode, size, and mtime so unchanged large files are parsed once.
+ */
+function readClaudeGlobalConfigFile(
+  filePath: string,
+  options?: ClaudeSettingsOptions,
+): ClaudeLocalGlobalConfig | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_CLAUDE_GLOBAL_CONFIG_BYTES) {
+    return null;
+  }
+  if (stat.size <= MAX_SETTINGS_FILE_BYTES) {
+    const parsed = readJsonRecordSafe(filePath);
+    return parsed ? extractClaudeGlobalConfigFields(parsed) : null;
+  }
+
+  const cacheOptions = resolveGlobalConfigCacheOptions(options);
+  const cacheKey = `${filePath}\0${stat.ino}\0${stat.size}\0${stat.mtimeMs}`;
+  if (cacheOptions) {
+    const cached = readCache<ClaudeLocalGlobalConfig>(
+      CLAUDE_GLOBAL_CONFIG_CACHE_NAMESPACE,
+      cacheKey,
+      CLAUDE_GLOBAL_CONFIG_CACHE_TTL_MS,
+      cacheOptions,
+    );
+    if (cached && typeof cached === 'object') {
+      return cached;
+    }
+  }
+  const parsed = readJsonRecordSafe(filePath, MAX_CLAUDE_GLOBAL_CONFIG_BYTES);
+  if (!parsed) {
+    return null;
+  }
+  const fields = extractClaudeGlobalConfigFields(parsed);
+  if (cacheOptions) {
+    writeCache(
+      CLAUDE_GLOBAL_CONFIG_CACHE_NAMESPACE,
+      cacheKey,
+      fields,
+      CLAUDE_GLOBAL_CONFIG_CACHE_TTL_MS,
+      cacheOptions,
+    );
+  }
+  return fields;
+}
+
 export function readClaudeLocalGlobalConfig(
   options?: ClaudeSettingsOptions,
 ): ClaudeLocalGlobalConfig {
@@ -728,21 +821,15 @@ export function readClaudeLocalGlobalConfig(
     let accountEmail: string | undefined;
     let autoCompactEnabled: boolean | undefined;
     for (const candidatePath of candidates) {
-      const parsed = readJsonRecordSafe(candidatePath);
-      if (!parsed) {
+      const fields = readClaudeGlobalConfigFile(candidatePath, options);
+      if (!fields) {
         continue;
       }
-      if (accountEmail === undefined && isRecord(parsed.oauthAccount)) {
-        const email = asTrimmedString(parsed.oauthAccount.emailAddress);
-        if (email) {
-          accountEmail = email;
-        }
+      if (accountEmail === undefined && fields.accountEmail) {
+        accountEmail = fields.accountEmail;
       }
-      if (autoCompactEnabled === undefined) {
-        const legacyAutoCompact = asBoolean(parsed.autoCompactEnabled);
-        if (legacyAutoCompact !== undefined) {
-          autoCompactEnabled = legacyAutoCompact;
-        }
+      if (autoCompactEnabled === undefined && fields.autoCompactEnabled !== undefined) {
+        autoCompactEnabled = fields.autoCompactEnabled;
       }
       if (accountEmail !== undefined && autoCompactEnabled !== undefined) {
         break;

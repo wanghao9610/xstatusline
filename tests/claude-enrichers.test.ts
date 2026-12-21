@@ -19,6 +19,7 @@ import {
   getClaudeConfigDir,
   readClaudeLayeredSettings,
   readClaudeLocalAccountEmail,
+  readClaudeLocalGlobalConfig,
   readClaudeSessionRegistryName,
   resolveClaudeUsableContextRatio,
 } from '../src/enrichers/claude-settings.js';
@@ -91,6 +92,48 @@ afterEach(() => {
 // 1. claude-settings.ts
 // ============================================================================
 describe('claude-settings enricher', () => {
+  it('reads accountEmail from a .claude.json larger than 2 MiB and caches the extracted fields', () => {
+    const homeDir = createTempDir('xsl-big-claude-json-');
+    const cacheDir = createTempDir('xsl-big-claude-json-cache-');
+    const projects: Record<string, unknown> = {};
+    for (let i = 0; i < 400; i += 1) {
+      projects[`/work/project-${i}`] = { history: ['x'.repeat(8 * 1024)] };
+    }
+    const claudeJsonPath = path.join(homeDir, '.claude.json');
+    writeJson(claudeJsonPath, {
+      projects,
+      autoCompactEnabled: false,
+      oauthAccount: { emailAddress: 'big@example.com' },
+    });
+    expect(fs.statSync(claudeJsonPath).size).toBeGreaterThan(2 * 1024 * 1024);
+
+    const env = { HOME: homeDir };
+    expect(readClaudeLocalGlobalConfig({ env, cacheDir })).toEqual({
+      accountEmail: 'big@example.com',
+      autoCompactEnabled: false,
+    });
+    const cacheFiles = fs
+      .readdirSync(cacheDir)
+      .filter((name) => name.startsWith('claude-global-config-'));
+    expect(cacheFiles).toHaveLength(1);
+
+    // An unchanged file is served from the field cache (proved by corrupting the cached value).
+    const cachePath = path.join(cacheDir, cacheFiles[0]!);
+    const envelope = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
+      value: Record<string, unknown>;
+    };
+    envelope.value = { accountEmail: 'cached@example.com' };
+    fs.writeFileSync(cachePath, JSON.stringify(envelope), 'utf8');
+    expect(readClaudeLocalGlobalConfig({ env, cacheDir }).accountEmail).toBe('cached@example.com');
+
+    // A rewritten file (new size/mtime) is parsed again.
+    writeJson(claudeJsonPath, { projects, oauthAccount: { emailAddress: 'new@example.com' } });
+    expect(readClaudeLocalGlobalConfig({ env, cacheDir }).accountEmail).toBe('new@example.com');
+
+    // Explicit homeDir overrides (no cacheDir) still read large files, without disk caching.
+    expect(readClaudeLocalAccountEmail({ env: {}, homeDir })).toBe('new@example.com');
+  });
+
   it('resolves getClaudeConfigDir honoring CLAUDE_CONFIG_DIR (~ expansion) and isolated homeDir', () => {
     const fakeHome = createTempDir('xsl-home-');
 
