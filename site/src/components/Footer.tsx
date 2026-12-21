@@ -2,7 +2,7 @@ import type { JSX } from 'react';
 import { pickLocale, type Locale } from '../data/i18n';
 import '../styles/sections-detail.css';
 
-const VERSION = typeof __XSL_VERSION__ !== 'undefined' ? __XSL_VERSION__ : '0.6.0';
+const VERSION = typeof __XSL_VERSION__ !== 'undefined' ? __XSL_VERSION__ : '0.6.1';
 
 export function Footer({ locale }: { locale: Locale }): JSX.Element {
   return (
