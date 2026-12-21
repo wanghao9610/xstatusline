@@ -618,56 +618,7 @@ See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for general contribution guidelines.
 <a id="changelog"></a>
 ## ◈ Changelog
 
-### v0.6.0
-
-- **Weekly-Only Quotas Without Fake 5h**: `rate-limit-5h` is now omitted when no 5h bucket is reported (weekly-only plans on Claude, Codex, and AGY) instead of showing the v0.4.0 dimmed `5h 0%` baseline.
-- **No Cross-Entry Quota Bleed**: Codex takes 5h/weekly from a single best-matching populated rate-limit entry, AGY rolling windows stay within the active model family, disabled Claude/Codex windows are ignored, and the startup cache evicts stale sibling windows.
-
-### v0.5.0
-
-- **Git & JJ Subprocess Hardening, Single-Flight Locks & Adaptive Background Refresh**: Replaced `execFile` with detached process-group `SIGKILL` + pipe cleanup (`bounded-spawn.ts`) and cross-process single-flight locks (`proc-lock.ts`, tracking `workerPid` and live/D-state `childPids`) shared across Claude, AGY, Grok, and Codex MCP. One-shot `render` now enforces a 300ms soft budget and automatically transitions slow repos to zero-blocking foreground rendering backed by a single lock-protected detached `__git-refresh` worker.
-- **On-Demand Capability Probing, `-uno` Self-Healing & Exponential Backoff**: Active widgets now drive exact Git probe capabilities (zero subprocesses for branch/sha/worktree/root-dir, direct `.git/config` remote parsing, `probedCapabilities` cache isolation). Added `git-changes.untrackedFiles` (`auto` | `normal` | `no`), replaced the 2s degraded cap with `15s → 300s` exponential backoff (early-breaking on `.git/HEAD` / `.git/index` / `.jj` mtime changes), added `XSTATUSLINE_GIT_MODE=auto|head-only|off`, and suppressed false clean `✓` via `statusUnavailable: true`.
-- **Bilingual Website, Live Playground & TUI Fix**: Shipped the interactive bilingual site/playground (`site/`) and synchronized TUI input lock transitions.
-
-### v0.4.0
-
-- **Accurate Session Token Totals with Subagents (Claude, AGY, Codex)**: `tokens-input` is now cache-inclusive (non-cached + cache read + cache write) so `in + out = tot`; Claude subagent transcripts (`<session>/subagents/agent-*.jsonl`), AGY child conversations (recursive, from `.system_generated/subagents/`), and Codex child threads (guardian reviews and multi-agent workers linked by `parent_thread_id`, forked history excluded) are now added to `tokens-input` / `tokens-output` / `tokens-total`. Grok already counted both and is unchanged.
-- **AGY Context-Scoped Payload Detection**: AGY 1.5.x `total_input_tokens` is recognized as the live context, so token totals come from full-session transcripts and `context-length` uses AGY's own context size (matching its percentage).
-- **Dimmed `rate-limit-5h` Reset Baseline**: On weekly-only quota payloads `rate-limit-5h` shows a muted `0%` baseline instead of disappearing, with a new `hideWhenZero` option.
-
-### v0.3.2
-
-- **Complete TUI Widget Options & Aligned Host Refresh UX**: Exposed every remaining widget-specific option across 15 widgets plus universal `numberFormat`, `maxLength`, `priority`, and `excludeFromAutoAlign` controls in `WidgetConfigModal`; aligned Claude/Grok refresh presets (`1s`/`2s`/`5s`/`10s`/`30s`/`60s`), auto-configured 5s refresh on `install claude`/`install grok`, added read-only AGY/Codex Host Parameters, and linked `HarnessOverridesMenu` (`P`) directly to Host Parameters.
-- **Auto-Named Session Titles, Widget Defaults & Color Alignment**: Enriched `session-name` from Claude transcripts/session registry and AGY `annotations/*.pbtxt`; added muted/dim empty placeholders (`hideWhenEmpty`) and matching `widgets.session` colors for `session-name` & `session-id`, default `tot` prefix (+ opt-in `showIcon`) for `tokens-total`, and harness-matched default colors for `version`.
-- **Multi-Line Codex UI & Enricher Refresh Hardening**: Added multi-line `col` layout and post-timeout render recovery for Codex MCP, hardened Git/JJ/PR/CI mtime fingerprints and transient-failure backoff, added atomic fetch locking and 60s TTL for Grok usage, fixed AGY/Grok live session clocks, and guarded AGY epoch-0 resets & stale `startup-cache` quota downgrades.
-
-### v0.3.1
-
-- **Claude Code 2.1.x Context-Scoped Token Totals**: Claude Code 2.1.x reports `context_window.total_*_tokens` for the last API call rather than the session. `token-speed` no longer collapses below ~10 tok/s (full-session transcript output ÷ cumulative API time), and `tokens-input` / `tokens-output` / `tokens-total` now show full-session transcript sums instead of the current context.
-- **`full-until-compact` on 1M-Context Models**: The auto-compact notice reservation now triggers on `<= 60k` tokens of headroom instead of a fixed `70%`, so 1M-context sessions keep full width (and the 5h/7d quota widgets) until ~94%.
-
-### v0.3.0
-
-- **Account-Safety Hardening (Zero OAuth Token Harvesting)**: Removed the Claude OAuth Usage API enricher (`claude-usage.ts`), Grok's direct `auth.json` / billing HTTP API fallback, the OAuth-only `extra-usage` widget (`76 → 75` widgets), and `fable` quota options so `xstatusline` never extracts provider OAuth tokens or calls private quota/billing endpoints directly. Quota telemetry now relies strictly on official host `stdin`/MCP payloads, official `grok usage --json`, and purely local caches (`startup-cache` & `usage-history`).
-- **Cross-Harness Context, Cache & Speed Accuracy**: Aligned context window calculations (including Claude 2.1+ `modelSettings.autoCompactWindow`), unified prompt cache semantics and full-session transcript aggregation, and eliminated token throughput spikes across all 4 harnesses.
-- **Git/MCP Latency & Runtime Hardening**: Added 3-tier Git timeout fallback with stale cache recovery and background probing, bounded Codex MCP width probing, Turn-0 rate limit hydration, and TUI/updater reliability fixes.
-
-### v0.2.0
-
-- **28 New Widgets & Cross-Harness Unlocks**: Expanded built-in widgets across all 5 categories — adding `session-id`, `active-agent`, `artifacts`, `background-tasks`, `pending-input`, `profile`, `skills`, `voice-status`, `remote-control`, `claude-status`, `context-window`, `exceeds-200k`, `compaction-count`, `cache-io`, `cache-misses`, `last-cache-miss`, `spend-limit`, `model-quota`, `quota-timer`, `added-dirs`, `git-root-dir`, `git-sha`, `git-ci-status`, `git-fork`, `vcs-revision`, `free-memory`, `terminal-width`, and `link`. Unlocked Codex stateful MCP timing (`session-clock`, `turn-timer`, `turn-count`), Claude `sandbox`/`account`, Grok `account`/`spend-limit`, AGY `hg` VCS & `Accept Edits`, and `line` bar styles + time cursors (`▏`).
-- **Manual & Automatic Updates (`xsl update` & `UpdateModal`)**: Added the `xsl update` CLI command (`--check`, `--status`, `--dry-run`, `--yes`, `--force`, `--version`, `--channel`, `--method`, `--mode`, `--interval`), dual-source release checks (npm Registry + GitHub Releases fallback) with install-method detection and opt-in background auto-updates (`update.mode: "notify" | "auto" | "off"`), plus the interactive TUI **Update Manager** (`u` on Main Menu / Terminal Options).
-- **11 Curated Themes & OKLab Foreground Gradients**: Added 4 WCAG AA themes (`monokai`, `solarized`, `one-dark`, `nord-aurora`), a shared zero-dependency OKLab gradient engine (`gradient:<preset>` across 15 presets or custom hex stops for per-widget and whole-line foregrounds, with per-pill sampling on Codex UI Trees), unified `numberFormat` (`precise`/`compact`/`whole`), `minimalistMode`, `dim: "parens"`, `defaultPaddingSide`, `inheritSeparatorColors`, `excludeFromAutoAlign`, and corrupt `settings.json` preservation with `[! config error]` warnings.
-- **Lazy Phase 2 Enrichers & `--hook` Integration**: Added shared HTTP/HTTPS/SOCKS5 proxy transport, read-only Jujutsu (`jj --ignore-working-copy`), `.git` mtime-aware caching & upstream fork detection, `gh`/`glab` CI check rollups, Claude layered settings (`CLAUDE_CONFIG_DIR`), silent `xsl --hook` / `xsl hook` skills tracking, `status.claude.com` 48h health strip, and 30m rolling local quota forecasting.
-- **Host Parameter Installers, TUI Studio Upgrades & `ccstatusline` v4 + Merge Import**: Added `--refresh-interval`, `--[no-]hide-vim-indicator`, `--[no-]stack-with-default`, `--sync-hooks`, `CLAUDE_CONFIG_DIR` support, Codex legacy item auto-mapping, `ccstatusline` v1–v4 migration, `xsl import --merge`, and TUI Gradient Picker / Host Params / Merge / corrupt-config recovery confirmation.
-
-### v0.1.0 — Initial Release
-
-- **Multi-Harness Adapters & Codex MCP Server**: Native support for **Claude Code**, **Antigravity CLI (`agy`)**, **Grok CLI**, **Codex CLI (`>=0.173.0`)** via a built-in zero-dependency stdio JSON-RPC 2.0 MCP UI-Tree server (with live `settings.json` hot-reload and `--codex-mode legacy` fallback), plus a `generic` adapter with automatic payload detection.
-- **47 Built-In Widgets & Local Enrichers**: Full coverage across Harness & Session (18), Model/Context/Tokens/Cache (12), Cost & Quota (7), Workspace & Git (6), and Layout & Custom (4) widgets, backed by cached local Git, transcript, Grok quota, 15-minute startup hydration, and opt-in `gh`/`glab` PR/MR enrichers with turn-0 zero-baseline stability.
-- **Themes, Powerline & Sub-50ms Rendering**: 7 built-in themes (`catppuccin-mocha`, `tokyo-night`, `nord`, `dracula`, `gruvbox`, `default`, `minimal`), 5 Powerline separator styles (`arrow`, `round`, `slant`, `thin`, `none`), 5 icon styles, truecolor/256/16/no-color fallback, smart priority truncation, OSC 8 hyperlinks, and strict cold/hot path isolation.
-- **Interactive Ink Studio (`xsl` / `xsl tui`)**: Sticky multi-harness live preview (`Tab` / `1`–`4`, 4-harness Compare Mode `v`, width simulation `w`), adaptive 3-row/1-row Aurora Prism 2D OKLab brand banner, dual-tone `KeyHintBar`, searchable `WidgetPicker`, live-synced `WidgetConfigModal`, `ItemsEditor` inline reordering & `c` widget duplication, ANSI 256 / `#RRGGBB` color pickers, and reusable **Harness Override Scopes**.
-- **Safe Non-Destructive Installers & Diagnostics**: Atomic JSON and comment-preserving TOML updates with `--dry-run` unified diff previews, timestamped `.bak` backups, third-party hook protection, plus `xsl preview`, `xsl doctor`, and redacted `xsl capture` diagnostics.
-- **Portable Export, Share Codes & `ccstatusline` Migration**: Export/import clean JSON, compact `xsl1:...` share codes, stdin pipes, or system clipboard via CLI (`xsl export` / `xsl import`) and TUI, with automatic `ccstatusline` (v1–v3) import and built-in `custom-command` security review gates.
+See [CHANGELOG.md](./CHANGELOG.md) for the full release history, and [GitHub Releases](https://github.com/wanghao9610/xstatusline/releases) for per-version notes.
 
 ---
 

@@ -618,56 +618,7 @@ src/cli.ts  （零静态 react / ink / smol-toml 依赖）
 <a id="更新日志"></a><a id="changelog"></a>
 ## ◈ 更新日志
 
-### v0.6.0
-
-- **仅周额度订阅不再伪造 5h**：未上报 5h 额度时（Claude、Codex、AGY 的仅周额度套餐），`rate-limit-5h` 直接隐藏，不再显示 v0.4.0 引入的暗色 `5h 0%` 基线。
-- **额度不再跨条目串用**：Codex 的 5h/周额度只取自单个最匹配且有数据的限额条目，AGY 的滚动窗口限定在当前模型系列内，忽略 Claude/Codex 中被禁用的窗口，启动缓存会清除过期的同级窗口。
-
-### v0.5.0
-
-- **Git 与 JJ 子进程加固、跨进程单飞锁与自适应后台刷新**：以独立进程组 `SIGKILL` + 管道销毁（`bounded-spawn.ts`）和跨进程单飞锁（`proc-lock.ts`，追踪 `workerPid` 与存活/D 状态 `childPids`）替代 `execFile`，并在 Claude、AGY、Grok 与 Codex MCP 间共享。一次渲染热路径默认启用 300ms 软预算，慢仓库自动切换为前台零阻塞降级 + 单个受锁保护的后台 `__git-refresh` 刷新。
-- **按需能力探测、`-uno` 自愈与指数退避**：按活跃组件精细推导 Git 探测能力（仅分支/SHA/worktree/根目录时零子进程、优先直读 `.git/config`、磁盘缓存记录 `probedCapabilities` 防跨宿主误命中）；新增 `git-changes.untrackedFiles`（`auto` | `normal` | `no`），以 `15s → 300s` 指数退避替代 2s 截断（`.git/HEAD`/`.git/index`/`.jj` mtime 变更可提前解除），新增 `XSTATUSLINE_GIT_MODE=auto|head-only|off`，并通过 `statusUnavailable: true` 避免 `showClean: true` 误报绿色 `✓`。
-- **双语官网、在线演练场与 TUI 修复**：上线双语项目官网与实时配置演练场（`site/`），修复 TUI 输入锁切换同步问题。
-
-### v0.4.0
-
-- **会话 Token 统计修正并计入子代理（Claude、AGY、Codex）**：`tokens-input` 改为包含缓存（非缓存 + 缓存读取 + 缓存写入），保证 `in + out = tot`；Claude 子代理 transcript（`<session>/subagents/agent-*.jsonl`）、AGY 子对话（递归读取 `.system_generated/subagents/`）与 Codex 子线程（通过 `parent_thread_id` 关联的 guardian 审核与多代理线程，排除 fork 继承的历史）现已计入 `tokens-input` / `tokens-output` / `tokens-total`。Grok 原本已正确统计，无需改动。
-- **AGY 上下文口径识别**：识别 AGY 1.5.x 的 `total_input_tokens` 实为当前上下文大小，Token 总量改用全会话 transcript 汇总，`context-length` 改用 AGY 自身的上下文大小（与其百分比一致）。
-- **`rate-limit-5h` 暗色重置基线**：仅有周额度数据时，`rate-limit-5h` 显示暗色 `0%` 基线而不再消失，并新增 `hideWhenZero` 选项。
-
-### v0.3.2
-
-- **全量 TUI 组件自定义选项与宿主刷新体验对齐**：在 `WidgetConfigModal` 补齐全部 15 个组件的剩余专属选项及通用 `numberFormat`、`maxLength`、`priority`、`excludeFromAutoAlign` 配置项；统一 Claude/Grok 刷新频率预设（`1s`/`2s`/`5s`/`10s`/`30s`/`60s`），`install claude`/`install grok` 按需自动启用 5s 刷新，补全 AGY/Codex 只读宿主参数页，并支持在 `HarnessOverridesMenu` 按 `P` 直达宿主参数。
-- **自动会话标题增强、组件默认值与配色对齐**：支持从 Claude transcript/会话注册表与 AGY `annotations/*.pbtxt` 解析自动生成的会话名称；`session-name` 与 `session-id` 空值默认以暗色占位显示（支持 `hideWhenEmpty`）且非空统一使用 `widgets.session` 配色；`tokens-total` 默认带 `tot` 前缀（对齐 `in`/`out` 并支持可选 `showIcon`）；`version` 默认跟随当前宿主品牌色。
-- **Codex 多行布局与增强器刷新加固**：Codex MCP 支持多行 `col` 布局、超时后慢渲染回写与实时终端宽度探测；加固 Git/JJ/PR/CI 的 mtime 指纹与临时故障退避，为 Grok 用量增加 60s 缓存与原子锁防并发重复拉取，修复 AGY/Grok 会话计时缓存，并防护 AGY epoch-0 重置时间与同窗口 `startup-cache` 额度回退。
-
-### v0.3.1
-
-- **Claude Code 2.1.x 上下文口径 Token 统计修正**：Claude Code 2.1.x 的 `context_window.total_*_tokens` 只反映最后一次 API 调用而非整个会话。`token-speed` 不再长期低于 ~10 tok/s（改为全会话 transcript 输出 ÷ 累计 API 时间），`tokens-input` / `tokens-output` / `tokens-total` 改为显示全会话 transcript 汇总值而非当前上下文。
-- **`full-until-compact` 适配 1M 上下文**：为 auto-compact 提示预留宽度改为在剩余 `<= 60k` token 时触发（不再固定 `70%`），1M 上下文会话在约 94% 前保持全宽，5h/7d 额度组件不再被挤掉。
-
-### v0.3.0
-
-- **账号安全加固（彻底移除 OAuth 凭证复用）**：完全移除 Claude OAuth Usage API 增强器（`claude-usage.ts`）、Grok 直读 `auth.json` / 账单 HTTP 回退路径、纯 OAuth 组件 `extra-usage`（`76 → 75` 个组件）及 `fable` 配额选项，杜绝第三方复用 OAuth Token 调用私有接口触发风控/封号的风险；额度数据全面回归官方宿主 `stdin`/MCP 下发、官方 `grok usage --json` 与纯本地缓存（`startup-cache`、`usage-history`）。
-- **跨宿主上下文、缓存与速率准确性对齐**：对齐 4 个宿主的上下文窗口计算（支持 Claude 2.1+ `modelSettings.autoCompactWindow`），统一提示词缓存语义与全会话 transcript 聚合，并消除各宿主下的 token 吞吐量毛刺。
-- **Git/MCP 延迟与运行时加固**：新增 3 级 Git 超时回退、过期缓存恢复与后台异步探测，限制 Codex MCP 宽度探测耗时，完善 Turn-0 限流预热及 TUI/更新器稳定性修复。
-
-### v0.2.0
-
-- **28 个新增组件与跨宿主能力解锁**：扩增内置组件覆盖全部 5 大分类——新增 `session-id`、`active-agent`、`artifacts`、`background-tasks`、`pending-input`、`profile`、`skills`、`voice-status`、`remote-control`、`claude-status`、`context-window`、`exceeds-200k`、`compaction-count`、`cache-io`、`cache-misses`、`last-cache-miss`、`spend-limit`、`model-quota`、`quota-timer`、`added-dirs`、`git-root-dir`、`git-sha`、`git-ci-status`、`git-fork`、`vcs-revision`、`free-memory`、`terminal-width` 与 `link`；解锁 Codex 有状态 MCP 计时（`session-clock`/`turn-timer`/`turn-count`）、Claude `sandbox`/`account`、Grok `account`/`spend-limit`、AGY `hg` 与 `Accept Edits` 以及 `line` 进度条与时间游标（`▏`）。
-- **手动与自动更新（`xsl update` 与 `UpdateModal`）**：新增 `xsl update` CLI 命令（`--check`、`--status`、`--dry-run`、`--yes`、`--force`、`--version`、`--channel`、`--method`、`--mode`、`--interval`）、双源版本检查（npm Registry 主源 + GitHub Releases 回退）、安装方式自动识别与可选后台自动更新（`update.mode: "notify" | "auto" | "off"`），以及交互式 TUI **Update Manager** 弹窗（主菜单 / 终端选项按 `u`）。
-- **11 套精选主题与 OKLab 渐变渲染引擎**：新增 4 套 WCAG AA 主题（`monokai`、`solarized`、`one-dark`、`nord-aurora`）、共享零依赖 OKLab 渐变引擎（15 套预设或自定义 Hex 色标，支持单组件与整行前景连续渐变，Codex UI Tree 按胶囊采样严守 256 节点上限）、统一 `numberFormat`（`precise`/`compact`/`whole`）、`minimalistMode`、`dim: "parens"`、`defaultPaddingSide`、`inheritSeparatorColors`、`excludeFromAutoAlign` 及损坏配置保护（`[! config error]` 告警且不覆写磁盘）。
-- **按需懒加载增强器与 `--hook` 集成**：新增共享 HTTP/HTTPS/SOCKS5 代理层、只读 Jujutsu（`jj --ignore-working-copy`）、`.git` mtime 缓存与上游 Fork 探测、`gh`/`glab` CI 检查汇总、Claude 本地分层配置（`CLAUDE_CONFIG_DIR`）、静默 `xsl --hook`/`xsl hook` 技能追踪、`status.claude.com` 48h 健康色条及 30 分钟本地滚动配额预测。
-- **宿主参数安装器、TUI 升级与 `ccstatusline` v4 + 合并导入**：新增 `--refresh-interval`、`--[no-]hide-vim-indicator`、`--[no-]stack-with-default`、`--sync-hooks`、`CLAUDE_CONFIG_DIR` 支持、Codex legacy 自动映射、`ccstatusline` v1–v4 迁移、`xsl import --merge` 以及 TUI 渐变选择器 / 宿主参数编辑 / 合并导入 / 损坏配置覆盖确认。
-
-### v0.1.0 — 首个发布版本
-
-- **多宿主适配器与原生 Codex MCP 服务**：原生支持 **Claude Code**、**Antigravity CLI (`agy`)**、**Grok CLI** 与 **Codex CLI（`>=0.173.0`）**，内置零依赖 stdio JSON-RPC 2.0 MCP UI-Tree 服务端（支持 `settings.json` 实时热重载与 `--codex-mode legacy` 降级），并提供支持自动嗅探识别的 `generic` 通用适配器。
-- **47 个内置组件与本地增强器**：完整覆盖宿主与会话（18）、模型/上下文/Token/缓存（12）、费用与额度（7）、工作区与 Git（6）及布局与自定义（4）五大分类；结合带缓存的本地 Git、Transcript、Grok 额度、15 分钟启动回填与按需 `gh`/`glab` PR/MR 增强器，并内置首轮零基线防抖动机制。
-- **主题、Powerline 与 `<50ms` 极速渲染**：内置 7 套主题（`catppuccin-mocha`、`tokyo-night`、`nord`、`dracula`、`gruvbox`、`default`、`minimal`）、5 种 Powerline 分隔样式（`arrow`、`round`、`slant`、`thin`、`none`）与 5 种图标风格；支持真彩色/256/16/无色降级、智能优先级截断、OSC 8 可点击链接及严格冷热路径隔离。
-- **交互式 Ink 配置界面（`xsl` / `xsl tui`）**：提供顶部粘性多宿主实时预览（`Tab` / `1`–`4` 切宿主、`v` 四宿主同屏对比、`w` 宽度模拟）、自适应 3 行/1 行 Aurora Prism 2D OKLab 品牌横幅、双色调快捷键提示栏、可搜索组件选择器、实时同步的 `WidgetConfigModal`、`ItemsEditor` 拖拽排序与 `c` 复制组件、ANSI 256 / `#RRGGBB` 取色器及可复用的**按宿主覆盖作用域**。
-- **安全无损安装器与排障工具链**：采用原子 JSON 写入与注释保留式 TOML 更新，支持 `--dry-run` Diff 预览、时间戳 `.bak` 自动备份与第三方 Hook 保护；配套 `xsl preview`、`xsl doctor` 与支持脱敏的 `xsl capture` 抓包诊断命令。
-- **配置导出、分享码与 `ccstatusline` 迁移**：在 CLI（`xsl export` / `xsl import`）与 TUI 中均支持标准 JSON、紧凑 `xsl1:...` 分享码、stdin 管道与系统剪贴板流转，自动兼容 `ccstatusline`（v1–v3）配置导入，并内置 `custom-command` 安全审查机制。
+完整的版本更新记录见 [CHANGELOG.md](./CHANGELOG.md)，各版本发布说明见 [GitHub Releases](https://github.com/wanghao9610/xstatusline/releases)。
 
 ---
 
