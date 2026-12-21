@@ -4,6 +4,30 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-21
+
+### Changed
+
+- **Codex Compaction Counter & Clock-Basis Cost Rate**: `compaction-count` now renders on Codex, fed by the MCP tracker and rollout `context_compacted` events. `cost-rate` on the `clock` basis is enriched on Codex (the `api` basis stays hidden there, since Codex does not report API duration).
+- **Grok 5-Hour Rate Limit**: `rate-limit-5h` now renders on Grok from the short `grok usage` plan cycles.
+- **Claude Token Speed**: `token-speed` is enriched on Claude Code (transcript-based) instead of native.
+
+### Fixed
+
+- **Uninstall Removes Orphaned Claude Skills Hooks**: `xsl uninstall claude` now removes `xstatusline-managed` `PreToolUse`/`UserPromptSubmit` hooks even when `statusLine` points to another tool (the foreign `statusLine` is kept unless `--force`), so hooks no longer keep running `xstatusline --hook` after uninstall.
+- **Stricter xstatusline Command Detection**: Install/uninstall/doctor only treat a command as xstatusline's when it has an `xstatusline`/`xsl` command token, the package `dist/cli.js` path, or a `cli.js` script with xstatusline's `--harness`/`--hook` arguments. Foreign commands such as `my-tool --harness claude` or `~/xstatusline-fork/run.sh` are no longer removed without `--force`.
+- **Bounded Cache Directory**: `$XDG_CACHE_HOME/xstatusline` is swept at most once a day. Cache entries that are expired and untouched for 7 days, stale `skills/` session files, and leftover temp files are deleted. `update-state.json`, `.lock` files, and live entries are never touched.
+- **`custom-command` Cache Isolation**: The `custom-command` TTL cache honors the pipeline cache directory (`--config`/env-isolated renders and tests no longer write into the user's real cache).
+- **Large `~/.claude.json` Support**: `account` email and legacy `autoCompactEnabled` are read from `.claude.json` files up to 64 MiB (previously silently skipped above 2 MiB). Fields from large files are cached by path, inode, size, and mtime.
+- **No Hang on FIFO/Oversized Config**: `settings.json` and imported files are opened non-blocking and size-bounded, so a FIFO or a multi-MiB file can no longer hang or stall the render.
+- **Prototype-Key Lookups**: `--harness`/`--color-level` values like `constructor`, colors like `fg: "constructor"` (which emitted a garbled SGR sequence) or `widgets.constructor` (which crashed the render), and payload `effort` values no longer resolve to `Object.prototype` members.
+- **Race-Safe Stale Lock Reclaim**: Reclaiming a stale cross-process lock renames it aside and restores it if a racing process had already replaced it, so two processes can no longer both acquire the same lock.
+- **Bounded TTY Width Probe**: The synchronous ancestor `ps`/`stty` terminal-width walk is capped at a 400 ms total budget (previously up to ~2.5 s worst case).
+
+### Performance
+
+- **~20% Faster Hot-Path Render**: The `claude-status` enricher and the auto-updater (and with them `http`/`https`/`net`/`tls`) are now loaded only when their widget or `update.mode: "auto"` is active. Node's on-disk compile cache is enabled when available (Node ≥ 22.1). Measured `render` latency dropped from ~169 ms to ~135 ms.
+
 ## [0.6.1] - 2026-12-21
 
 ### Fixed
