@@ -15,6 +15,7 @@ import { resolveGitProbeRequirements, runPipeline } from '../src/core/pipeline.j
 import { resolveConfigForHarness } from '../src/config/store.js';
 import { readCacheEntry } from '../src/enrichers/cache.js';
 import {
+  DEFAULT_GIT_TIMEOUT_MS,
   GIT_BACKOFF_SCHEDULE_MS,
   SELF_HEAL_UNTRACKED_INTERVAL_MS,
   computeGitBackoffMs,
@@ -300,7 +301,7 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       }
 
       expect(res.code).toBe(0);
-      expect(res.elapsedMs).toBeLessThan(1_500);
+      expect(res.elapsedMs).toBeLessThan(RENDER_HANG_GUARD_MS);
       expect(res.stdout).toContain('main');
       expect(res.stdout).not.toContain('✓');
 
@@ -339,6 +340,10 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       expect(followUp.stdout).toContain('main');
       expect(followUp.stdout).not.toContain('✓');
       expect(readNonEmptyLines(pidLogPath).length).toBe(beforeFollowUpCount);
+
+      // The cold render's extra time over the zero-git follow-up (same Node startup cost) stays
+      // below the 1.5s hard git timeout, so the 300ms oneshot soft budget ended the hung probe.
+      expect(res.elapsedMs - followUp.elapsedMs).toBeLessThan(DEFAULT_GIT_TIMEOUT_MS);
     },
   );
 
@@ -423,7 +428,24 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       const statusInvocations = readNonEmptyLines(callLogPath).filter((line) =>
         line.startsWith('STATUS:'),
       );
-      expect(statusInvocations).toHaveLength(1);
+      // Single-flight: at most one of the 5 concurrent renders may spawn `git status`.
+      expect(statusInvocations.length).toBeLessThanOrEqual(1);
+
+      // Exactly one probe ran: it either completed (shared cache holds its dirty status) or, on a
+      // heavily loaded runner, overran the 300ms oneshot soft budget and was SIGKILLed (possibly
+      // before the fake git could even log), which the timeout path records once as `slowRepo`.
+      const probeEntry = readCacheEntry<CachedGitProbe>('git', path.resolve(repoDir), 60_000, {
+        cacheDir: path.join(xdgCacheHome, 'xstatusline'),
+        allowExpired: true,
+      });
+      const probeCompleted =
+        probeEntry?.value.slowRepo !== true && probeEntry?.value.data?.dirty === true;
+      const probeSoftTimedOut =
+        probeEntry?.value.slowRepo === true && probeEntry.value.consecutiveTimeouts === 1;
+      expect(probeCompleted || probeSoftTimedOut).toBe(true);
+      if (statusInvocations.length === 0) {
+        expect(probeSoftTimedOut).toBe(true);
+      }
 
       // Part 2b: Seed a lockfile with dead workerPid=0 and a live childPid carrying 'git' in argv
       const orphanRepoDir = initGitRepo('main');
