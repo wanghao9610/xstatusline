@@ -908,4 +908,47 @@ describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', ()
     expect(hydratedDeferredCodex.contextWindow?.usablePercent).toBe(50);
     expect(getContextWindowMeta(hydratedDeferredCodex.contextWindow)?.usableThreshold).toBe(90);
   });
+
+  it('evicts stale cached fiveHour when a live weekly-only payload arrives instead of resurrecting it', async () => {
+    const cacheDir = makeTempCacheDir();
+
+    // 1. Previous session (e.g. Plus/Pro plan) cached both 5h and 7d quotas
+    await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'codex', displayName: 'Codex' },
+        model: { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+        quotas: {
+          fiveHour: { label: '5h', usedPercent: 48, resetsAt: NOW + 3 * 3_600_000 },
+          weekly: { label: '7d', usedPercent: 31, resetsAt: NOW + 5 * 86_400_000 },
+        },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    // 2. Live weekly-only payload (e.g. ChatGPT Pro / Business Premium without 5h limit) arrives
+    const weeklyOnlyLive = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'codex', displayName: 'Codex' },
+        model: { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+        quotas: {
+          weekly: { label: '7d', usedPercent: 18, resetsAt: NOW + 6 * 86_400_000 },
+        },
+      }),
+      { cacheDir, now: NOW + 10_000 },
+    );
+    expect(weeklyOnlyLive.quotas?.fiveHour).toBeUndefined();
+    expect(weeklyOnlyLive.quotas?.weekly?.usedPercent).toBe(18);
+
+    // 3. Subsequent Turn-0 hydration must only restore weekly (stale fiveHour was evicted)
+    const nextTurn0 = await enrichStartupCache(
+      makeBaseStatus({
+        harness: { id: 'codex', displayName: 'Codex' },
+        model: { id: 'gpt-5.4', displayName: 'GPT-5.4' },
+        quotas: undefined,
+      }),
+      { cacheDir, now: NOW + 20_000 },
+    );
+    expect(nextTurn0.quotas?.fiveHour).toBeUndefined();
+    expect(nextTurn0.quotas?.weekly?.usedPercent).toBe(18);
+  });
 });

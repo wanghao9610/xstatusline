@@ -61,7 +61,7 @@ function parseClaudeQuotaWindow(
   label: string,
   windowSeconds?: number,
 ): QuotaBucket | undefined {
-  if (!isRecord(raw)) {
+  if (!isRecord(raw) || raw.disabled === true || raw.enabled === false) {
     return undefined;
   }
   const usedPercent = asNumber(raw.used_percentage);
@@ -508,8 +508,8 @@ export function parseClaudePayload(
   const quotas =
     fiveHour || weekly || spendLimit || hasModelQuotas
       ? {
-          fiveHour,
-          weekly,
+          ...(fiveHour ? { fiveHour } : {}),
+          ...(weekly ? { weekly } : {}),
           ...(spendLimit ? { extra: { spend_limit: spendLimit } } : {}),
           ...(hasModelQuotas ? { modelQuotas } : {}),
         }

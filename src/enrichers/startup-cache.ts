@@ -433,6 +433,7 @@ export async function enrichStartupCache(
 
     const liveFiveHour = status.quotas?.fiveHour;
     const liveWeekly = status.quotas?.weekly;
+    const hasLiveRollingQuota = liveFiveHour !== undefined || liveWeekly !== undefined;
     const preferCachedFiveHour = shouldPreferCachedQuota(
       liveFiveHour,
       validCachedFiveHour,
@@ -447,6 +448,10 @@ export async function enrichStartupCache(
     );
     const effectiveLiveFiveHour = preferCachedFiveHour ? undefined : liveFiveHour;
     const effectiveLiveWeekly = preferCachedWeekly ? undefined : liveWeekly;
+    const dropsCachedQuota =
+      hasLiveRollingQuota &&
+      ((liveFiveHour === undefined && validCachedFiveHour !== undefined) ||
+        (liveWeekly === undefined && validCachedWeekly !== undefined));
     const liveMaxTokens =
       status.contextWindow?.maxTokens !== undefined &&
       Number.isFinite(status.contextWindow.maxTokens) &&
@@ -456,17 +461,28 @@ export async function enrichStartupCache(
 
     // 1. Persist any fresh live quotas or model maxTokens (skipping redundant rewrites when
     //    structurally identical and recently written to avoid disk thrashing on 1Hz MCP polls).
-    if (effectiveLiveFiveHour || effectiveLiveWeekly || (liveMaxTokens !== undefined && modelKey)) {
-      const mergedFiveHour = effectiveLiveFiveHour ?? validCachedFiveHour;
-      const mergedWeekly = effectiveLiveWeekly ?? validCachedWeekly;
+    //    When a live rolling quota snapshot omits a sibling bucket (e.g. weekly-only subscriptions
+    //    without a 5h limit), evict that stale sibling bucket from the scope cache instead of keeping it.
+    if (
+      effectiveLiveFiveHour ||
+      effectiveLiveWeekly ||
+      dropsCachedQuota ||
+      (liveMaxTokens !== undefined && modelKey)
+    ) {
+      const mergedFiveHour = hasLiveRollingQuota
+        ? (effectiveLiveFiveHour ?? (preferCachedFiveHour ? validCachedFiveHour : undefined))
+        : validCachedFiveHour;
+      const mergedWeekly = hasLiveRollingQuota
+        ? (effectiveLiveWeekly ?? (preferCachedWeekly ? validCachedWeekly : undefined))
+        : validCachedWeekly;
       const nextFiveHourUpdatedAt = effectiveLiveFiveHour
         ? now
-        : validCachedFiveHour
+        : mergedFiveHour
           ? prevFiveHourUpdatedAt
           : undefined;
       const nextWeeklyUpdatedAt = effectiveLiveWeekly
         ? now
-        : validCachedWeekly
+        : mergedWeekly
           ? prevWeeklyUpdatedAt
           : undefined;
 
@@ -533,10 +549,20 @@ export async function enrichStartupCache(
       return status;
     }
 
-    // 2. Hydrate missing (or stale same-window lower-%) quotas from valid (unexpired) entries in the matching scope
+    // 2. Hydrate missing Turn-0 quotas (or stale same-window lower-% live quotas) from valid
+    //    entries in the matching scope. Never resurrect an omitted sibling bucket onto a live
+    //    rolling quota snapshot (e.g. weekly-only plans without a 5h limit).
     let nextQuotas = status.quotas;
-    const hydratedFiveHour = !effectiveLiveFiveHour ? validCachedFiveHour : undefined;
-    const hydratedWeekly = !effectiveLiveWeekly ? validCachedWeekly : undefined;
+    const hydratedFiveHour = hasLiveRollingQuota
+      ? preferCachedFiveHour
+        ? validCachedFiveHour
+        : undefined
+      : validCachedFiveHour;
+    const hydratedWeekly = hasLiveRollingQuota
+      ? preferCachedWeekly
+        ? validCachedWeekly
+        : undefined
+      : validCachedWeekly;
 
     if (hydratedFiveHour || hydratedWeekly) {
       nextQuotas = {

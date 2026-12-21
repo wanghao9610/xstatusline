@@ -4,6 +4,17 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`rate-limit-5h` Hidden on Weekly-Only Subscriptions**: Reverted the v0.4.0 dimmed `0%` reset baseline. When a harness reports no 5h bucket (for example weekly-only plans on Claude, Codex, or AGY), `rate-limit-5h` is now omitted instead of rendering a synthetic `5h 0%`. A live `0%` 5h bucket still renders, and `hideWhenZero` still hides it.
+
+### Fixed
+
+- **Weekly-Only Quotas Without Cross-Entry Bleed (Claude, Codex & AGY)**: Omitted or `null` quota windows, and Claude/Codex windows marked `disabled: true` or `enabled: false`, no longer surface as `fiveHour`/`weekly`. Codex now takes both headline windows from a single best-matching populated `rate_limits` entry (active model > default `codex` > first populated entry), so an unrelated model's 5h window never backfills a weekly-only default bucket, and an entry without any windows never clears a populated one. Model matching no longer matches longer sibling limit names (`gpt-5.3-codex` no longer matches `GPT-5.3-Codex-Spark`). AGY rolling 5h/weekly windows are restricted to the active model family (plus unscoped buckets), and unclassified buckets no longer stand in for 5h when a weekly bucket exists. AGY credit pools from other model families remain available as a fallback.
+- **Startup Cache Evicts Stale Sibling Quotas**: When a live payload reports only one rolling window, the startup cache drops the cached sibling window for that scope instead of re-hydrating it onto the live snapshot. Turn-0 hydration with no live quotas is unchanged.
+
 ## [0.5.2] - 2026-12-18
 
 ### Fixed

@@ -3744,4 +3744,245 @@ describe('Enrichers (cache, git, transcript)', () => {
     );
     expect(nextWindow.quotas?.fiveHour?.usedPercent).toBe(10);
   });
+
+  it('keeps quotas.fiveHour undefined on weekly-only subscriptions across Claude, Codex, and AGY without cross-entry bleed', () => {
+    const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const weeklyResetSec = Math.floor((now + 4 * 86_400_000) / 1000);
+    const fiveHourResetSec = Math.floor((now + 3 * 3_600_000) / 1000);
+
+    // 1. Claude weekly-only (omitted, null, or disabled five_hour)
+    for (const rateLimits of [
+      { seven_day: { used_percentage: 27, resets_at: weeklyResetSec } },
+      { five_hour: null, seven_day: { used_percentage: 27, resets_at: weeklyResetSec } },
+      {
+        five_hour: { disabled: true, used_percentage: 0, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 27, resets_at: weeklyResetSec },
+      },
+    ]) {
+      const parsed = claudeAdapter.parse({
+        cwd: '/repo',
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+        rate_limits: rateLimits,
+      });
+      expect(parsed.quotas?.fiveHour).toBeUndefined();
+      expect('fiveHour' in (parsed.quotas ?? {})).toBe(false);
+      expect(parsed.quotas?.weekly?.usedPercent).toBe(27);
+    }
+
+    // 2. Codex weekly-only via primary_limit (10080m) or secondary_limit (10080m)
+    const codexPrimaryWeekly = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      account: {
+        rate_limits: [
+          {
+            limit_id: 'codex',
+            limit_name: 'Codex',
+            primary_limit: { used_percent: 31, window_minutes: 10080, resets_at: weeklyResetSec },
+            secondary_limit: null,
+          },
+        ],
+      },
+      thread: { id: 't-wk-1', model: { id: 'gpt-5.4' }, workspace: { cwd: '/repo' } },
+    });
+    expect(codexPrimaryWeekly.quotas?.fiveHour).toBeUndefined();
+    expect(codexPrimaryWeekly.quotas?.weekly?.label).toBe('7d');
+    expect(codexPrimaryWeekly.quotas?.weekly?.usedPercent).toBe(31);
+
+    // 3. Codex multi-entry (both array orders): weekly-only `codex` default never pulls 5h from unrelated Spark entry,
+    //    and `gpt-5.3-codex` does not falsely match `GPT-5.3-Codex-Spark`, while `gpt-5.3-codex-spark` DOES match it.
+    const codexWeeklyEntry = {
+      limit_id: 'codex',
+      limit_name: 'Codex',
+      primary_limit: null,
+      secondary_limit: { used_percent: 22, window_minutes: 10080, resets_at: weeklyResetSec },
+    };
+    const sparkDualEntry = {
+      limit_id: 'codex_bengalfox',
+      limit_name: 'GPT-5.3-Codex-Spark',
+      primary_limit: { used_percent: 14, window_minutes: 300, resets_at: fiveHourResetSec },
+      secondary_limit: { used_percent: 8, window_minutes: 10080, resets_at: weeklyResetSec },
+    };
+
+    for (const entries of [
+      [codexWeeklyEntry, sparkDualEntry],
+      [sparkDualEntry, codexWeeklyEntry],
+    ]) {
+      const parsed = codexAdapter.parse({
+        app: { cli_version: '0.173.0' },
+        account: { rate_limits: entries },
+        thread: {
+          id: 't-wk-multi',
+          model: { id: 'gpt-5.3-codex', display_name: 'GPT-5.3-Codex' },
+          workspace: { cwd: '/repo' },
+        },
+      });
+      expect(parsed.quotas?.fiveHour).toBeUndefined();
+      expect(parsed.quotas?.weekly?.usedPercent).toBe(22);
+      expect(parsed.quotas?.modelQuotas?.codex_bengalfox?.usedPercent).toBe(14);
+    }
+
+    const parsedSpark = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      account: { rate_limits: [codexWeeklyEntry, sparkDualEntry] },
+      thread: {
+        id: 't-spark',
+        model: { id: 'gpt-5.3-codex-spark', display_name: 'GPT-5.3-Codex-Spark' },
+        workspace: { cwd: '/repo' },
+      },
+    });
+    expect(parsedSpark.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(parsedSpark.quotas?.weekly?.usedPercent).toBe(8);
+
+    // 4. AGY weekly-only model family does not borrow another family's 5h bucket or an epoch-0 unnamed placeholder
+    const agyWeeklyOnly = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.4, reset_in_seconds: 7200, disabled: true },
+          'gemini-weekly': { remaining_fraction: 0.8, reset_in_seconds: 403_200 },
+          'claude-5h': { remaining_fraction: 0.5, reset_in_seconds: 7200 },
+          'unnamed-unused': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+        },
+      },
+      { now },
+    );
+    expect(agyWeeklyOnly.quotas?.fiveHour).toBeUndefined();
+    expect(agyWeeklyOnly.quotas?.weekly?.label).toBe('gemini-weekly');
+    expect(agyWeeklyOnly.quotas?.weekly?.usedPercent).toBe(20);
+    expect(agyWeeklyOnly.quotas?.modelQuotas?.['claude-5h']?.usedPercent).toBe(50);
+  });
+
+  it('never lets a window-less Codex entry wipe populated headline quotas, even when it matches the active model', () => {
+    const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const weeklyResetSec = Math.floor((now + 4 * 86_400_000) / 1000);
+    const fiveHourResetSec = Math.floor((now + 3 * 3_600_000) / 1000);
+
+    const codexDefaultEntry = {
+      limit_id: 'codex',
+      limit_name: 'Codex',
+      primary_limit: { used_percent: 40, window_minutes: 300, resets_at: fiveHourResetSec },
+      secondary_limit: { used_percent: 20, window_minutes: 10080, resets_at: weeklyResetSec },
+    };
+    // Active-model (score 100) entry with no parseable windows: null, disabled, or missing used_percent.
+    const emptySparkVariants = [
+      { primary_limit: null, secondary_limit: null },
+      {
+        primary_limit: { disabled: true, used_percent: 90, window_minutes: 300 },
+        secondary_limit: { enabled: false, used_percent: 90, window_minutes: 10080 },
+      },
+      { primary_limit: { window_minutes: 300 }, secondary_limit: undefined },
+    ];
+
+    for (const windows of emptySparkVariants) {
+      const emptySparkEntry = {
+        limit_id: 'codex_bengalfox',
+        limit_name: 'GPT-5.3-Codex-Spark',
+        ...windows,
+      };
+      for (const entries of [
+        [codexDefaultEntry, emptySparkEntry],
+        [emptySparkEntry, codexDefaultEntry],
+      ]) {
+        const parsed = codexAdapter.parse({
+          app: { cli_version: '0.173.0' },
+          account: { rate_limits: entries },
+          thread: {
+            id: 't-empty-model-entry',
+            model: { id: 'gpt-5.3-codex-spark', display_name: 'GPT-5.3-Codex-Spark' },
+            workspace: { cwd: '/repo' },
+          },
+        });
+        expect(parsed.quotas?.fiveHour?.usedPercent).toBe(40);
+        expect(parsed.quotas?.weekly?.usedPercent).toBe(20);
+      }
+    }
+
+    // A window-less default `codex` entry likewise never wipes the active model's populated entry.
+    const modelOnly = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      account: {
+        rate_limits: [
+          {
+            limit_id: 'codex_bengalfox',
+            limit_name: 'GPT-5.3-Codex-Spark',
+            primary_limit: { used_percent: 14, window_minutes: 300, resets_at: fiveHourResetSec },
+            secondary_limit: null,
+          },
+          { limit_id: 'codex', limit_name: 'Codex', primary_limit: null, secondary_limit: null },
+        ],
+      },
+      thread: {
+        id: 't-empty-default-entry',
+        model: { id: 'gpt-5.3-codex-spark' },
+        workspace: { cwd: '/repo' },
+      },
+    });
+    expect(modelOnly.quotas?.fiveHour?.usedPercent).toBe(14);
+    expect(modelOnly.quotas?.weekly).toBeUndefined();
+
+    // All entries window-less -> no headline quotas at all.
+    const allEmpty = codexAdapter.parse({
+      app: { cli_version: '0.173.0' },
+      account: {
+        rate_limits: [
+          { limit_id: 'codex', limit_name: 'Codex', primary_limit: null, secondary_limit: null },
+        ],
+      },
+      thread: { id: 't-all-empty', model: { id: 'gpt-5.4' }, workspace: { cwd: '/repo' } },
+    });
+    expect(allEmpty.quotas?.fiveHour).toBeUndefined();
+    expect(allEmpty.quotas?.weekly).toBeUndefined();
+  });
+
+  it('keeps AGY credits from another model family while still preferring the active family', () => {
+    const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+
+    // Only another family's credit pool -> still surfaced (credits are not family-restricted).
+    const otherFamilyOnly = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        quota: {
+          'claude-credits': { remaining_amount: 120 },
+          'gemini-weekly': { remaining_fraction: 0.5, reset_in_seconds: 403_200 },
+          'claude-5h': { remaining_fraction: 0.3, reset_in_seconds: 7200 },
+        },
+      },
+      { now },
+    );
+    expect(otherFamilyOnly.quotas?.credits).toEqual({ remaining: 120 });
+    // Rolling windows remain family-restricted.
+    expect(otherFamilyOnly.quotas?.fiveHour).toBeUndefined();
+    expect(otherFamilyOnly.quotas?.weekly?.label).toBe('gemini-weekly');
+
+    // Active-family and unscoped pools outrank another family's pool.
+    for (const [quota, expected] of [
+      [
+        {
+          'claude-credits': { remaining_amount: 120 },
+          'gemini-credits': { remaining_amount: 45 },
+          'g1-credits': { remaining_amount: 900 },
+        },
+        45,
+      ],
+      [
+        {
+          'claude-credits': { remaining_amount: 120 },
+          'g1-credits': { remaining_amount: 900 },
+        },
+        900,
+      ],
+    ] as const) {
+      const parsed = parseAgyPayload(
+        {
+          cwd: '/repo',
+          model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+          quota,
+        },
+        { now },
+      );
+      expect(parsed.quotas?.credits).toEqual({ remaining: expected });
+    }
+  });
 });

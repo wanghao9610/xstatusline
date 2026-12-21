@@ -243,14 +243,25 @@ function scoreQuotaEntry(
   return score;
 }
 
+/**
+ * Pick the best quota entry for the active model family. With `restrictToFamily` (rolling
+ * 5h/weekly windows), entries tagged with a different model family are never eligible, so a
+ * weekly-only family cannot borrow another family's 5h bucket. Account-wide pools such as
+ * credits keep the scored fallback (active family > unscoped > other family).
+ */
 function pickBestAgyQuota(
   entries: ParsedAgyQuotaEntry[],
   activeFamily: ModelFamily | undefined,
+  options?: { restrictToFamily?: boolean },
 ): ParsedAgyQuotaEntry | undefined {
-  if (entries.length === 0) {
+  const eligible =
+    activeFamily && options?.restrictToFamily === true
+      ? entries.filter((entry) => entry.family === undefined || entry.family === activeFamily)
+      : entries;
+  if (eligible.length === 0) {
     return undefined;
   }
-  const sorted = [...entries].sort((a, b) => {
+  const sorted = [...eligible].sort((a, b) => {
     const diff = scoreQuotaEntry(b, activeFamily) - scoreQuotaEntry(a, activeFamily);
     if (diff !== 0) return diff;
     return a.key.localeCompare(b.key);
@@ -508,10 +519,11 @@ export function parseAgyPayload(
     }
   }
 
+  const rollingPick = { restrictToFamily: true };
+  const bestWeekly = pickBestAgyQuota(weeklyCandidates, activeFamily, rollingPick);
   const bestSession =
-    pickBestAgyQuota(sessionCandidates, activeFamily) ??
-    pickBestAgyQuota(otherCandidates, activeFamily);
-  const bestWeekly = pickBestAgyQuota(weeklyCandidates, activeFamily);
+    pickBestAgyQuota(sessionCandidates, activeFamily, rollingPick) ??
+    (bestWeekly ? undefined : pickBestAgyQuota(otherCandidates, activeFamily, rollingPick));
   const bestCredits = pickBestAgyQuota(creditCandidates, activeFamily);
 
   const fiveHour = bestSession?.bucket;

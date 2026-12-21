@@ -1691,8 +1691,8 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(partialRes.status.quotas?.fiveHour).toBeUndefined();
     expect(partialRes.status.quotas?.weekly?.usedPercent).toBe(28);
 
-    // 2b. With rate-limit-5h + rate-limit-weekly configured, expired 5h renders dimmed `5h 0%`
-    //     reset baseline alongside hydrated `7d 28%` instead of vanishing completely.
+    // 2b. With rate-limit-5h + rate-limit-weekly configured, missing/expired 5h is cleanly
+    //     omitted alongside hydrated `7d 28%` instead of fabricating a synthetic `5h 0%`.
     const pairQuotaCfg = createDefaultConfig();
     pairQuotaCfg.lines = [
       [
@@ -1711,9 +1711,8 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     });
     expect(partialPairRes.status.quotas?.fiveHour).toBeUndefined();
     expect(partialPairRes.status.quotas?.weekly?.usedPercent).toBe(28);
-    expect(partialPairRes.plain).toContain('5h 0%');
+    expect(partialPairRes.plain).not.toContain('5h');
     expect(partialPairRes.plain).toContain('7d 28%');
-    expect(partialPairRes.ansi).toContain('\u001B[2m');
 
     // 3. Malformed `.claude.json` never throws, falls back to unscoped `'default'`, and is NOT read twice
     const malformedDir = path.join(tmpRoot, 'malformed-claude');
@@ -3136,5 +3135,115 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     expect(agyRes.status.contextWindow?.usedTokens).toBe(18_000);
     expect(agyRes.plain).toContain('2t · 1c');
     expect(agyRes.plain).toContain('18k/1.05M');
+  });
+
+  it('omits rate-limit-5h cleanly across weekly-only subscriptions on Claude, Codex, and AGY', async () => {
+    const tmpRoot = createTempDir('xsl-weekly-only-e2e-');
+    const cacheDir = path.join(tmpRoot, 'cache');
+    const now = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const weeklyResetSec = Math.floor((now + 4 * 86_400_000) / 1000);
+    const fiveHourResetSec = Math.floor((now + 3 * 3_600_000) / 1000);
+
+    const quotaCfg = createDefaultConfig();
+    quotaCfg.powerline.enabled = false;
+    quotaCfg.lines = [
+      [
+        { id: '1', type: 'model' },
+        { id: '2', type: 'rate-limit-5h', showReset: true },
+        { id: '3', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: tmpRoot,
+      XSTATUSLINE_NO_NETWORK: '1',
+    };
+
+    // 1. Claude Ultra (weekly-only rate_limits without five_hour)
+    const claudeRes = await runPipeline(
+      {
+        session_id: 'cc-ultra',
+        cwd: tmpRoot,
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+        rate_limits: {
+          seven_day: { used_percentage: 19, resets_at: weeklyResetSec },
+        },
+      },
+      { harness: 'claude', config: quotaCfg, cacheDir, env: isolatedEnv, now, terminalWidth: 140 },
+    );
+    expect(claudeRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(claudeRes.status.quotas?.weekly?.usedPercent).toBe(19);
+    expect(claudeRes.plain).not.toContain('5h');
+    expect(claudeRes.plain).toContain('7d 19%');
+
+    // 2. Codex ChatGPT Pro (default codex bucket weekly-only + unrelated Spark bucket with 5h)
+    const codexRes = await runPipeline(
+      {
+        app: { cli_version: '0.173.0' },
+        account: {
+          rate_limits: [
+            {
+              limit_id: 'codex',
+              limit_name: 'Codex',
+              primary_limit: null,
+              secondary_limit: {
+                used_percent: 24,
+                window_minutes: 10080,
+                resets_at: weeklyResetSec,
+              },
+            },
+            {
+              limit_id: 'codex_bengalfox',
+              limit_name: 'GPT-5.3-Codex-Spark',
+              primary_limit: {
+                used_percent: 42,
+                window_minutes: 300,
+                resets_at: fiveHourResetSec,
+              },
+              secondary_limit: {
+                used_percent: 11,
+                window_minutes: 10080,
+                resets_at: weeklyResetSec,
+              },
+            },
+          ],
+        },
+        thread: {
+          id: 'thr_pro',
+          model: { id: 'gpt-5.3-codex', display_name: 'GPT-5.3-Codex', service_tier: 'pro' },
+          workspace: { cwd: tmpRoot },
+        },
+      },
+      { harness: 'codex', config: quotaCfg, cacheDir, env: isolatedEnv, now, terminalWidth: 140 },
+    );
+    expect(codexRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(codexRes.status.quotas?.weekly?.usedPercent).toBe(24);
+    expect(codexRes.plain).not.toContain('5h');
+    expect(codexRes.plain).toContain('7d 24%');
+
+    // 3. AGY weekly-only Gemini model with unrelated Claude 5h bucket present
+    const agyRes = await runPipeline(
+      {
+        product: 'antigravity-cli',
+        conversation_id: 'agy-weekly-only',
+        cwd: tmpRoot,
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        quota: {
+          'gemini-weekly': {
+            remaining_fraction: 0.78,
+            reset_time: new Date(now + 4 * 86_400_000).toISOString(),
+          },
+          'claude-5h': {
+            remaining_fraction: 0.5,
+            reset_in_seconds: 7200,
+          },
+        },
+      },
+      { harness: 'agy', config: quotaCfg, cacheDir, env: isolatedEnv, now, terminalWidth: 140 },
+    );
+    expect(agyRes.status.quotas?.fiveHour).toBeUndefined();
+    expect(agyRes.status.quotas?.weekly?.label).toBe('gemini-weekly');
+    expect(agyRes.plain).not.toContain('5h');
+    expect(agyRes.plain).toContain('gemini-weekly 22%');
   });
 });

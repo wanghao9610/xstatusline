@@ -69,7 +69,7 @@ function parseCodexRateLimitWindow(
   raw: unknown,
   fallbackLabel: string,
 ): ParsedRateLimitWindow | undefined {
-  if (!isRecord(raw)) {
+  if (!isRecord(raw) || raw.disabled === true || raw.enabled === false) {
     return undefined;
   }
   const usedPercent = asNumber(raw.used_percent);
@@ -106,6 +106,26 @@ function parseCodexRateLimitWindow(
   };
 }
 
+function matchesCodexModelToken(haystack: string, needle: string): boolean {
+  if (haystack === needle) {
+    return true;
+  }
+  let start = 0;
+  while (start <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, start);
+    if (idx === -1) {
+      return false;
+    }
+    const before = idx > 0 ? haystack[idx - 1]! : '';
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length]! : '';
+    if ((!before || !/[a-z0-9_-]/.test(before)) && (!after || !/[a-z0-9_-]/.test(after))) {
+      return true;
+    }
+    start = idx + 1;
+  }
+  return false;
+}
+
 function scoreCodexRateLimitEntry(
   limitId: string,
   limitName: string,
@@ -116,13 +136,26 @@ function scoreCodexRateLimitEntry(
   const nameLower = limitName.toLowerCase();
   const mId = modelId?.toLowerCase();
   const mName = modelDisplayName?.toLowerCase();
-  if (mId && (idLower === mId || idLower.includes(mId) || nameLower.includes(mId))) {
+  if (
+    mId &&
+    (idLower === mId ||
+      matchesCodexModelToken(idLower, mId) ||
+      matchesCodexModelToken(nameLower, mId))
+  ) {
     return 100;
   }
-  if (mName && (idLower.includes(mName) || nameLower.includes(mName))) {
+  if (
+    mName &&
+    (matchesCodexModelToken(idLower, mName) || matchesCodexModelToken(nameLower, mName))
+  ) {
     return 90;
   }
-  if (idLower === 'codex' || idLower.includes('default') || idLower === 'main') {
+  if (
+    idLower === 'codex' ||
+    nameLower === 'codex' ||
+    idLower.includes('default') ||
+    idLower === 'main'
+  ) {
     return 50;
   }
   return 10;
@@ -410,11 +443,12 @@ export function parseCodexPayload(
   const credits = totalCredits !== undefined ? { used: totalCredits } : undefined;
 
   // Account rate limits: array of { limit_id, limit_name, primary_limit, secondary_limit }.
-  // Prefer entries matching the active model or default Codex limit over arbitrary model-specific entries.
+  // Select the single best-matching populated entry (active model > default Codex > first populated
+  // entry) so an unrelated model's 5h/weekly window never backfills an omitted window on weekly-only
+  // plans. Entries without any parseable window never claim (or wipe) the headline quotas.
   let fiveHour: QuotaBucket | undefined;
-  let fiveHourScore = -1;
   let weekly: QuotaBucket | undefined;
-  let weeklyScore = -1;
+  let bestEntryScore = -1;
   const extra: Record<string, QuotaBucket> = {};
   const modelQuotas: Record<string, QuotaBucket> = {};
 
@@ -447,17 +481,16 @@ export function parseCodexPayload(
         };
       }
 
+      let entryFiveHour: QuotaBucket | undefined;
+      let entryWeekly: QuotaBucket | undefined;
+
       if (primary) {
         const primaryKey = `${limitId}:primary`;
         extra[primaryKey in extra ? `${limitId}-${idx}:primary` : primaryKey] = primary.bucket;
         if (primary.windowMinutes !== undefined && primary.windowMinutes > 1440) {
-          if (entryScore > weeklyScore) {
-            weekly = primary.bucket;
-            weeklyScore = entryScore;
-          }
-        } else if (entryScore > fiveHourScore) {
-          fiveHour = primary.bucket;
-          fiveHourScore = entryScore;
+          entryWeekly = primary.bucket;
+        } else {
+          entryFiveHour = primary.bucket;
         }
       }
 
@@ -466,14 +499,17 @@ export function parseCodexPayload(
         extra[secondaryKey in extra ? `${limitId}-${idx}:secondary` : secondaryKey] =
           secondary.bucket;
         if (secondary.windowMinutes !== undefined && secondary.windowMinutes <= 1440) {
-          if (entryScore > fiveHourScore) {
-            fiveHour = secondary.bucket;
-            fiveHourScore = entryScore;
-          }
-        } else if (entryScore > weeklyScore) {
-          weekly = secondary.bucket;
-          weeklyScore = entryScore;
+          entryFiveHour ??= secondary.bucket;
+        } else {
+          entryWeekly ??= secondary.bucket;
         }
+      }
+
+      const hasWindows = entryFiveHour !== undefined || entryWeekly !== undefined;
+      if (hasWindows && entryScore > bestEntryScore) {
+        fiveHour = entryFiveHour;
+        weekly = entryWeekly;
+        bestEntryScore = entryScore;
       }
     }
   }
