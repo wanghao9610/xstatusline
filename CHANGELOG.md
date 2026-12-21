@@ -4,6 +4,12 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Codex Rate-Limit Model Matching Edge Cases**: A model id namespaced inside a limit id (`codex_gpt-5.4-mini`) matches the active model again, and dotted versions are no longer treated as matches (`gpt-5` no longer matches `GPT-5.4`), so 5h/weekly quotas come from the right rate-limit entry.
+
 ## [0.6.0] - 2026-12-21
 
 ### Changed

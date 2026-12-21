@@ -3935,6 +3935,57 @@ describe('Enrichers (cache, git, transcript)', () => {
     expect(allEmpty.quotas?.weekly).toBeUndefined();
   });
 
+  it('matches Codex rate-limit entries to the active model on token boundaries (namespaced ids, dotted versions)', () => {
+    const codexDefaultEntry = {
+      limit_id: 'codex',
+      limit_name: 'Codex',
+      primary_limit: { used_percent: 40, window_minutes: 300 },
+      secondary_limit: { used_percent: 20, window_minutes: 10080 },
+    };
+    const parseWith = (modelId: string, modelEntry: Record<string, unknown>) =>
+      codexAdapter.parse({
+        app: { cli_version: '0.173.0' },
+        account: {
+          rate_limits: [
+            codexDefaultEntry,
+            {
+              primary_limit: { used_percent: 77, window_minutes: 300 },
+              secondary_limit: null,
+              ...modelEntry,
+            },
+          ],
+        },
+        thread: { id: `t-${modelId}`, model: { id: modelId }, workspace: { cwd: '/repo' } },
+      }).quotas;
+
+    // `_` namespaces a model id inside a limit id -> active-model entry wins (5h only).
+    const namespaced = parseWith('gpt-5.4-mini', {
+      limit_id: 'codex_gpt-5.4-mini',
+      limit_name: 'Mini',
+    });
+    expect(namespaced?.fiveHour?.usedPercent).toBe(77);
+    expect(namespaced?.weekly).toBeUndefined();
+
+    // Bracketed suffixes and a trailing period are boundaries.
+    for (const limitName of ['GPT-5.4 (Max)', 'GPT-5.4.']) {
+      expect(
+        parseWith('gpt-5.4', { limit_id: 'x', limit_name: limitName })?.fiveHour?.usedPercent,
+      ).toBe(77);
+    }
+
+    // Dotted versions and suffixes are longer sibling names, never the active model.
+    for (const [modelId, limitName] of [
+      ['gpt-5', 'GPT-5.4'],
+      ['gpt-5.4', 'GPT-5.4-Mini'],
+      ['gpt-5.4', 'GPT-5.4_Preview'],
+      ['gpt-5.4', 'ChatGPT-5.4'],
+    ] as const) {
+      const quotas = parseWith(modelId, { limit_id: 'x', limit_name: limitName });
+      expect(quotas?.fiveHour?.usedPercent).toBe(40);
+      expect(quotas?.weekly?.usedPercent).toBe(20);
+    }
+  });
+
   it('keeps AGY credits from another model family while still preferring the active family', () => {
     const now = Date.UTC(2026, 11, 21, 12, 0, 0);
 

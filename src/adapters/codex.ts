@@ -106,6 +106,26 @@ function parseCodexRateLimitWindow(
   };
 }
 
+/** True when the char before a match extends it into a longer name (`_` namespaces, e.g. `codex_<model>`). */
+function continuesCodexTokenBefore(haystack: string, idx: number): boolean {
+  return idx > 0 && /[a-z0-9-]/.test(haystack[idx - 1]!);
+}
+
+/**
+ * True when the text after a match extends it into a longer sibling model name: `-spark`, `_x`,
+ * or a dotted version (`gpt-5` must not match `gpt-5.4`). A trailing period is a boundary.
+ */
+function continuesCodexTokenAfter(haystack: string, end: number): boolean {
+  if (end >= haystack.length) {
+    return false;
+  }
+  const ch = haystack[end]!;
+  if (/[a-z0-9_-]/.test(ch)) {
+    return true;
+  }
+  return ch === '.' && end + 1 < haystack.length && /[a-z0-9]/.test(haystack[end + 1]!);
+}
+
 function matchesCodexModelToken(haystack: string, needle: string): boolean {
   if (haystack === needle) {
     return true;
@@ -116,9 +136,10 @@ function matchesCodexModelToken(haystack: string, needle: string): boolean {
     if (idx === -1) {
       return false;
     }
-    const before = idx > 0 ? haystack[idx - 1]! : '';
-    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length]! : '';
-    if ((!before || !/[a-z0-9_-]/.test(before)) && (!after || !/[a-z0-9_-]/.test(after))) {
+    if (
+      !continuesCodexTokenBefore(haystack, idx) &&
+      !continuesCodexTokenAfter(haystack, idx + needle.length)
+    ) {
       return true;
     }
     start = idx + 1;
