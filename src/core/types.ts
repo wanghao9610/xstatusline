@@ -362,6 +362,11 @@ export interface WidgetContext {
    * configs and live TUI edits render static placeholders without spawning shells.
    */
   allowCustomCommands?: boolean;
+  /**
+   * Isolated cache directory for widget-level caches (e.g. `custom-command` output TTL cache).
+   * Omitted means the default user cache directory.
+   */
+  cacheDir?: string;
 }
 
 export interface WidgetDefinition {

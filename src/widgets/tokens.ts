@@ -319,7 +319,7 @@ export const tokenSpeedWidget: WidgetDefinition = {
   category: 'context',
   icon: '⚡',
   defaultPriority: 58,
-  compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'enriched' },
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'native', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { mode: 'output', style: 'default', precision: 1, showIcon: true },

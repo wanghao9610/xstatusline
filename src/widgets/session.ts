@@ -74,14 +74,20 @@ function resolveEffortColor(effort: string, levelColors: WidgetConfig['levelColo
     return 'accent';
   }
   if (levelColors === true) {
-    return DEFAULT_EFFORT_LEVEL_COLORS[effort] ?? 'accent';
+    return defaultEffortLevelColor(effort);
   }
   for (const [key, color] of Object.entries(levelColors)) {
     if (key.trim().toLowerCase() === effort && color.trim().length > 0) {
       return color.trim();
     }
   }
-  return DEFAULT_EFFORT_LEVEL_COLORS[effort] ?? 'accent';
+  return defaultEffortLevelColor(effort);
+}
+
+function defaultEffortLevelColor(effort: string): string {
+  return Object.hasOwn(DEFAULT_EFFORT_LEVEL_COLORS, effort)
+    ? DEFAULT_EFFORT_LEVEL_COLORS[effort]!
+    : 'accent';
 }
 
 export const sessionClockWidget: WidgetDefinition = {

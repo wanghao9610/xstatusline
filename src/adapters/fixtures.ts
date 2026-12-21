@@ -500,7 +500,13 @@ export function getMockStatusContext(
           compactionDetails: { auto: 1, manual: 0, unknown: 0, reclaimedTokens: 128_000 },
         }
       : harnessId === 'codex'
-        ? {}
+        ? {
+            // Stateful Codex MCP tracker (session clock, active turn, turns, compactions).
+            durationMs: 512_000,
+            turnDurationMs: 2_800,
+            turnCount: 6,
+            compactionCount: 1,
+          }
         : harnessId === 'claude'
           ? {
               turnCount: 8,

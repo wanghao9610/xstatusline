@@ -8,6 +8,7 @@ import {
   withIcon,
 } from './helpers.js';
 import { formatMetricNumber } from './number-format.js';
+import { apiDurationWidget } from './session.js';
 
 function hasCustomNumberFormat(
   kind: NumberFormatKind,
@@ -98,7 +99,7 @@ export const costRateWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '📈',
   defaultPriority: 48,
-  compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'hidden' },
+  compat: { claude: 'native', agy: 'enriched', grok: 'native', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { precision: 2, basis: 'clock' },
@@ -122,7 +123,10 @@ export const costRateWidget: WidgetDefinition = {
       Number.isFinite(durationMs) &&
       durationMs >= 10_000;
 
-    if (!hasRate && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
+    // `basis: 'api'` divides by `session.apiDurationMs`, so its zero-rate baseline follows
+    // `api-duration` compat (hidden on Codex, which never reports active API time).
+    const baselineCompat = basis === 'api' ? apiDurationWidget.compat : this.compat;
+    if (!hasRate && !isHarnessCompatible(baselineCompat, ctx.status.harness.id)) {
       return null;
     }
 

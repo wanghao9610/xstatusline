@@ -194,8 +194,13 @@ describe('Widget Registry Completeness', () => {
       grok: 'hidden',
       codex: 'native',
     });
-    expect(WIDGET_REGISTRY['rate-limit-5h'].compat.grok).toBe('hidden');
+    // Grok's native payload has no 5h window; `grok usage` short cycles enrich `quotas.fiveHour`.
+    expect(WIDGET_REGISTRY['rate-limit-5h'].compat.grok).toBe('enriched');
     expect(WIDGET_REGISTRY['rate-limit-5h'].compat.codex).toBe('native');
+    // Codex MCP tracker + rollout `context_compacted` events feed compactions; tracker session
+    // duration + native `usage.cost.total_cost_usd` feed the clock-basis burn rate.
+    expect(WIDGET_REGISTRY['compaction-count'].compat.codex).toBe('enriched');
+    expect(WIDGET_REGISTRY['cost-rate'].compat.codex).toBe('enriched');
     expect(WIDGET_REGISTRY['git-branch'].compat.agy).toBe('native');
     expect(WIDGET_REGISTRY['git-branch'].compat.grok).toBe('native');
     expect(WIDGET_REGISTRY['git-branch'].compat.claude).toBe('enriched');
@@ -485,7 +490,8 @@ describe('Core Widgets', () => {
   });
 
   it('renders custom-text, separator, flex-separator, and custom-command safely', async () => {
-    const ctx = makeCtx({ workspace: { cwd: process.cwd() } });
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-custom-cmd-cache-'));
+    const ctx: WidgetContext = { ...makeCtx({ workspace: { cwd: process.cwd() } }), cacheDir };
 
     const text = await evalOne(
       { id: 'x1', type: 'custom-text', text: '🚀 Prod', label: 'Env:' },
@@ -570,6 +576,9 @@ describe('Core Widgets', () => {
     );
     expect(cmdCached1?.text).toBeTruthy();
     expect(cmdCached2?.text).toBe(cmdCached1?.text);
+    // The TTL cache honors the isolated `ctx.cacheDir` instead of the user's real cache dir.
+    expect(fs.readdirSync(cacheDir).some((name) => name.startsWith('custom-cmd-'))).toBe(true);
+    fs.rmSync(cacheDir, { recursive: true, force: true });
   });
 });
 
@@ -1426,14 +1435,29 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
       await evalOne({ id: 'sch', type: 'session-clock', hideWhenZero: true }, turn0Claude),
     ).toBeNull();
 
-    // Codex-incompatible widgets (cost-rate, api-duration) still hide on codex,
-    // while session-clock (now enriched via Codex MCP tracker) renders muted 0s baseline
+    // Codex never reports API duration: api-duration and `basis: 'api'` cost-rate still hide,
+    // while session-clock and clock-basis cost-rate (enriched via the Codex MCP tracker and
+    // native `usage.cost`) render muted zero baselines
     const turn0Codex = makeCtx({
       harness: { id: 'codex', displayName: 'Codex' },
       session: {},
       cost: undefined,
     });
-    expect(await evalOne({ id: 'cdx-cr', type: 'cost-rate' }, turn0Codex)).toBeNull();
+    const cdxRate0 = await evalOne({ id: 'cdx-cr', type: 'cost-rate' }, turn0Codex);
+    expect(cdxRate0?.text).toBe('$0.00/hr');
+    expect(cdxRate0?.fg).toBe('muted');
+    expect(
+      await evalOne({ id: 'cdx-cr-api', type: 'cost-rate', basis: 'api' }, turn0Codex),
+    ).toBeNull();
+    const cdxRate = await evalOne(
+      { id: 'cdx-cr-live', type: 'cost-rate' },
+      makeCtx({
+        harness: { id: 'codex', displayName: 'Codex' },
+        session: { durationMs: 600_000 },
+        cost: { totalUsd: 0.5 },
+      }),
+    );
+    expect(cdxRate?.text).toBe('$3.00/hr');
     expect(await evalOne({ id: 'cdx-ad', type: 'api-duration' }, turn0Codex)).toBeNull();
     const cdxClock0 = await evalOne({ id: 'cdx-sc', type: 'session-clock' }, turn0Codex);
     expect(cdxClock0?.text).toBe('🕒 0s');
@@ -2616,6 +2640,15 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
     );
     expect(effMaxCustom?.text).toBe('🔥 <max>');
     expect(effMaxCustom?.fg).toBe('#ff00aa');
+
+    // Prototype member names from the host payload never resolve to `Object.prototype` values.
+    for (const protoEffort of ['constructor', 'tostring', '__proto__']) {
+      const effProto = await evalOne(
+        { id: 'ef4', type: 'effort', levelColors: true },
+        makeCtx({ session: { effort: protoEffort }, model: undefined }),
+      );
+      expect(effProto?.fg).toBe('accent');
+    }
 
     // 6. context-bar & rate-limit-* line style (16-cell), invertFill, and showTimeCursor
     const lineCtx = makeCtx({ contextWindow: { usedPercent: 25 } });

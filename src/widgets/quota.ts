@@ -467,7 +467,7 @@ export const rateLimit5hWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '⏳',
   defaultPriority: 80,
-  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {

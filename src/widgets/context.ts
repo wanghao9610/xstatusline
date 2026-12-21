@@ -407,7 +407,7 @@ export const compactionCountWidget: WidgetDefinition = {
   category: 'context',
   icon: '🔁',
   defaultPriority: 38,
-  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'hidden' },
+  compat: { claude: 'enriched', agy: 'enriched', grok: 'enriched', codex: 'enriched' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {

@@ -251,6 +251,7 @@ export const customCommandWidget: WidgetDefinition = {
     if (cacheTtlMs > 0) {
       const cached = readCache<string>(CMD_CACHE_NAMESPACE, cacheKey, cacheTtlMs, {
         now: ctx.now,
+        ...(ctx.cacheDir ? { cacheDir: ctx.cacheDir } : {}),
       });
       if (typeof cached === 'string') {
         output = cached;
@@ -262,7 +263,10 @@ export const customCommandWidget: WidgetDefinition = {
       const stdinData = passStdin ? JSON.stringify(ctx.status) : undefined;
       output = await execShellCommand(command, { cwd, timeoutMs, stdinData });
       if (output !== null && cacheTtlMs > 0) {
-        writeCache(CMD_CACHE_NAMESPACE, cacheKey, output, cacheTtlMs, { now: ctx.now });
+        writeCache(CMD_CACHE_NAMESPACE, cacheKey, output, cacheTtlMs, {
+          now: ctx.now,
+          ...(ctx.cacheDir ? { cacheDir: ctx.cacheDir } : {}),
+        });
       }
     }
 
