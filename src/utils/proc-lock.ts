@@ -493,12 +493,8 @@ export function acquireProcLock(
     return { status: 'busy', lock: inspection.lock };
   }
 
-  if (inspection.exists) {
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // Another process may have already unlinked or replaced it.
-    }
+  if (inspection.exists && !reclaimStaleProcLock(lockPath, inspection.lock?.token ?? null)) {
+    return { status: 'busy', lock: readProcLock(lockPath) };
   }
 
   const retry = tryCreate();
@@ -509,6 +505,47 @@ export function acquireProcLock(
     return { status: 'busy', lock: readProcLock(lockPath) };
   }
   return { status: 'error' };
+}
+
+/**
+ * Remove a lock file previously inspected as stale (`expectedToken`, or `null` when it was
+ * unreadable) without clobbering a fresh lock a racing process created in the meantime.
+ * The file is first renamed to a private name, so only one reclaimer can take it; if the taken
+ * file turns out to be a different (fresh) lock, it is linked back into place and `false` is
+ * returned. Returns `true` when the stale lock is gone (or was already removed).
+ */
+export function reclaimStaleProcLock(lockPath: string, expectedToken: string | null): boolean {
+  const graveyardPath = `${lockPath}.reclaim-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.renameSync(lockPath, graveyardPath);
+  } catch (err) {
+    // ENOENT: another reclaimer already removed it, so the slot is free to retry.
+    return getErrnoCode(err) === 'ENOENT';
+  }
+
+  const taken = readProcLock(graveyardPath);
+  const takenToken = taken?.token ?? null;
+  if (takenToken !== expectedToken) {
+    // A racing process replaced the stale lock with its own fresh lock: put it back.
+    try {
+      fs.linkSync(graveyardPath, lockPath);
+    } catch {
+      // A third process already created a new lock; its owner keeps it.
+    }
+    try {
+      fs.unlinkSync(graveyardPath);
+    } catch {
+      // Ignore cleanup errors.
+    }
+    return false;
+  }
+
+  try {
+    fs.unlinkSync(graveyardPath);
+  } catch {
+    // Ignore cleanup errors.
+  }
+  return true;
 }
 
 /**

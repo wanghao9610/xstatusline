@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { clearCache, hashCacheKey, writeCache } from '../src/enrichers/cache.js';
+import {
+  CACHE_PRUNE_GRACE_MS,
+  clearCache,
+  hashCacheKey,
+  pruneCacheDir,
+  writeCache,
+} from '../src/enrichers/cache.js';
 import {
   BoundedSpawnError,
   boundedExecFile,
@@ -18,6 +24,7 @@ import {
   isPidAlive,
   isProcLockBusy,
   readProcLock,
+  reclaimStaleProcLock,
   registerProcLockChild,
   releaseProcLock,
   updateProcLock,
@@ -446,7 +453,109 @@ describe('boundedSpawn & boundedExecFile', () => {
   });
 });
 
+describe('cache directory pruning', () => {
+  it('removes only long-expired, untouched entries and stale temp files', () => {
+    const cacheDir = createTempDir('xsl-cache-prune-');
+    fs.chmodSync(cacheDir, 0o700);
+    const now = Date.now();
+    const old = new Date(now - CACHE_PRUNE_GRACE_MS - 60_000);
+    const setMtime = (name: string, when: Date): string => {
+      const filePath = path.join(cacheDir, name);
+      fs.utimesSync(filePath, when, when);
+      return filePath;
+    };
+    const writeEnvelope = (name: string, expiresAt: number, mtime?: Date): string => {
+      fs.writeFileSync(
+        path.join(cacheDir, name),
+        JSON.stringify({ createdAt: expiresAt - 1_000, expiresAt, value: 1 }),
+      );
+      return mtime ? setMtime(name, mtime) : path.join(cacheDir, name);
+    };
+    const hash = (key: string): string => hashCacheKey(key);
+
+    const deadEntry = writeEnvelope(`git-${hash('dead')}.json`, old.getTime(), old);
+    // Expired long ago (e.g. written with a fake past `now`) but touched recently: kept for now.
+    const recentlyTouched = writeEnvelope(`custom-cmd-${hash('recent')}.json`, old.getTime());
+    // Untouched for a long time but still unexpired (long-TTL entry): kept.
+    const longTtl = writeEnvelope(`codex-rollout-parents-${hash('ttl')}.json`, now + 60_000, old);
+    fs.writeFileSync(path.join(cacheDir, `startup-${hash('corrupt')}.json`), '{not json');
+    const corruptOld = setMtime(`startup-${hash('corrupt')}.json`, old);
+    fs.writeFileSync(path.join(cacheDir, '.tmp-1-2-abc.tmp'), 'x');
+    const staleTmp = setMtime('.tmp-1-2-abc.tmp', new Date(now - 2 * 60 * 60 * 1000));
+    fs.writeFileSync(path.join(cacheDir, '.tmp-3-4-def.tmp'), 'x');
+    const freshTmp = path.join(cacheDir, '.tmp-3-4-def.tmp');
+    fs.writeFileSync(path.join(cacheDir, 'update-state.json'), '{}');
+    const nonEntry = setMtime('update-state.json', old);
+    fs.writeFileSync(path.join(cacheDir, `git-${hash('lock')}.lock`), '{}');
+    const lockFile = setMtime(`git-${hash('lock')}.lock`, old);
+    fs.mkdirSync(path.join(cacheDir, 'skills'), { mode: 0o700 });
+    fs.writeFileSync(path.join(cacheDir, 'skills', `${hash('s1')}.json`), '{}');
+    const oldSkills = path.join(cacheDir, 'skills', `${hash('s1')}.json`);
+    fs.utimesSync(oldSkills, old, old);
+    // Node compile cache: entries of an old build (untouched 30+ days) go, live builds stay.
+    const veryOld = new Date(now - 31 * 24 * 60 * 60 * 1000);
+    const oldBuildDir = path.join(cacheDir, 'compile-cache', 'v24.0.0-arm64-old-501');
+    const liveBuildDir = path.join(cacheDir, 'compile-cache', 'v25.9.0-arm64-live-501');
+    fs.mkdirSync(oldBuildDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(liveBuildDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(oldBuildDir, 'aaaa1111'), 'x');
+    fs.utimesSync(path.join(oldBuildDir, 'aaaa1111'), veryOld, veryOld);
+    fs.writeFileSync(path.join(liveBuildDir, 'bbbb2222'), 'x');
+    const liveCompileEntry = path.join(liveBuildDir, 'bbbb2222');
+
+    expect(pruneCacheDir(cacheDir, { now })).toBe(5);
+    expect(fs.existsSync(oldBuildDir)).toBe(false);
+    expect(fs.existsSync(liveCompileEntry)).toBe(true);
+    expect(fs.existsSync(deadEntry)).toBe(false);
+    expect(fs.existsSync(corruptOld)).toBe(false);
+    expect(fs.existsSync(staleTmp)).toBe(false);
+    expect(fs.existsSync(oldSkills)).toBe(false);
+    for (const kept of [recentlyTouched, longTtl, freshTmp, nonEntry, lockFile]) {
+      expect(fs.existsSync(kept)).toBe(true);
+    }
+  });
+
+  it('sweeps automatically on write at most once per interval via a stamp file', () => {
+    const cacheDir = createTempDir('xsl-cache-autoprune-');
+    fs.chmodSync(cacheDir, 0o700);
+    const old = new Date(Date.now() - CACHE_PRUNE_GRACE_MS - 60_000);
+    const deadPath = path.join(cacheDir, `git-${hashCacheKey('dead')}.json`);
+    fs.writeFileSync(deadPath, JSON.stringify({ createdAt: 0, expiresAt: 1, value: null }));
+    fs.utimesSync(deadPath, old, old);
+
+    expect(writeCache('custom-cmd', 'k1', 'v', 60_000, { cacheDir })).toBe(true);
+    expect(fs.existsSync(deadPath)).toBe(false);
+    expect(fs.existsSync(path.join(cacheDir, '.prune-stamp'))).toBe(true);
+    expect(fs.existsSync(path.join(cacheDir, `custom-cmd-${hashCacheKey('k1')}.json`))).toBe(true);
+  });
+});
+
 describe('proc-lock primitives', () => {
+  it('reclaims a stale lock but never deletes a fresh lock that replaced it', () => {
+    const cacheDir = createTempDir('xsl-lock-reclaim-');
+    const lockPath = path.join(cacheDir, `git-${hashCacheKey('/repo/r')}.lock`);
+    const writeLock = (token: string): void => {
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ token, workerPid: 0, startedAt: 1, leaseUntil: 2, childPids: [] }),
+      );
+    };
+
+    // The inspected stale lock is still in place: removed.
+    writeLock('stale-token');
+    expect(reclaimStaleProcLock(lockPath, 'stale-token')).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    // Another process already removed it: the slot is free.
+    expect(reclaimStaleProcLock(lockPath, 'stale-token')).toBe(true);
+
+    // A racing process replaced it with a fresh lock: restored untouched.
+    writeLock('fresh-token');
+    expect(reclaimStaleProcLock(lockPath, 'stale-token')).toBe(false);
+    expect(readProcLock(lockPath)?.token).toBe('fresh-token');
+    expect(fs.readdirSync(cacheDir).filter((name) => name.includes('.reclaim-'))).toEqual([]);
+  });
+
   it('computes .lock paths under cacheDir and is unaffected by clearCache()', () => {
     const cacheDir = createTempDir('xsl-lock-path-');
     const lockPath = getProcLockPath('git/status', '/repo/a', { cacheDir });

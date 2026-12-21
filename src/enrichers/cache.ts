@@ -23,6 +23,26 @@ export interface CacheEntry<T> {
   value: T;
 }
 
+/** Minimum interval between automatic cache-directory sweeps (tracked via `.prune-stamp`). */
+export const CACHE_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Entries must be both expired and untouched for this long before a sweep deletes them. */
+export const CACHE_PRUNE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+const STALE_TEMP_FILE_MS = 60 * 60 * 1000;
+const PRUNE_STAMP_FILE = '.prune-stamp';
+const CACHE_ENTRY_FILE_RE = /^[a-zA-Z0-9_-]+-[0-9a-f]{24}\.json$/;
+// Leftover `writeCache` temp files and interrupted proc-lock reclaims (`*.lock.reclaim-*`).
+const CACHE_TEMP_FILE_RE =
+  /^(?:\.tmp-[^/\\]*\.tmp|[a-zA-Z0-9_-]+-[0-9a-f]{24}\.lock\.reclaim-\d+-[0-9a-f]+)$/;
+// Per-session subdirectories holding `<hash>.json` files (e.g. Claude skills activity).
+const PRUNABLE_SESSION_SUBDIRS = ['skills'] as const;
+const SESSION_FILE_RE = /^[0-9a-f]{24}\.json$/;
+/** Subdirectory holding Node's V8 compile cache for the CLI (see `src/cli.ts`). */
+export const COMPILE_CACHE_SUBDIR = 'compile-cache';
+// Node never rewrites unchanged entries, so this only drops entries for old xsl/Node builds
+// (and occasionally regenerates a live one in ~10ms).
+const COMPILE_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const pruneCheckedDirs = new Set<string>();
+
 /**
  * Per-user fallback cache path inside `os.tmpdir()`, used only when the user-private
  * XDG/home cache directory cannot be created or written. Always verified via `lstatSync`.
@@ -259,6 +279,7 @@ export function writeCache<T>(
       flag: 'wx',
     });
     fs.renameSync(tempPath, targetPath);
+    maybePruneCacheDir(dir);
     return true;
   } catch {
     try {
@@ -311,4 +332,165 @@ export function clearCache(namespace?: string, options?: { cacheDir?: string }):
   if (fallback !== primary) {
     clearCacheInDir(fallback, namespace, true);
   }
+}
+
+function statIfRegularFile(filePath: string): fs.Stats | null {
+  try {
+    const stat = fs.lstatSync(filePath);
+    return stat.isFile() && !stat.isSymbolicLink() ? stat : null;
+  } catch {
+    return null;
+  }
+}
+
+function tryUnlink(filePath: string): boolean {
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isPrunableCacheEntry(filePath: string, now: number, graceMs: number): boolean {
+  const stat = statIfRegularFile(filePath);
+  if (!stat || now - stat.mtimeMs <= graceMs) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<CacheEntry<unknown>>;
+    if (typeof parsed === 'object' && parsed !== null && typeof parsed.expiresAt === 'number') {
+      return now - parsed.expiresAt > graceMs;
+    }
+  } catch {
+    // Corrupt or partially written entries fall through to the mtime check above.
+  }
+  return true;
+}
+
+/**
+ * Delete cache entries in `dir` that are both expired and untouched for longer than `graceMs`,
+ * leftover `.tmp-*.tmp` write files older than an hour, and per-session `skills/<hash>.json`
+ * files untouched for longer than `graceMs`. Never touches `.lock` files, `update-state.json`,
+ * or other non-entry files, and never throws. Returns the number of removed files.
+ */
+export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: number }): number {
+  if (!isSecureCacheDir(dir, { requirePrivateMode: false })) {
+    return 0;
+  }
+  const now = options?.now ?? Date.now();
+  const graceMs = Math.max(0, options?.graceMs ?? CACHE_PRUNE_GRACE_MS);
+  let removed = 0;
+
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    const filePath = path.join(dir, name);
+    if (CACHE_ENTRY_FILE_RE.test(name)) {
+      if (isPrunableCacheEntry(filePath, now, graceMs) && tryUnlink(filePath)) {
+        removed += 1;
+      }
+    } else if (CACHE_TEMP_FILE_RE.test(name)) {
+      const stat = statIfRegularFile(filePath);
+      if (stat && now - stat.mtimeMs > STALE_TEMP_FILE_MS && tryUnlink(filePath)) {
+        removed += 1;
+      }
+    }
+  }
+
+  for (const subdirName of PRUNABLE_SESSION_SUBDIRS) {
+    const subdir = path.join(dir, subdirName);
+    if (!isSecureCacheDir(subdir, { requirePrivateMode: false })) {
+      continue;
+    }
+    let subNames: string[];
+    try {
+      subNames = fs.readdirSync(subdir);
+    } catch {
+      continue;
+    }
+    for (const name of subNames) {
+      if (!SESSION_FILE_RE.test(name)) {
+        continue;
+      }
+      const filePath = path.join(subdir, name);
+      const stat = statIfRegularFile(filePath);
+      if (stat && now - stat.mtimeMs > graceMs && tryUnlink(filePath)) {
+        removed += 1;
+      }
+    }
+  }
+
+  removed += pruneCompileCacheDir(path.join(dir, COMPILE_CACHE_SUBDIR), now);
+  return removed;
+}
+
+/** Delete Node compile-cache files (`<build-id>/<hash>`) untouched for 30 days. Never throws. */
+function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
+  if (!isSecureCacheDir(compileCacheDir, { requirePrivateMode: false })) {
+    return 0;
+  }
+  let removed = 0;
+  let buildDirs: string[];
+  try {
+    buildDirs = fs.readdirSync(compileCacheDir);
+  } catch {
+    return 0;
+  }
+  for (const buildDirName of buildDirs) {
+    const buildDir = path.join(compileCacheDir, buildDirName);
+    if (!isSecureCacheDir(buildDir, { requirePrivateMode: false })) {
+      continue;
+    }
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(buildDir);
+    } catch {
+      continue;
+    }
+    let remaining = entries.length;
+    for (const name of entries) {
+      const filePath = path.join(buildDir, name);
+      const stat = statIfRegularFile(filePath);
+      if (stat && now - stat.mtimeMs > COMPILE_CACHE_MAX_AGE_MS && tryUnlink(filePath)) {
+        removed += 1;
+        remaining -= 1;
+      }
+    }
+    if (remaining === 0) {
+      try {
+        fs.rmdirSync(buildDir);
+      } catch {
+        // Another process may be writing into it.
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Sweep `dir` at most once per process and once per `CACHE_PRUNE_INTERVAL_MS` across processes
+ * (stamped before sweeping so concurrent renders never stampede). Never throws.
+ */
+function maybePruneCacheDir(dir: string): void {
+  if (pruneCheckedDirs.has(dir)) {
+    return;
+  }
+  pruneCheckedDirs.add(dir);
+  const now = Date.now();
+  const stampPath = path.join(dir, PRUNE_STAMP_FILE);
+  const stamp = statIfRegularFile(stampPath);
+  if (stamp && stamp.mtimeMs <= now && now - stamp.mtimeMs < CACHE_PRUNE_INTERVAL_MS) {
+    return;
+  }
+  try {
+    fs.writeFileSync(stampPath, `${now}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    return;
+  }
+  pruneCacheDir(dir, { now });
 }
