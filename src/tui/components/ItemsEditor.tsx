@@ -106,22 +106,26 @@ function formatWidgetOptionsSummary(
     if (widget.showLimitEta) parts.push('eta');
     if (widget.showBar) parts.push('bar');
     if (widget.showTimeCursor) parts.push('cursor');
+    if (widget.hideWhenEmpty) parts.push('hide-empty');
   }
   if (widget.type === 'spend-limit') {
     if (widget.mode && widget.mode !== 'both') parts.push(widget.mode);
     if (widget.direction === 'remaining') parts.push('remaining');
     if (widget.showBar) parts.push('bar');
+    if (widget.hideWhenEmpty === false) parts.push('show-empty');
   }
   if (widget.type === 'model-quota') {
     if (widget.bucket && widget.bucket !== 'auto') parts.push(widget.bucket);
     if (widget.direction === 'remaining') parts.push('remaining');
     if (widget.showBar) parts.push('bar');
+    if (widget.hideWhenEmpty === false) parts.push('show-empty');
   }
   if (widget.type === 'quota-timer') {
     parts.push(widget.window ?? '5h');
     parts.push(widget.metric ?? 'reset');
     if (widget.showDate) parts.push(widget.timeFormat ?? '24h');
     if (widget.showBar) parts.push('bar');
+    if (widget.hideWhenEmpty) parts.push('hide-empty');
   }
   if (widget.type === 'token-speed') {
     parts.push(widget.mode ?? 'output');

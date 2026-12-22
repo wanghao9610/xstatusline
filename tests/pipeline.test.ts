@@ -1693,8 +1693,9 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(partialRes.status.quotas?.fiveHour).toBeUndefined();
     expect(partialRes.status.quotas?.weekly?.usedPercent).toBe(28);
 
-    // 2b. With rate-limit-5h + rate-limit-weekly configured, missing/expired 5h is cleanly
-    //     omitted alongside hydrated `7d 28%` instead of fabricating a synthetic `5h 0%`.
+    // 2b. With rate-limit-5h + rate-limit-weekly configured, missing/expired 5h renders a
+    //     muted `5h --` placeholder alongside hydrated `7d 28%` (never fabricating `5h 0%`),
+    //     and hides cleanly when `hideWhenEmpty: true`.
     const pairQuotaCfg = createDefaultConfig();
     pairQuotaCfg.lines = [
       [
@@ -1713,8 +1714,28 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     });
     expect(partialPairRes.status.quotas?.fiveHour).toBeUndefined();
     expect(partialPairRes.status.quotas?.weekly?.usedPercent).toBe(28);
-    expect(partialPairRes.plain).not.toContain('5h');
+    expect(partialPairRes.plain).toContain('5h --');
+    expect(partialPairRes.plain).not.toContain('5h 0%');
     expect(partialPairRes.plain).toContain('7d 28%');
+
+    const hideEmptyPairCfg = createDefaultConfig();
+    hideEmptyPairCfg.lines = [
+      [
+        { id: '1', type: 'account', showEmail: true },
+        { id: '2', type: 'rate-limit-5h', showReset: true, hideWhenEmpty: true },
+        { id: '3', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+    const hideEmptyPairRes = await runPipeline(baseTurn0, {
+      harness: 'claude',
+      config: hideEmptyPairCfg,
+      cacheDir,
+      env: tildeEnv,
+      terminalWidth: 140,
+      now: now + 60_000,
+    });
+    expect(hideEmptyPairRes.plain).not.toContain('5h');
+    expect(hideEmptyPairRes.plain).toContain('7d 28%');
 
     // 3. Malformed `.claude.json` never throws, falls back to unscoped `'default'`, and is NOT read twice
     const malformedDir = path.join(tmpRoot, 'malformed-claude');
@@ -3175,7 +3196,8 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     );
     expect(claudeRes.status.quotas?.fiveHour).toBeUndefined();
     expect(claudeRes.status.quotas?.weekly?.usedPercent).toBe(19);
-    expect(claudeRes.plain).not.toContain('5h');
+    expect(claudeRes.plain).toContain('5h --');
+    expect(claudeRes.plain).not.toContain('5h 0%');
     expect(claudeRes.plain).toContain('7d 19%');
 
     // 2. Codex ChatGPT Pro (default codex bucket weekly-only + unrelated Spark bucket with 5h)
@@ -3220,7 +3242,8 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     );
     expect(codexRes.status.quotas?.fiveHour).toBeUndefined();
     expect(codexRes.status.quotas?.weekly?.usedPercent).toBe(24);
-    expect(codexRes.plain).not.toContain('5h');
+    expect(codexRes.plain).toContain('5h --');
+    expect(codexRes.plain).not.toContain('5h 42%');
     expect(codexRes.plain).toContain('7d 24%');
 
     // 3. AGY weekly-only Gemini model with unrelated Claude 5h bucket present
@@ -3245,7 +3268,39 @@ describe('Claude Code 2.1.x context-scoped token totals', () => {
     );
     expect(agyRes.status.quotas?.fiveHour).toBeUndefined();
     expect(agyRes.status.quotas?.weekly?.label).toBe('gemini-weekly');
-    expect(agyRes.plain).not.toContain('5h');
+    expect(agyRes.plain).toContain('5h --');
+    expect(agyRes.plain).not.toContain('5h 50%');
     expect(agyRes.plain).toContain('gemini-weekly 22%');
+
+    // 4. With hideWhenEmpty: true, absent 5h is omitted completely
+    const hideEmptyCfg = createDefaultConfig();
+    hideEmptyCfg.powerline.enabled = false;
+    hideEmptyCfg.lines = [
+      [
+        { id: '1', type: 'model' },
+        { id: '2', type: 'rate-limit-5h', showReset: true, hideWhenEmpty: true },
+        { id: '3', type: 'rate-limit-weekly', showReset: true },
+      ],
+    ];
+    const claudeHiddenRes = await runPipeline(
+      {
+        session_id: 'cc-ultra',
+        cwd: tmpRoot,
+        model: { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+        rate_limits: {
+          seven_day: { used_percentage: 19, resets_at: weeklyResetSec },
+        },
+      },
+      {
+        harness: 'claude',
+        config: hideEmptyCfg,
+        cacheDir,
+        env: isolatedEnv,
+        now,
+        terminalWidth: 140,
+      },
+    );
+    expect(claudeHiddenRes.plain).not.toContain('5h');
+    expect(claudeHiddenRes.plain).toContain('7d 19%');
   });
 });

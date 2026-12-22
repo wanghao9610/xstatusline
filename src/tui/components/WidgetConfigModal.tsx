@@ -799,6 +799,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: false,
+    });
   } else if (widget.type === 'spend-limit') {
     fields.push({
       kind: 'cycle',
@@ -880,6 +886,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: true,
+    });
   } else if (widget.type === 'model-quota') {
     fields.push({
       kind: 'cycle',
@@ -955,6 +967,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.dangerAt ?? 90,
       setValue: (w, val) => ({ ...w, dangerAt: val as number }),
     });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: true,
+    });
   } else if (widget.type === 'quota-timer') {
     fields.push({
       kind: 'cycle',
@@ -1028,6 +1046,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       setValue: (w, val) => setOptionalField(w, 'width', val as number | undefined),
     });
     fields.push({ kind: 'boolean', key: 'invertFill', label: 'Invert Fill', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: false,
+    });
   } else if (widget.type === 'token-speed') {
     fields.push({
       kind: 'cycle',
@@ -1219,6 +1243,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       defaultValue: true,
     });
     fields.push({ kind: 'boolean', key: 'showExpiry', label: 'Show Expiry', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: true,
+    });
   } else if (widget.type === 'ai-credits') {
     fields.push({
       kind: 'cycle',
@@ -1235,6 +1265,12 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       defaultValue: false,
     });
     fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenEmpty',
+      label: 'Hide When Empty',
+      defaultValue: true,
+    });
   } else if (widget.type === 'cost-rate') {
     fields.push({
       kind: 'cycle',

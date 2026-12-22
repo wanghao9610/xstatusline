@@ -293,6 +293,50 @@ describe('Pi Adapter & Detection', () => {
     expect(mockCtx.harness.id).toBe('pi');
     expect(mockCtx.vcs?.branch).toBe('feat/multi-harness');
   });
+
+  it('keeps 3-zone layout anchored with muted 5h/7d placeholders on wide screens and yields them first on narrow screens', async () => {
+    const cfg = createDefaultConfig();
+    cfg.powerline.enabled = false;
+    cfg.iconStyle = 'none';
+    cfg.lines = [
+      [
+        { id: '1', type: 'model' },
+        { id: '2', type: 'token-speed', style: 'compact', priority: 50 },
+        { id: '3', type: 'flex-separator' },
+        { id: '4', type: 'cwd', format: 'basename' },
+        { id: '5', type: 'git-branch' },
+        { id: '6', type: 'flex-separator' },
+        { id: '7', type: 'rate-limit-5h', dim: 'parens', showReset: true },
+        { id: '8', type: 'rate-limit-weekly', dim: 'parens', showReset: true },
+      ],
+    ];
+
+    // Wide terminal: 3 zones intact with muted `5h --` and `7d --` on the right
+    const wide = await runPipeline(MOCK_RAW_PAYLOADS.pi, {
+      config: cfg,
+      terminalWidth: 120,
+      colorLevel: 3,
+      skipEnrichers: true,
+    });
+    expect(wide.lines[0]?.segments.filter((s) => s.kind === 'flex')).toHaveLength(2);
+    expect(stripAnsiCodes(wide.ansi)).toContain('5h --');
+    expect(stripAnsiCodes(wide.ansi)).toContain('7d --');
+    // Dim SGR (\x1b[2m) must apply to the empty placeholders even when dim: 'parens' is set
+    expect(wide.ansi).toContain('\x1b[2');
+
+    // Narrow terminal (72 cols): real widgets (~69 cols) fit while empty placeholders
+    // (priority 25) yield before real token-speed (50) & git-branch (84).
+    const narrow = await runPipeline(MOCK_RAW_PAYLOADS.pi, {
+      config: cfg,
+      terminalWidth: 72,
+      skipEnrichers: true,
+    });
+    const narrowPlain = stripAnsiCodes(narrow.ansi);
+    expect(narrowPlain).toContain('64.2 t/s');
+    expect(narrowPlain).toContain('feat/multi-harness');
+    expect(narrowPlain).not.toContain('5h --');
+    expect(narrowPlain).not.toContain('7d --');
+  });
 });
 
 describe('Pi Extension Generator & Installer', () => {

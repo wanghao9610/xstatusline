@@ -20,6 +20,49 @@ import { formatMetricNumber } from './number-format.js';
 
 const FIVE_HOURS_SECONDS = 18_000;
 const SEVEN_DAYS_SECONDS = 604_800;
+const EMPTY_QUOTA_PRIORITY = 25;
+
+/**
+ * Render a muted, dimmed empty placeholder segment for quota widgets when telemetry
+ * is unavailable (non-subscription / API key mode, unsupported harness, or before
+ * the first quota refresh arrives).
+ *
+ * - Drops default priority to `EMPTY_QUOTA_PRIORITY` (25) unless the user configured an
+ *   explicit `widgetConfig.priority`, so wide terminals keep 3-zone alignment while narrow
+ *   terminals evict empty placeholders before real telemetry.
+ * - Upgrades `dim: 'parens'` to whole-segment `dim: true` so empty placeholders stay muted
+ *   and dimmed even without parenthesized reset countdowns.
+ */
+function renderEmptyQuotaPlaceholder(
+  widgetConfig: WidgetConfig,
+  ctx: WidgetContext,
+  label: string,
+  options?: {
+    icon?: string;
+    meta?: Record<string, unknown>;
+  },
+) {
+  const raw = isEffectiveRawValue(widgetConfig, ctx);
+  const text = raw
+    ? '--'
+    : options?.icon !== undefined
+      ? withIcon(resolveWidgetGlyph(widgetConfig, options.icon), `${label} --`)
+      : `${label} --`;
+  const effectiveConfig: WidgetConfig =
+    widgetConfig.dim === 'parens' ? { ...widgetConfig, dim: true } : widgetConfig;
+
+  return buildWidgetSegment(effectiveConfig, ctx, {
+    text,
+    defaultPriority: EMPTY_QUOTA_PRIORITY,
+    defaultFg: 'muted',
+    defaultDim: true,
+    meta: {
+      codexColor: 'status-limit',
+      empty: true,
+      ...(options?.meta ?? {}),
+    },
+  });
+}
 
 const fiveHourForecastByBucket = new WeakMap<QuotaBucket, FiveHourForecastResult>();
 
@@ -345,7 +388,10 @@ function renderQuotaWidget(
   defaultPriority: number,
 ) {
   if (!bucket || !Number.isFinite(bucket.usedPercent)) {
-    return null;
+    if (widgetConfig.hideWhenEmpty === true) {
+      return null;
+    }
+    return renderEmptyQuotaPlaceholder(widgetConfig, ctx, defaultLabel);
   }
 
   const used = Math.max(0, bucket.usedPercent);
@@ -480,6 +526,7 @@ export const rateLimit5hWidget: WidgetDefinition = {
     showBar: false,
     invertFill: false,
     showTimeCursor: false,
+    hideWhenEmpty: false,
   },
   render(widgetConfig, ctx) {
     return renderQuotaWidget(
@@ -513,6 +560,7 @@ export const rateLimitWeeklyWidget: WidgetDefinition = {
     showBar: false,
     invertFill: false,
     showTimeCursor: false,
+    hideWhenEmpty: false,
   },
   render(widgetConfig, ctx) {
     return renderQuotaWidget(
@@ -548,7 +596,9 @@ export const spendLimitWidget: WidgetDefinition = {
     const extra = ctx.status.quotas?.extra;
     const bucket = extra?.spend_limit ?? extra?.['on-demand'];
     if (!bucket) {
-      return null;
+      return widgetConfig.hideWhenEmpty === false
+        ? renderEmptyQuotaPlaceholder(widgetConfig, ctx, 'spend', { icon: ctx.icons.spendLimit })
+        : null;
     }
 
     const hasUsedPct = Number.isFinite(bucket.usedPercent);
@@ -559,7 +609,9 @@ export const spendLimitWidget: WidgetDefinition = {
       bucket.limitUsd > 0;
     const hasAmounts = hasUsedUsd && hasLimitUsd;
     if (!hasUsedPct && !hasUsedUsd) {
-      return null;
+      return widgetConfig.hideWhenEmpty === false
+        ? renderEmptyQuotaPlaceholder(widgetConfig, ctx, 'spend', { icon: ctx.icons.spendLimit })
+        : null;
     }
 
     const usedPct = hasUsedPct
@@ -692,9 +744,15 @@ export const modelQuotaWidget: WidgetDefinition = {
     dangerAt: 90,
   },
   render(widgetConfig, ctx) {
+    const emptyModelQuotaLabel =
+      widgetConfig.bucket && widgetConfig.bucket.trim().toLowerCase() !== 'auto'
+        ? formatBucketKeyLabel(widgetConfig.bucket.trim())
+        : 'quota';
     const modelQuotas = ctx.status.quotas?.modelQuotas;
     if (!modelQuotas) {
-      return null;
+      return widgetConfig.hideWhenEmpty === false
+        ? renderEmptyQuotaPlaceholder(widgetConfig, ctx, emptyModelQuotaLabel)
+        : null;
     }
 
     const selected = selectModelQuotaBucket(
@@ -704,7 +762,9 @@ export const modelQuotaWidget: WidgetDefinition = {
       ctx.status.model?.displayName,
     );
     if (!selected) {
-      return null;
+      return widgetConfig.hideWhenEmpty === false
+        ? renderEmptyQuotaPlaceholder(widgetConfig, ctx, emptyModelQuotaLabel)
+        : null;
     }
 
     const [bucketKey, bucket] = selected;
@@ -780,6 +840,7 @@ export const quotaTimerWidget: WidgetDefinition = {
     hoursOnly: false,
     showBar: false,
     invertFill: false,
+    hideWhenEmpty: false,
   },
   render(widgetConfig, ctx) {
     const windowKey = widgetConfig.window === 'weekly' ? 'weekly' : '5h';
@@ -805,7 +866,13 @@ export const quotaTimerWidget: WidgetDefinition = {
     }
 
     if (!bucket) {
-      return null;
+      if (widgetConfig.hideWhenEmpty === true) {
+        return null;
+      }
+      return renderEmptyQuotaPlaceholder(widgetConfig, ctx, defaultTag, {
+        icon: ctx.icons.quota,
+        meta: { window: windowKey, metric },
+      });
     }
 
     const windowSeconds =
@@ -1001,6 +1068,11 @@ export const bankedResetsWidget: WidgetDefinition = {
   defaultOptions: { hideWhenZero: true, showExpiry: false },
   render(widgetConfig, ctx) {
     const br = ctx.status.quotas?.bankedResets;
+    if (!br && widgetConfig.hideWhenEmpty === false) {
+      return renderEmptyQuotaPlaceholder(widgetConfig, ctx, 'resets', {
+        icon: ctx.icons.bankedResets,
+      });
+    }
     const hideWhenZero = widgetConfig.hideWhenZero !== false;
     if (!br && (hideWhenZero || !isHarnessCompatible(this.compat, ctx.status.harness.id))) {
       return null;
@@ -1062,6 +1134,16 @@ export const aiCreditsWidget: WidgetDefinition = {
   render(widgetConfig, ctx) {
     const credits = ctx.status.quotas?.credits;
     if (!credits || (credits.remaining === undefined && credits.used === undefined)) {
+      if (widgetConfig.hideWhenEmpty === false) {
+        const defaultIcon =
+          widgetConfig.showIcon === true && ctx.icons.credits && ctx.icons.credits !== 'cr'
+            ? ctx.icons.credits
+            : '';
+        return renderEmptyQuotaPlaceholder(widgetConfig, ctx, 'credits', {
+          icon: defaultIcon,
+          meta: { codexColor: 'status-usage' },
+        });
+      }
       return null;
     }
 

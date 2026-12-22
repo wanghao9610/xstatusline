@@ -595,7 +595,7 @@ describe('evaluateLine & evaluateLines Graceful Degradation', () => {
 
     const line: LineConfig = [
       { id: '1', type: 'separator', character: ' | ' },
-      { id: '2', type: 'rate-limit-5h' }, // missing -> null
+      { id: '2', type: 'rate-limit-5h', hideWhenEmpty: true }, // missing + hideWhenEmpty -> null
       { id: '3', type: 'separator', character: ' | ' },
       { id: '4', type: 'model', merge: 'merge' },
       { id: '5', type: 'context-percentage' },
@@ -617,7 +617,7 @@ describe('evaluateLine & evaluateLines Graceful Degradation', () => {
     const lines: LineConfig[] = [
       [{ id: '1', type: 'model' }],
       [
-        { id: '2', type: 'rate-limit-5h' },
+        { id: '2', type: 'rate-limit-5h', hideWhenEmpty: true },
         { id: '3', type: 'git-branch' },
       ],
     ];
@@ -1518,11 +1518,24 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
       'pr-status',
       'subagents',
       'banked-resets',
-      'rate-limit-5h',
-      'rate-limit-weekly',
     ] as const) {
       expect(await evalOne({ id: `ev-${eventType}`, type: eventType }, turn0Claude)).toBeNull();
     }
+
+    // Core quota widgets render muted dimmed placeholders by default and hide when hideWhenEmpty: true
+    const empty5h = await evalOne({ id: 'ev-rl5', type: 'rate-limit-5h' }, turn0Claude);
+    expect(empty5h).toMatchObject({ text: '5h --', fg: 'muted', dim: true, priority: 25 });
+    const empty7d = await evalOne({ id: 'ev-rl7', type: 'rate-limit-weekly' }, turn0Claude);
+    expect(empty7d).toMatchObject({ text: '7d --', fg: 'muted', dim: true, priority: 25 });
+    expect(
+      await evalOne({ id: 'ev-rl5-hide', type: 'rate-limit-5h', hideWhenEmpty: true }, turn0Claude),
+    ).toBeNull();
+    expect(
+      await evalOne(
+        { id: 'ev-rl7-hide', type: 'rate-limit-weekly', hideWhenEmpty: true },
+        turn0Claude,
+      ),
+    ).toBeNull();
   });
 
   it('honors explicit context-usable threshold over adapter usablePercent, and derives context-length from remainingPercent', async () => {
@@ -4358,27 +4371,52 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
           weekly: { label: weeklyLabel, usedPercent: 37, resetsAt: NOW + 3 * 86_400_000 },
         },
       });
+      const absent5h = await evalOne(
+        {
+          id: `rl-5h-absent-${harness.id}`,
+          type: 'rate-limit-5h',
+          showReset: true,
+          showPace: true,
+          showForecast: true,
+          dim: 'parens',
+        },
+        weeklyOnlyCtx,
+      );
+      expect(absent5h).toMatchObject({
+        text: '5h --',
+        fg: 'muted',
+        dim: true,
+        priority: 25,
+      });
       expect(
         await evalOne(
           {
-            id: `rl-5h-absent-${harness.id}`,
+            id: `rl-5h-absent-hide-${harness.id}`,
             type: 'rate-limit-5h',
-            showReset: true,
-            showPace: true,
-            showForecast: true,
+            hideWhenEmpty: true,
           },
           weeklyOnlyCtx,
         ),
       ).toBeNull();
+      const absent5hRem = await evalOne(
+        { id: `rl-5h-rem-absent-${harness.id}`, type: 'rate-limit-5h', mode: 'remaining' },
+        weeklyOnlyCtx,
+      );
+      expect(absent5hRem?.text).toBe('5h --');
+      const absentTimer = await evalOne(
+        { id: `qt-5h-absent-${harness.id}`, type: 'quota-timer', window: '5h' },
+        weeklyOnlyCtx,
+      );
+      expect(absentTimer).toMatchObject({ fg: 'muted', dim: true, priority: 25 });
+      expect(absentTimer?.text).toContain('5h --');
       expect(
         await evalOne(
-          { id: `rl-5h-rem-absent-${harness.id}`, type: 'rate-limit-5h', mode: 'remaining' },
-          weeklyOnlyCtx,
-        ),
-      ).toBeNull();
-      expect(
-        await evalOne(
-          { id: `qt-5h-absent-${harness.id}`, type: 'quota-timer', window: '5h' },
+          {
+            id: `qt-5h-absent-hide-${harness.id}`,
+            type: 'quota-timer',
+            window: '5h',
+            hideWhenEmpty: true,
+          },
           weeklyOnlyCtx,
         ),
       ).toBeNull();
@@ -4417,10 +4455,48 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       ),
     ).toBeNull();
 
-    // Without any quotas (e.g. API key user / cold cache), rate-limit-5h remains null
+    // Without any quotas (e.g. API key user / Pi / cold cache), core quota widgets render
+    // muted `--` placeholders across all harnesses with lowered priority (25), while honoring
+    // rawValue, custom priority, and opt-in hideWhenEmpty: true.
+    const piEmptyCtx = makeCtx({ harness: { id: 'pi', displayName: 'Pi' }, quotas: undefined });
+    const pi5h = await evalOne(
+      { id: 'rl-pi-5h', type: 'rate-limit-5h', dim: 'parens' },
+      piEmptyCtx,
+    );
+    expect(pi5h).toMatchObject({ text: '5h --', fg: 'muted', dim: true, priority: 25 });
+    const pi5hRaw = await evalOne(
+      { id: 'rl-pi-5h-raw', type: 'rate-limit-5h', rawValue: true },
+      piEmptyCtx,
+    );
+    expect(pi5hRaw?.text).toBe('--');
+    const pi5hExplicitPrio = await evalOne(
+      { id: 'rl-pi-5h-prio', type: 'rate-limit-5h', priority: 90 },
+      piEmptyCtx,
+    );
+    expect(pi5hExplicitPrio?.priority).toBe(90);
     expect(
-      await evalOne({ id: 'rl-none', type: 'rate-limit-5h' }, makeCtx({ quotas: undefined })),
+      await evalOne(
+        { id: 'rl-pi-5h-hide', type: 'rate-limit-5h', hideWhenEmpty: true },
+        piEmptyCtx,
+      ),
     ).toBeNull();
+
+    // Secondary quota widgets remain hidden by default when absent, and render muted placeholders
+    // when hideWhenEmpty: false is explicitly requested.
+    for (const [type, expectedText] of [
+      ['spend-limit', 'spend --'],
+      ['model-quota', 'quota --'],
+      ['banked-resets', 'resets --'],
+      ['ai-credits', 'credits --'],
+    ] as const) {
+      expect(await evalOne({ id: `sec-def-${type}`, type }, piEmptyCtx)).toBeNull();
+      const shown = await evalOne(
+        { id: `sec-show-${type}`, type, hideWhenEmpty: false },
+        piEmptyCtx,
+      );
+      expect(shown).toMatchObject({ fg: 'muted', dim: true, priority: 25 });
+      expect(shown?.text).toContain(expectedText);
+    }
   });
 
   it('suppresses git-changes when vcs.statusUnavailable is true while keeping other git widgets intact and validates untrackedFiles schema', async () => {
