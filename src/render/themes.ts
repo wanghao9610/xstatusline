@@ -704,6 +704,7 @@ export interface IconSet {
   cacheWarm: string;
   cacheCold: string;
   cost: string;
+  projectCost: string;
   costRate: string;
   quota: string;
   bankedResets: string;
@@ -782,6 +783,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     cacheWarm: '\uF06D',
     cacheCold: '\uF2DC',
     cost: '\uF155',
+    projectCost: '\uF0B1',
     costRate: '\uF201',
     quota: '\uF017',
     bankedResets: '\uF01E',
@@ -858,6 +860,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     cacheWarm: '🔥',
     cacheCold: '🧊',
     cost: '💰',
+    projectCost: '💼',
     costRate: '📈',
     quota: '⏳',
     bankedResets: '↻',
@@ -934,6 +937,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     cacheWarm: '🔥',
     cacheCold: '🧊',
     cost: '💰',
+    projectCost: '💼',
     costRate: '📈',
     quota: '⏳',
     bankedResets: '↻',
@@ -1010,6 +1014,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     cacheWarm: 'warm',
     cacheCold: 'cold',
     cost: '$',
+    projectCost: 'proj',
     costRate: '',
     quota: 'lim',
     bankedResets: 'rst',
@@ -1086,6 +1091,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     cacheWarm: '',
     cacheCold: '',
     cost: '',
+    projectCost: '',
     costRate: '',
     quota: '',
     bankedResets: '',

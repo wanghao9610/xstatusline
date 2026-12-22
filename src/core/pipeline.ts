@@ -27,6 +27,7 @@ import {
   enrichGrokUsage,
 } from '../enrichers/grok-usage.js';
 import { detectJjRoot, enrichJj } from '../enrichers/jj.js';
+import { enrichProjectCost } from '../enrichers/project-cost.js';
 import { enrichReview } from '../enrichers/review.js';
 import { enrichStartupCache } from '../enrichers/startup-cache.js';
 import {
@@ -705,6 +706,20 @@ export async function runPipeline(
     }
 
     status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });
+
+    const needProjectCost = activeWidgets.has('project-cost');
+    const hasPositiveSessionCost =
+      typeof status.cost?.totalUsd === 'number' &&
+      Number.isFinite(status.cost.totalUsd) &&
+      status.cost.totalUsd > 0;
+    if (needProjectCost || hasPositiveSessionCost) {
+      status = enrichProjectCost(status, {
+        now,
+        cacheDir: effectiveCacheDir,
+        ...(options?.env ? { env: options.env } : {}),
+        hydrate: needProjectCost,
+      });
+    }
 
     const needClaudeSyntheticContextFix =
       status.harness.id === 'claude' &&

@@ -68,7 +68,9 @@ afterEach(() => {
   stopHost = undefined;
 });
 
-async function startHost(options: { entries?: Json[]; settings?: Json; model?: Json } = {}) {
+async function startHost(
+  options: { entries?: Json[]; settings?: Json; model?: Json; header?: Json } = {},
+) {
   const payloadFile = path.join(dir, `payloads-${(hostCount += 1)}.jsonl`);
   fs.writeFileSync(payloadFile, '');
   process.env.XSL_TEST_PAYLOADS = payloadFile;
@@ -92,6 +94,7 @@ async function startHost(options: { entries?: Json[]; settings?: Json; model?: J
     getContextUsage: () => host.contextUsage,
     sessionManager: {
       getEntries: () => entries,
+      getHeader: () => options.header ?? null,
       getSessionId: () => 'session',
       getLeafId: () => String(entries.length),
       getSessionName: () => host.sessionName,
@@ -362,5 +365,20 @@ describe('Pi extension runtime', () => {
     await pi.emit('tool_execution_start');
     await stream('thinking_delta');
     expect((await pi.snapshot()).agent_state).toBe('tool_use');
+  });
+
+  it('reports cost copied from a parent session by a fork separately', async () => {
+    const at = (entry: Json, timestamp: string): Json => ({ ...entry, timestamp });
+    const entries = [
+      at(userMessage(), '2026-12-22T10:00:00.000Z'),
+      at(assistantMessage(100, 0, 0), '2026-12-22T10:00:05.000Z'),
+      at(assistantMessage(100, 0, 0), '2026-12-22T11:00:05.000Z'),
+    ];
+    const forked = await startHost({ entries, header: { timestamp: '2026-12-22T11:00:00.000Z' } });
+    expect((await forked.snapshot()).cost).toMatchObject({ total_usd: 0.02, inherited_usd: 0.01 });
+    stopHost?.();
+
+    const regular = await startHost({ entries, header: { timestamp: '2026-12-22T09:59:59.000Z' } });
+    expect((await regular.snapshot()).cost).not.toHaveProperty('inherited_usd');
   });
 });

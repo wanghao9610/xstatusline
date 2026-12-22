@@ -26,6 +26,7 @@ export const WIDGET_TYPES = [
   'last-cache-miss',
   // Cost & Quota
   'session-cost',
+  'project-cost',
   'cost-rate',
   'lines-changed',
   'rate-limit-5h',

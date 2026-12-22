@@ -151,6 +151,21 @@ export interface SkillsActivityInfo {
   recent: string[];
 }
 
+export interface ProjectCostInfo {
+  /** Cumulative USD cost across all recorded sessions in this project (all harnesses). */
+  totalUsd: number;
+  /** Number of recorded sessions contributing to `totalUsd`. */
+  sessionCount: number;
+  /** Cumulative USD cost across recorded sessions for the active harness in this project. */
+  harnessTotalUsd?: number;
+  /** Number of recorded sessions contributing to `harnessTotalUsd`. */
+  harnessSessionCount?: number;
+  /** True when any session contributing to `totalUsd` was marked estimated. */
+  estimated?: boolean;
+  /** True when any session contributing to `harnessTotalUsd` was marked estimated. */
+  harnessEstimated?: boolean;
+}
+
 export interface CodexSessionStateInfo {
   durationMs?: number;
   turnDurationMs?: number;
@@ -252,7 +267,10 @@ export interface NormalizedStatusContext {
     linesAdded?: number;
     linesRemoved?: number;
     subagentUsd?: number;
+    /** Part of `totalUsd` copied from a parent session by a fork, already spent there. */
+    inheritedUsd?: number;
     estimated?: boolean;
+    project?: ProjectCostInfo;
   };
   quotas?: {
     fiveHour?: QuotaBucket;

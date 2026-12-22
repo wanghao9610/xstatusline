@@ -3,6 +3,8 @@ import type { WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
   DEFAULT_COST_RATE_DANGER_USD,
   DEFAULT_COST_RATE_WARN_USD,
+  DEFAULT_PROJECT_COST_DANGER_USD,
+  DEFAULT_PROJECT_COST_WARN_USD,
   DEFAULT_SESSION_COST_DANGER_USD,
   DEFAULT_SESSION_COST_WARN_USD,
   resolveCostCurrency,
@@ -43,7 +45,7 @@ export const sessionCostWidget: WidgetDefinition = {
     const isAgyEnterpriseWithoutCost =
       ctx.status.harness.id === 'agy' &&
       Boolean(ctx.status.harness.planTier?.toLowerCase().includes('enterprise')) &&
-      cost === undefined;
+      cost?.totalUsd === undefined;
     if (isAgyEnterpriseWithoutCost) {
       return null;
     }
@@ -120,6 +122,119 @@ export const sessionCostWidget: WidgetDefinition = {
   },
 };
 
+export const projectCostWidget: WidgetDefinition = {
+  type: 'project-cost',
+  name: 'Project Cost',
+  description:
+    'Cumulative project cost across all sessions in USD or CNY (all harnesses or active harness only)',
+  category: 'cost-quota',
+  icon: '💼',
+  defaultPriority: 68,
+  compat: {
+    claude: 'enriched',
+    agy: 'enriched',
+    grok: 'enriched',
+    codex: 'enriched',
+    pi: 'enriched',
+  },
+  supportsRawValue: true,
+  supportsCustomLabel: true,
+  defaultOptions: { precision: 2, scope: 'all', showCounts: false, showIcon: true },
+  render(widgetConfig, ctx) {
+    const scope = widgetConfig.scope === 'harness' ? 'harness' : 'all';
+    const cost = ctx.status.cost;
+    const project = cost?.project;
+
+    const isAgyEnterprise =
+      ctx.status.harness.id === 'agy' &&
+      Boolean(ctx.status.harness.planTier?.toLowerCase().includes('enterprise'));
+    if (
+      isAgyEnterprise &&
+      (cost === undefined ||
+        (scope === 'harness' &&
+          cost.totalUsd === undefined &&
+          (project?.harnessTotalUsd ?? 0) <= 0))
+    ) {
+      return null;
+    }
+
+    let rawUsd: number | undefined;
+    let sessionCount = 0;
+    let estimated = false;
+
+    if (project !== undefined) {
+      if (scope === 'harness') {
+        if (project.harnessTotalUsd !== undefined) {
+          rawUsd = project.harnessTotalUsd;
+          sessionCount = project.harnessSessionCount ?? 0;
+          estimated = project.harnessEstimated === true;
+        } else {
+          rawUsd = project.totalUsd;
+          sessionCount = project.sessionCount;
+          estimated = project.estimated === true;
+        }
+      } else {
+        rawUsd = project.totalUsd;
+        sessionCount = project.sessionCount;
+        estimated = project.estimated === true;
+      }
+    } else if (cost?.totalUsd !== undefined && Number.isFinite(cost.totalUsd)) {
+      rawUsd = Math.max(0, cost.totalUsd);
+      sessionCount = rawUsd > 0 ? 1 : 0;
+      estimated = cost.estimated === true;
+    }
+
+    const hasUsd = rawUsd !== undefined && Number.isFinite(rawUsd);
+    if (!hasUsd && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
+      return null;
+    }
+    const usd = rawUsd !== undefined && Number.isFinite(rawUsd) ? Math.max(0, rawUsd) : 0;
+    const isZero = !hasUsd || usd <= 0;
+    if (widgetConfig.hideWhenZero === true && isZero) {
+      return null;
+    }
+
+    const { currency, symbol, multiplier } = resolveCostCurrency(widgetConfig, 'USD');
+    const amount = usd * multiplier;
+    const precision = widgetConfig.precision ?? 2;
+    const estPrefix = estimated && !isZero ? '~' : '';
+    const useCustomFmt = hasCustomNumberFormat('cost', widgetConfig, ctx);
+    const amountStr = useCustomFmt
+      ? formatMetricNumber(amount, 'cost', widgetConfig, ctx.config, { currencySymbol: symbol })
+      : `${symbol}${amount.toFixed(precision)}`;
+    const formatted = `${estPrefix}${amountStr}`;
+    const countSuffix =
+      widgetConfig.showCounts === true && sessionCount > 0 ? ` (${sessionCount})` : '';
+
+    const raw = isEffectiveRawValue(widgetConfig, ctx);
+    const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.projectCost : '';
+    const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const text = raw ? formatted : withIcon(glyph, `${formatted}${countSuffix}`);
+
+    const defaultFg = isZero
+      ? 'muted'
+      : resolveCostThresholdColor(amount, widgetConfig, {
+          warnUsd: DEFAULT_PROJECT_COST_WARN_USD,
+          dangerUsd: DEFAULT_PROJECT_COST_DANGER_USD,
+          multiplier,
+        });
+
+    return buildWidgetSegment(widgetConfig, ctx, {
+      text,
+      defaultPriority: this.defaultPriority,
+      defaultFg,
+      defaultDim: isZero ? true : undefined,
+      meta: {
+        codexColor: 'status-usage',
+        estimated,
+        currency,
+        scope,
+        sessionCount,
+      },
+    });
+  },
+};
+
 export const costRateWidget: WidgetDefinition = {
   type: 'cost-rate',
   name: 'Cost Burn Rate',
@@ -136,7 +251,7 @@ export const costRateWidget: WidgetDefinition = {
     const isAgyEnterpriseWithoutCost =
       ctx.status.harness.id === 'agy' &&
       Boolean(ctx.status.harness.planTier?.toLowerCase().includes('enterprise')) &&
-      ctx.status.cost === undefined;
+      ctx.status.cost?.totalUsd === undefined;
     if (isAgyEnterpriseWithoutCost) {
       return null;
     }
@@ -244,6 +359,7 @@ export const linesChangedWidget: WidgetDefinition = {
 
 export const COST_WIDGETS: WidgetDefinition[] = [
   sessionCostWidget,
+  projectCostWidget,
   costRateWidget,
   linesChangedWidget,
 ];

@@ -918,7 +918,7 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
     r1.unmount();
   });
 
-  it('cycles dim (off -> true -> parens -> off), opens GradientPicker on g (FG only), resets dim on r, and resolves theme colors for all 75 widgets in ColorMenu', async () => {
+  it('cycles dim (off -> true -> parens -> off), opens GradientPicker on g (FG only), resets dim on r, and resolves theme colors for all 76 widgets in ColorMenu', async () => {
     expect(formatWidgetStyleLabel(false, undefined)).toBe('Normal');
     expect(formatWidgetStyleLabel(true, undefined)).toBe('Bold');
     expect(formatWidgetStyleLabel(false, true)).toBe('Dim');
@@ -926,9 +926,9 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
     expect(formatWidgetStyleLabel(true, true)).toBe('Bold+Dim');
     expect(formatWidgetStyleLabel(true, 'parens')).toBe('Bold+Dim()');
 
-    // Every single one of the 75 widgets resolves a concrete theme hex color
+    // Every single one of the 76 widgets resolves a concrete theme hex color
     const mocha = getTheme('catppuccin-mocha');
-    expect(WIDGET_TYPES).toHaveLength(75);
+    expect(WIDGET_TYPES).toHaveLength(76);
     for (const type of WIDGET_TYPES) {
       const resolved = resolveDefaultWidgetThemeColor({ id: '1', type }, mocha, 'claude');
       expect(resolved.fg, `Missing theme fg for widget "${type}"`).toMatch(/^#[0-9a-f]{6}$/i);

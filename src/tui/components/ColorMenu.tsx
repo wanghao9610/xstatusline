@@ -154,6 +154,7 @@ export function resolveDefaultWidgetThemeColor(
     case 'pending-input':
       return { fg: theme.warn };
     case 'session-cost':
+    case 'project-cost':
     case 'cost-rate':
       return { fg: theme.widgets.cost };
     case 'lines-changed':

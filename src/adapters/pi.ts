@@ -247,6 +247,7 @@ export function parsePiPayload(
 
   // Cost & durations
   const totalUsd = asNumber(costRaw?.total_usd) ?? asNumber(costRaw?.total_cost_usd);
+  const inheritedUsd = asNonNegNumber(costRaw?.inherited_usd);
   const estimated = asBoolean(costRaw?.estimated);
   const durationMs =
     asNonNegNumber(costRaw?.total_duration_ms) ?? asNonNegNumber(sessionRaw?.duration_ms);
@@ -256,6 +257,7 @@ export function parsePiPayload(
     totalUsd !== undefined || estimated !== undefined
       ? {
           ...(totalUsd !== undefined ? { totalUsd } : {}),
+          ...(inheritedUsd ? { inheritedUsd } : {}),
           ...(estimated !== undefined ? { estimated } : {}),
         }
       : undefined;

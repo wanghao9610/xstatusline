@@ -2,6 +2,7 @@ import type {
   AdapterParseOptions,
   NormalizedStatusContext,
   PrimaryHarnessId,
+  ProjectCostInfo,
   ServiceStatusHistoryLevel,
 } from '../core/types.js';
 import { parsePayload } from './registry.js';
@@ -589,6 +590,14 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
   },
 };
 
+const MOCK_PROJECT_COST: Record<PrimaryHarnessId, ProjectCostInfo> = {
+  claude: { totalUsd: 12.84, sessionCount: 15, harnessTotalUsd: 8.42, harnessSessionCount: 8 },
+  agy: { totalUsd: 12.84, sessionCount: 15, harnessTotalUsd: 1.96, harnessSessionCount: 3 },
+  grok: { totalUsd: 12.84, sessionCount: 15, harnessTotalUsd: 1.18, harnessSessionCount: 2 },
+  codex: { totalUsd: 12.84, sessionCount: 15, harnessTotalUsd: 0.93, harnessSessionCount: 1 },
+  pi: { totalUsd: 12.84, sessionCount: 15, harnessTotalUsd: 0.35, harnessSessionCount: 1 },
+};
+
 export function getMockStatusContext(
   harnessId: PrimaryHarnessId,
   options?: AdapterParseOptions & { now?: number },
@@ -726,6 +735,10 @@ export function getMockStatusContext(
     },
     ...(mockSpeed ? { speed: mockSpeed } : {}),
     ...(mockQuotas ? { quotas: mockQuotas } : {}),
+    cost: {
+      ...(parsed.cost ?? {}),
+      project: MOCK_PROJECT_COST[harnessId],
+    },
     workspace: {
       ...parsed.workspace,
       repoRoot:

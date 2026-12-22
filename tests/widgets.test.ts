@@ -130,9 +130,9 @@ async function evalOne(widget: WidgetConfig, ctx: WidgetContext) {
 }
 
 describe('Widget Registry Completeness', () => {
-  it('registers all 75 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
+  it('registers all 76 built-in WIDGET_TYPES with complete metadata, compat maps, and zero U+FE0F icons', () => {
     const listed = listWidgetDefinitions();
-    expect(WIDGET_TYPES.length).toBe(75);
+    expect(WIDGET_TYPES.length).toBe(76);
     expect(listed.length).toBe(WIDGET_TYPES.length);
 
     for (const type of WIDGET_TYPES) {

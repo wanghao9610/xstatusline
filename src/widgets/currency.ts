@@ -7,6 +7,8 @@ export const DEFAULT_CNY_EXCHANGE_RATE = 7.2;
 /** Default warning/danger monetary thresholds (in USD, scaled by currency multiplier when unset). */
 export const DEFAULT_SESSION_COST_WARN_USD = 5;
 export const DEFAULT_SESSION_COST_DANGER_USD = 20;
+export const DEFAULT_PROJECT_COST_WARN_USD = 25;
+export const DEFAULT_PROJECT_COST_DANGER_USD = 100;
 export const DEFAULT_COST_RATE_WARN_USD = 5;
 export const DEFAULT_COST_RATE_DANGER_USD = 20;
 

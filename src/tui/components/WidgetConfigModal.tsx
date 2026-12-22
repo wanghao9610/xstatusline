@@ -18,6 +18,8 @@ import {
   DEFAULT_CNY_EXCHANGE_RATE,
   DEFAULT_COST_RATE_DANGER_USD,
   DEFAULT_COST_RATE_WARN_USD,
+  DEFAULT_PROJECT_COST_DANGER_USD,
+  DEFAULT_PROJECT_COST_WARN_USD,
   DEFAULT_SESSION_COST_DANGER_USD,
   DEFAULT_SESSION_COST_WARN_USD,
   resolveCostCurrency,
@@ -157,6 +159,7 @@ const ICON_BEARING_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>([
   'cache-misses',
   'last-cache-miss',
   'session-cost',
+  'project-cost',
   'lines-changed',
   'spend-limit',
   'quota-timer',
@@ -222,6 +225,7 @@ export const NUMERIC_WIDGET_TYPES: ReadonlySet<WidgetType> = new Set<WidgetType>
   'cache-io',
   'cache-misses',
   'session-cost',
+  'project-cost',
   'cost-rate',
   'rate-limit-5h',
   'rate-limit-weekly',
@@ -2003,6 +2007,59 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
         'dangerAt',
         'Danger Threshold',
         DEFAULT_SESSION_COST_DANGER_USD,
+        widget,
+      ),
+    );
+    fields.push({
+      kind: 'boolean',
+      key: 'hideWhenZero',
+      label: 'Hide When Zero',
+      defaultValue: false,
+    });
+  } else if (widget.type === 'project-cost') {
+    fields.push({
+      kind: 'cycle',
+      key: 'scope',
+      label: 'Cost Scope',
+      options: [
+        { value: 'all', display: 'all (all harnesses)' },
+        { value: 'harness', display: 'harness (active only)' },
+      ],
+      getValue: (w) => w.scope ?? 'all',
+      setValue: (w, val) => ({ ...w, scope: val as string }),
+    });
+    fields.push({
+      kind: 'cycle',
+      key: 'currency',
+      label: 'Currency Unit',
+      options: COST_CURRENCY_OPTIONS,
+      getValue: (w) => w.currency ?? 'USD',
+      setValue: (w, val) => ({ ...w, currency: val as CostCurrency }),
+    });
+    fields.push(EXCHANGE_RATE_FIELD);
+    fields.push({
+      kind: 'cycle',
+      key: 'precision',
+      label: 'Decimal Places',
+      options: [2, 3, 4].map((v) => ({ value: v, display: `${v} digits` })),
+      getValue: (w) => w.precision ?? 2,
+      setValue: (w, val) => ({ ...w, precision: val as number }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showCounts',
+      label: 'Show Session Count',
+      defaultValue: false,
+    });
+    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+    fields.push(
+      makeCostThresholdField('warnAt', 'Warn Threshold', DEFAULT_PROJECT_COST_WARN_USD, widget),
+    );
+    fields.push(
+      makeCostThresholdField(
+        'dangerAt',
+        'Danger Threshold',
+        DEFAULT_PROJECT_COST_DANGER_USD,
         widget,
       ),
     );

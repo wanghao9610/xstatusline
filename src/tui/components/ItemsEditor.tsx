@@ -168,6 +168,22 @@ function formatWidgetOptionsSummary(
     if (widget.warnAt !== undefined) parts.push(`warn:${sym}${widget.warnAt}`);
     if (widget.dangerAt !== undefined) parts.push(`crit:${sym}${widget.dangerAt}`);
   }
+  if (widget.type === 'project-cost') {
+    const sym = currencyToSymbol(widget.currency);
+    if (widget.scope === 'harness') parts.push('harness');
+    if (widget.currency) {
+      parts.push(
+        widget.exchangeRate !== undefined && widget.currency === 'CNY'
+          ? `${widget.currency}@${widget.exchangeRate}`
+          : widget.currency,
+      );
+    }
+    if (widget.precision !== undefined && widget.precision !== 2)
+      parts.push(`p:${widget.precision}`);
+    if (widget.showCounts) parts.push('counts');
+    if (widget.warnAt !== undefined) parts.push(`warn:${sym}${widget.warnAt}`);
+    if (widget.dangerAt !== undefined) parts.push(`crit:${sym}${widget.dangerAt}`);
+  }
   if (widget.type === 'cost-rate') {
     const sym = currencyToSymbol(widget.currency);
     if (widget.currency) {

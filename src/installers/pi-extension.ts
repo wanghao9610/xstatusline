@@ -143,6 +143,7 @@ interface CachedSessionStats {
   totalCacheWrite: number;
   totalTokens: number;
   totalCost: number;
+  inheritedCost: number;
   hasAnyCost: boolean;
   estimated: boolean;
   turnCount: number;
@@ -339,6 +340,13 @@ export default function xstatuslineExtension(pi: any) {
     let totalCacheWrite = 0;
     let totalTokens = 0;
     let totalCost = 0;
+    // A forked session starts with copies of its parent's entries, which keep their old timestamps.
+    // Their cost was already spent in the parent session.
+    let inheritedCost = 0;
+    let entryInherited = false;
+    const createdAt = parseTimestampMs(
+      typeof sm?.getHeader === "function" ? sm.getHeader()?.timestamp : undefined,
+    );
     let hasAnyCost = false;
     let anyNonProviderCost = false;
     let turnCount = 0;
@@ -375,6 +383,9 @@ export default function xstatuslineExtension(pi: any) {
       totalTokens += tot;
       if (usage.cost && typeof usage.cost === "object" && typeof usage.cost.total === "number") {
         totalCost += Math.max(0, usage.cost.total);
+        if (entryInherited) {
+          inheritedCost += Math.max(0, usage.cost.total);
+        }
         hasAnyCost = true;
         if (usage.cost.totalFromProvider !== true) {
           anyNonProviderCost = true;
@@ -385,6 +396,8 @@ export default function xstatuslineExtension(pi: any) {
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i];
       if (!entry || typeof entry !== "object") continue;
+      const entryAt = parseTimestampMs(entry.timestamp);
+      entryInherited = createdAt !== undefined && entryAt !== undefined && entryAt <= createdAt;
 
       if (entry.type === "usage") {
         addUsage(entry.usage);
@@ -485,6 +498,7 @@ export default function xstatuslineExtension(pi: any) {
       totalCacheWrite,
       totalTokens,
       totalCost,
+      inheritedCost,
       hasAnyCost,
       estimated: anyNonProviderCost,
       turnCount,
@@ -716,6 +730,7 @@ export default function xstatuslineExtension(pi: any) {
         : {}),
       cost: {
         ...(stats.hasAnyCost ? { total_usd: stats.totalCost, estimated: stats.estimated } : {}),
+        ...(stats.inheritedCost > 0 ? { inherited_usd: stats.inheritedCost } : {}),
         total_duration_ms: totalDurationMs,
         ...(liveApiDurationMs > 0 ? { total_api_duration_ms: liveApiDurationMs } : {}),
       },
