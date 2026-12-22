@@ -4,6 +4,26 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pi CLI Support**: `xsl install pi` installs a managed, zero-dependency extension at `~/.pi/agent/extensions/xstatusline.ts` (or under `$PI_CODING_AGENT_DIR`) that replaces Pi's footer. 52 of the 76 widgets work on Pi, including context, session tokens, cost, prompt cache, token speed, turn timer, compactions, and the live agent state with `thinking`.
+  - `--refresh-interval <1-60|off>` sets a periodic refresh, and `/xstatusline` inside Pi toggles or refreshes the footer. Status lines from other extensions are kept.
+  - `pi` is available wherever a harness can be chosen: `--harness`, `preview`, `doctor`, `uninstall`, `overrides.pi`, and the TUI (preview key `5`). Extensions that xstatusline does not manage are never removed without `--force`.
+- **Project Cost Widget**: `project-cost` shows the total cost of all recorded sessions in the current project, across harnesses (`scope: "all"`) or for the active one (`scope: "harness"`), with an optional session count (`showCounts`).
+  - Subdirectories, git worktrees (including those of bare repositories), and jj workspaces count as one project. A repository nested inside another is its own project.
+  - Costs are recorded on every harness even when the widget is not in the layout, and past Pi sessions are imported from their transcripts. A session that moves to another project, or is forked in Pi, is counted only once.
+  - Totals are kept in `~/.cache/xstatusline/project-cost/`. A ledger that cannot be read is never overwritten, and a corrupt one is kept as a backup.
+  - Turns to the warning color at `$25` and the danger color at `$100` by default.
+- **CNY Cost Display**: `session-cost`, `project-cost`, `cost-rate`, and `spend-limit` accept `currency: "USD" | "CNY"` and `exchangeRate` (default `7.2`; `1` changes only the symbol). The rate converts between USD and CNY only. A `spend-limit` billed in another currency, such as EUR, keeps its own symbol and amount.
+- **`hideWhenEmpty` for Quota Widgets**: Controls whether `rate-limit-5h`, `rate-limit-weekly`, `quota-timer`, `spend-limit`, `model-quota`, `banked-resets`, and `ai-credits` show a dimmed `--` placeholder when there is no quota data.
+
+### Changed
+
+- **Cost Threshold Colors**: `session-cost` and `cost-rate` now turn to the warning color at `$5` and the danger color at `$20` (per hour for `cost-rate`) by default. Set `warnAt` / `dangerAt` in the displayed currency to change this. Setting only one turns the other off, and an explicit `fg` still overrides the threshold colors.
+- **Quota Placeholders**: `rate-limit-5h`, `rate-limit-weekly`, and `quota-timer` now show a dimmed `--` placeholder instead of disappearing when there is no quota data, which keeps the layout steady. Placeholders are dropped first on narrow terminals. Set `hideWhenEmpty: true` to hide them.
+
 ## [0.7.0] - 2026-12-21
 
 ### Changed
