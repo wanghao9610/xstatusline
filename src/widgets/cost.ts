@@ -1,6 +1,14 @@
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
+  DEFAULT_COST_RATE_DANGER_USD,
+  DEFAULT_COST_RATE_WARN_USD,
+  DEFAULT_SESSION_COST_DANGER_USD,
+  DEFAULT_SESSION_COST_WARN_USD,
+  resolveCostCurrency,
+  resolveCostThresholdColor,
+} from './currency.js';
+import {
   buildWidgetSegment,
   isEffectiveRawValue,
   isHarnessCompatible,
@@ -22,7 +30,7 @@ export const sessionCostWidget: WidgetDefinition = {
   type: 'session-cost',
   name: 'Session Cost',
   description:
-    'Cumulative session USD cost (with ~ prefix when estimated and optional subagent cost)',
+    'Cumulative session cost in USD or CNY (with ~ prefix when estimated and optional subagent cost)',
   category: 'cost-quota',
   icon: '💰',
   defaultPriority: 72,
@@ -45,18 +53,20 @@ export const sessionCostWidget: WidgetDefinition = {
     if (!hasUsd && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
     }
-    const usd = hasUsd ? Math.max(0, rawUsd) : 0;
+    const usd = rawUsd !== undefined && Number.isFinite(rawUsd) ? Math.max(0, rawUsd) : 0;
     const isZero = !hasUsd || usd <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
 
+    const { currency, symbol, multiplier } = resolveCostCurrency(widgetConfig, 'USD');
+    const amount = usd * multiplier;
     const precision = widgetConfig.precision ?? 2;
     const estPrefix = cost?.estimated === true ? '~' : '';
     const useCustomFmt = hasCustomNumberFormat('cost', widgetConfig, ctx);
     const amountStr = useCustomFmt
-      ? formatMetricNumber(usd, 'cost', widgetConfig, ctx.config)
-      : `$${usd.toFixed(precision)}`;
+      ? formatMetricNumber(amount, 'cost', widgetConfig, ctx.config, { currencySymbol: symbol })
+      : `${symbol}${amount.toFixed(precision)}`;
     const formatted = `${estPrefix}${amountStr}`;
     const subagentSuffix =
       widgetConfig.showSubagent === true &&
@@ -65,8 +75,16 @@ export const sessionCostWidget: WidgetDefinition = {
       cost.subagentUsd > 0
         ? ` +${
             useCustomFmt
-              ? formatMetricNumber(cost.subagentUsd, 'cost', widgetConfig, ctx.config)
-              : `$${cost.subagentUsd.toFixed(precision)}`
+              ? formatMetricNumber(
+                  cost.subagentUsd * multiplier,
+                  'cost',
+                  widgetConfig,
+                  ctx.config,
+                  {
+                    currencySymbol: symbol,
+                  },
+                )
+              : `${symbol}${(cost.subagentUsd * multiplier).toFixed(precision)}`
           } sub`
         : '';
 
@@ -77,17 +95,27 @@ export const sessionCostWidget: WidgetDefinition = {
     } else if (widgetConfig.glyph !== undefined) {
       text = withIcon(widgetConfig.glyph, `${formatted}${subagentSuffix}`);
     } else if (ctx.icons.cost && ctx.icons.cost !== '$') {
-      text = `${ctx.icons.cost}${formatted}${subagentSuffix}`;
+      const costIcon =
+        currency === 'CNY' && ctx.icons.cost === '\uF155' ? '\uF157' : ctx.icons.cost;
+      text = `${costIcon}${formatted}${subagentSuffix}`;
     } else {
       text = `${formatted}${subagentSuffix}`;
     }
 
+    const defaultFg = isZero
+      ? 'muted'
+      : resolveCostThresholdColor(amount, widgetConfig, {
+          warnUsd: DEFAULT_SESSION_COST_WARN_USD,
+          dangerUsd: DEFAULT_SESSION_COST_DANGER_USD,
+          multiplier,
+        });
+
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: isZero ? 'muted' : 'widgets.cost',
+      defaultFg,
       defaultDim: isZero ? true : undefined,
-      meta: { codexColor: 'status-usage', estimated: cost?.estimated === true },
+      meta: { codexColor: 'status-usage', estimated: cost?.estimated === true, currency },
     });
   },
 };
@@ -95,7 +123,8 @@ export const sessionCostWidget: WidgetDefinition = {
 export const costRateWidget: WidgetDefinition = {
   type: 'cost-rate',
   name: 'Cost Burn Rate',
-  description: 'Session spend burn rate in USD/hour (clock or active API duration basis)',
+  description:
+    'Session spend burn rate in USD/hour or CNY/hour (clock or active API duration basis)',
   category: 'cost-quota',
   icon: '📈',
   defaultPriority: 48,
@@ -130,12 +159,14 @@ export const costRateWidget: WidgetDefinition = {
       return null;
     }
 
-    const perHour = hasRate ? Math.max(0, usd / (durationMs / 3_600_000)) : 0;
-    const isZero = !hasRate || perHour <= 0;
+    const perHourUsd = hasRate ? Math.max(0, usd / (durationMs / 3_600_000)) : 0;
+    const isZero = !hasRate || perHourUsd <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
 
+    const { currency, symbol, multiplier } = resolveCostCurrency(widgetConfig, 'USD');
+    const perHour = perHourUsd * multiplier;
     const precision = widgetConfig.precision ?? 2;
     const useCustomFmt = hasCustomNumberFormat('cost', widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
@@ -143,18 +174,26 @@ export const costRateWidget: WidgetDefinition = {
     if (useCustomFmt) {
       text = raw
         ? formatMetricNumber(perHour, 'cost', widgetConfig, ctx.config, { currencySymbol: '' })
-        : `${formatMetricNumber(perHour, 'cost', widgetConfig, ctx.config)}/hr`;
+        : `${formatMetricNumber(perHour, 'cost', widgetConfig, ctx.config, { currencySymbol: symbol })}/hr`;
     } else {
       const numStr = perHour.toFixed(precision);
-      text = raw ? numStr : `$${numStr}/hr`;
+      text = raw ? numStr : `${symbol}${numStr}/hr`;
     }
+
+    const defaultFg = isZero
+      ? 'muted'
+      : resolveCostThresholdColor(perHour, widgetConfig, {
+          warnUsd: DEFAULT_COST_RATE_WARN_USD,
+          dangerUsd: DEFAULT_COST_RATE_DANGER_USD,
+          multiplier,
+        });
 
     return buildWidgetSegment(widgetConfig, ctx, {
       text,
       defaultPriority: this.defaultPriority,
-      defaultFg: isZero ? 'muted' : 'widgets.cost',
+      defaultFg,
       defaultDim: isZero ? true : undefined,
-      meta: { codexColor: 'status-usage', basis },
+      meta: { codexColor: 'status-usage', basis, currency },
     });
   },
 };

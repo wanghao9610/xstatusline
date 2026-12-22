@@ -1588,4 +1588,113 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
     expect(qtUpdates.at(-1)?.locale).toBe('zh-CN');
     qtRender.unmount();
   });
+
+  it('exposes and interactively edits currency and exchangeRate on session-cost, cost-rate, and spend-limit', async () => {
+    for (const type of ['session-cost', 'cost-rate', 'spend-limit'] as const) {
+      const keys = buildFieldsForWidget({ id: `cur-${type}`, type }).map((f) =>
+        f.kind === 'emoji-strip' ? 'emoji' : f.key,
+      );
+      expect(keys).toEqual(
+        expect.arrayContaining(['currency', 'exchangeRate', 'warnAt', 'dangerAt']),
+      );
+    }
+
+    // Dynamic currency-aware placeholder reflects CNY default thresholds on session-cost
+    const cnyCostFields = buildFieldsForWidget({
+      id: 'sc-cny-ph',
+      type: 'session-cost',
+      currency: 'CNY',
+    });
+    const warnField = cnyCostFields.find((f) => f.kind === 'text' && f.key === 'warnAt');
+    const dangerField = cnyCostFields.find((f) => f.kind === 'text' && f.key === 'dangerAt');
+    expect(warnField?.kind === 'text' && warnField.placeholder).toBe('¥36 (default)');
+    expect(dangerField?.kind === 'text' && dangerField.placeholder).toBe('¥144 (default)');
+
+    // With one threshold set, the other one is off instead of falling back to its default.
+    const placeholders = (thresholds: { warnAt?: number; dangerAt?: number }) =>
+      (['session-cost', 'cost-rate'] as const).map((type) =>
+        buildFieldsForWidget({ id: 'one-threshold', type, ...thresholds })
+          .filter((f) => f.kind === 'text')
+          .filter((f) => f.key === 'warnAt' || f.key === 'dangerAt')
+          .map((f) => f.placeholder),
+      );
+    expect(placeholders({ warnAt: 10 })).toEqual([
+      ['$5 (default)', 'off (warn only)'],
+      ['$5/hr (default)', 'off (warn only)'],
+    ]);
+    expect(placeholders({ dangerAt: 0 })).toEqual([
+      ['off (danger only)', '$20 (default)'],
+      ['off (danger only)', '$20/hr (default)'],
+    ]);
+
+    // spend-limit cycles auto (undefined) -> USD -> CNY -> auto cleanly
+    const slFields = buildFieldsForWidget({ id: 'sl-cur', type: 'spend-limit' });
+    const slCur = slFields.find((f) => f.kind === 'cycle' && f.key === 'currency');
+    expect(slCur?.kind).toBe('cycle');
+    if (slCur?.kind === 'cycle') {
+      expect(slCur.options.map((o) => o.value)).toEqual([undefined, 'USD', 'CNY']);
+      const base: WidgetConfig = { id: 'sl-cur', type: 'spend-limit' };
+      const cny = slCur.setValue(base, 'CNY');
+      expect(cny.currency).toBe('CNY');
+      const autoAgain = slCur.setValue(cny, undefined);
+      expect('currency' in autoAgain).toBe(false);
+    }
+
+    // Interactive modal test on session-cost: cycle USD -> CNY, type decimal rate 7.35, clear back to default
+    const costUpdates: WidgetConfig[] = [];
+    const costRender = render(
+      <InputLockProvider inputLocked={false} setInputLocked={() => {}}>
+        <WidgetConfigModal
+          widget={{ id: 'sc-cur', type: 'session-cost' }}
+          widgetNumber={1}
+          width={90}
+          onChange={(u) => costUpdates.push(u)}
+          onSave={() => {}}
+          onCancel={() => {}}
+        />
+      </InputLockProvider>,
+    );
+    await tick();
+
+    // Field 0 is Currency Unit (USD -> CNY)
+    costRender.stdin.write('\u001B[C');
+    await tick();
+    expect(costUpdates.at(-1)?.currency).toBe('CNY');
+
+    // Field 1 is USD/CNY Rate -> type "7.35" (preserving trailing dot during input)
+    costRender.stdin.write('\u001B[B');
+    await tick();
+    costRender.stdin.write('7');
+    await tick();
+    costRender.stdin.write('.');
+    await tick();
+    expect(stripAnsiCodes(costRender.lastFrame() ?? '')).toContain('7._');
+    costRender.stdin.write('35');
+    await tick();
+    expect(costUpdates.at(-1)?.exchangeRate).toBe(7.35);
+
+    // Clear all 4 chars back to empty -> deletes exchangeRate
+    for (let i = 0; i < 4; i += 1) {
+      costRender.stdin.write('\u007F');
+      await tick();
+    }
+    expect(costUpdates.at(-1)?.exchangeRate).toBeUndefined();
+
+    // Advance down 3 fields (precision -> showSubagent -> warnAt) and type "30"
+    for (let i = 0; i < 3; i += 1) {
+      costRender.stdin.write('\u001B[B');
+      await tick();
+    }
+    costRender.stdin.write('30');
+    await tick();
+    expect(costUpdates.at(-1)?.warnAt).toBe(30);
+
+    // Enter advances to dangerAt -> type "150"
+    costRender.stdin.write('\r');
+    await tick();
+    costRender.stdin.write('150');
+    await tick();
+    expect(costUpdates.at(-1)?.dangerAt).toBe(150);
+    costRender.unmount();
+  });
 });

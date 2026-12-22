@@ -9,6 +9,7 @@ import {
   type StatuslineConfig,
   type WidgetConfig,
 } from '../../config/schema.js';
+import { currencyToSymbol } from '../../widgets/currency.js';
 import { WIDGET_REGISTRY } from '../../widgets/registry.js';
 import { useSafeInput } from '../hooks/useSafeInput.js';
 import {
@@ -109,6 +110,13 @@ function formatWidgetOptionsSummary(
     if (widget.hideWhenEmpty) parts.push('hide-empty');
   }
   if (widget.type === 'spend-limit') {
+    if (widget.currency) {
+      parts.push(
+        widget.exchangeRate !== undefined
+          ? `${widget.currency}@${widget.exchangeRate}`
+          : widget.currency,
+      );
+    }
     if (widget.mode && widget.mode !== 'both') parts.push(widget.mode);
     if (widget.direction === 'remaining') parts.push('remaining');
     if (widget.showBar) parts.push('bar');
@@ -146,14 +154,34 @@ function formatWidgetOptionsSummary(
     parts.push(widget.mode);
   }
   if (widget.type === 'session-cost') {
+    const sym = currencyToSymbol(widget.currency);
+    if (widget.currency) {
+      parts.push(
+        widget.exchangeRate !== undefined && widget.currency === 'CNY'
+          ? `${widget.currency}@${widget.exchangeRate}`
+          : widget.currency,
+      );
+    }
     if (widget.precision !== undefined && widget.precision !== 2)
       parts.push(`p:${widget.precision}`);
     if (widget.showSubagent) parts.push('sub');
+    if (widget.warnAt !== undefined) parts.push(`warn:${sym}${widget.warnAt}`);
+    if (widget.dangerAt !== undefined) parts.push(`crit:${sym}${widget.dangerAt}`);
   }
   if (widget.type === 'cost-rate') {
+    const sym = currencyToSymbol(widget.currency);
+    if (widget.currency) {
+      parts.push(
+        widget.exchangeRate !== undefined && widget.currency === 'CNY'
+          ? `${widget.currency}@${widget.exchangeRate}`
+          : widget.currency,
+      );
+    }
     if (widget.basis === 'api') parts.push('api');
     if (widget.precision !== undefined && widget.precision !== 2)
       parts.push(`p:${widget.precision}`);
+    if (widget.warnAt !== undefined) parts.push(`warn:${sym}${widget.warnAt}`);
+    if (widget.dangerAt !== undefined) parts.push(`crit:${sym}${widget.dangerAt}`);
   }
   if (widget.type === 'git-branch') {
     if (widget.fishStyle) parts.push('fish');

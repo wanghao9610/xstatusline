@@ -6,6 +6,7 @@ import {
   computeWeeklyLimitEtaMs,
   type FiveHourForecastResult,
 } from '../enrichers/usage-history.js';
+import { resolveCostCurrency } from './currency.js';
 import {
   buildWidgetSegment,
   formatResetCountdown,
@@ -163,20 +164,6 @@ function formatPercent(
     return formatMetricNumber(value, 'percent', widgetConfig, ctx.config);
   }
   return `${Math.round(value)}%`;
-}
-
-function currencyToSymbol(currency: string | undefined): string {
-  switch (currency?.trim().toUpperCase()) {
-    case 'EUR':
-      return '€';
-    case 'GBP':
-      return '£';
-    case 'JPY':
-    case 'CNY':
-      return '¥';
-    default:
-      return '$';
-  }
 }
 
 function computeElapsedPercent(
@@ -577,7 +564,8 @@ export const rateLimitWeeklyWidget: WidgetDefinition = {
 export const spendLimitWidget: WidgetDefinition = {
   type: 'spend-limit',
   name: 'Spend Limit / Overage',
-  description: 'Spending cap or on-demand overage usage percentage and USD amount (Claude / Grok)',
+  description:
+    'Spending cap or on-demand overage usage percentage and USD/CNY amount (Claude / Grok)',
   category: 'cost-quota',
   icon: '💳',
   defaultPriority: 58,
@@ -633,23 +621,28 @@ export const spendLimitWidget: WidgetDefinition = {
 
     const displayPct = direction === 'remaining' ? remainingPct : usedPct;
     const pctStr = formatPercent(displayPct, widgetConfig, ctx);
-    const currencySymbol = currencyToSymbol(bucket.currency);
+    const {
+      currency,
+      symbol: currencySymbol,
+      multiplier,
+    } = resolveCostCurrency(widgetConfig, bucket.currency);
 
     let amountStr: string | undefined;
     if (hasAmounts) {
-      const usedUsd = Math.max(0, bucket.usedUsd!);
-      const limitUsd = bucket.limitUsd!;
-      const valueUsd = direction === 'remaining' ? Math.max(0, limitUsd - usedUsd) : usedUsd;
-      const fmtVal = formatMetricNumber(valueUsd, 'cost', widgetConfig, ctx.config, {
+      const usedAmount = Math.max(0, bucket.usedUsd!) * multiplier;
+      const limitAmount = bucket.limitUsd! * multiplier;
+      const valueAmount =
+        direction === 'remaining' ? Math.max(0, limitAmount - usedAmount) : usedAmount;
+      const fmtVal = formatMetricNumber(valueAmount, 'cost', widgetConfig, ctx.config, {
         currencySymbol,
       });
-      const fmtLimit = formatMetricNumber(limitUsd, 'cost', widgetConfig, ctx.config, {
+      const fmtLimit = formatMetricNumber(limitAmount, 'cost', widgetConfig, ctx.config, {
         currencySymbol,
       });
       amountStr = direction === 'remaining' ? `${fmtVal} left` : `${fmtVal}/${fmtLimit}`;
     } else if (hasUsedUsd) {
       amountStr = formatMetricNumber(
-        Math.max(0, bucket.usedUsd!),
+        Math.max(0, bucket.usedUsd!) * multiplier,
         'cost',
         widgetConfig,
         ctx.config,
@@ -720,6 +713,7 @@ export const spendLimitWidget: WidgetDefinition = {
         usedUsd: bucket.usedUsd,
         limitUsd: bucket.limitUsd,
         resetsAt: bucket.resetsAt,
+        currency,
       },
     });
   },

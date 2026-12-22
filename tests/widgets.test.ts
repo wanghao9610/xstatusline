@@ -4712,4 +4712,334 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
       )?.text,
     ).toBe('8');
   });
+
+  it('supports USD and CNY currency units and custom exchange rates on session-cost, cost-rate, and spend-limit', async () => {
+    const ctx = makeCtx({
+      cost: { totalUsd: 1.0, subagentUsd: 0.25, estimated: true },
+      session: { durationMs: 3_600_000, apiDurationMs: 1_800_000 },
+      quotas: {
+        extra: {
+          spend_limit: {
+            usedPercent: 20,
+            usedUsd: 10,
+            limitUsd: 50,
+            currency: 'USD',
+          },
+        },
+      },
+    });
+
+    // 1. session-cost: USD default, CNY default rate (7.2), custom rate, rate=1 (no conversion), subagent & numberFormat
+    expect((await evalOne({ id: 'c-usd', type: 'session-cost' }, ctx))?.text).toBe('💰~$1.00');
+    expect(
+      (await evalOne({ id: 'c-usd-exp', type: 'session-cost', currency: 'USD' }, ctx))?.text,
+    ).toBe('💰~$1.00');
+
+    const cnyDefault = await evalOne({ id: 'c-cny', type: 'session-cost', currency: 'CNY' }, ctx);
+    expect(cnyDefault?.text).toBe('💰~¥7.20');
+    expect(cnyDefault?.meta?.currency).toBe('CNY');
+
+    expect(
+      (
+        await evalOne(
+          { id: 'c-cny-sub', type: 'session-cost', currency: 'CNY', showSubagent: true },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💰~¥7.20 +¥1.80 sub');
+
+    expect(
+      (
+        await evalOne(
+          { id: 'c-cny-rate', type: 'session-cost', currency: 'CNY', exchangeRate: 7.0 },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💰~¥7.00');
+
+    expect(
+      (
+        await evalOne(
+          { id: 'c-cny-same', type: 'session-cost', currency: 'CNY', exchangeRate: 1 },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💰~¥1.00');
+
+    expect(
+      (
+        await evalOne(
+          {
+            id: 'c-cny-nf',
+            type: 'session-cost',
+            currency: 'CNY',
+            numberFormat: { style: 'compact' },
+            rawValue: true,
+          },
+          ctx,
+        )
+      )?.text,
+    ).toBe('~¥7.2');
+
+    // Icon styles: text omits duplicate '$', nerd swaps dollar glyph (\uF155) to yen glyph (\uF157)
+    const textIconCtx: WidgetContext = { ...ctx, icons: getIconSet('text') };
+    expect(
+      (await evalOne({ id: 'c-cny-txt', type: 'session-cost', currency: 'CNY' }, textIconCtx))
+        ?.text,
+    ).toBe('~¥7.20');
+    const nerdIconCtx: WidgetContext = { ...ctx, icons: getIconSet('nerd') };
+    expect(
+      (await evalOne({ id: 'c-cny-nerd', type: 'session-cost', currency: 'CNY' }, nerdIconCtx))
+        ?.text,
+    ).toBe('\uF157~¥7.20');
+
+    // Zero baseline in CNY stays dimmed and respects hideWhenZero
+    const zeroCtx = makeCtx({ cost: { totalUsd: 0 }, session: { durationMs: 5_000 } });
+    const zeroCny = await evalOne(
+      { id: 'c-cny-0', type: 'session-cost', currency: 'CNY' },
+      zeroCtx,
+    );
+    expect(zeroCny?.text).toBe('💰¥0.00');
+    expect(zeroCny?.dim).toBe(true);
+    expect(
+      await evalOne(
+        { id: 'c-cny-0-hide', type: 'session-cost', currency: 'CNY', hideWhenZero: true },
+        zeroCtx,
+      ),
+    ).toBeNull();
+
+    // Two session-cost widgets on the same line can independently render USD and CNY
+    const dualLine = await evaluateLine(
+      [
+        { id: 'dual-usd', type: 'session-cost', currency: 'USD' },
+        { id: 'dual-cny', type: 'session-cost', currency: 'CNY', exchangeRate: 7.25 },
+      ],
+      ctx,
+    );
+    expect(dualLine.segments.map((s) => s.text)).toEqual(['💰~$1.00', '💰~¥7.25']);
+
+    // 2. cost-rate: USD vs CNY, custom exchange rate, rawValue, compact numberFormat, zero baseline
+    expect((await evalOne({ id: 'r-usd', type: 'cost-rate' }, ctx))?.text).toBe('$1.00/hr');
+    expect((await evalOne({ id: 'r-cny', type: 'cost-rate', currency: 'CNY' }, ctx))?.text).toBe(
+      '¥7.20/hr',
+    );
+    expect(
+      (
+        await evalOne(
+          { id: 'r-cny-api', type: 'cost-rate', basis: 'api', currency: 'CNY', exchangeRate: 7.5 },
+          ctx,
+        )
+      )?.text,
+    ).toBe('¥15.00/hr');
+    expect(
+      (await evalOne({ id: 'r-cny-raw', type: 'cost-rate', currency: 'CNY', rawValue: true }, ctx))
+        ?.text,
+    ).toBe('7.20');
+    expect(
+      (
+        await evalOne(
+          {
+            id: 'r-cny-compact',
+            type: 'cost-rate',
+            currency: 'CNY',
+            numberFormat: { style: 'compact' },
+          },
+          ctx,
+        )
+      )?.text,
+    ).toBe('¥7.2/hr');
+    const zeroRateCny = await evalOne(
+      { id: 'r-cny-0', type: 'cost-rate', currency: 'CNY' },
+      zeroCtx,
+    );
+    expect(zeroRateCny?.text).toBe('¥0.00/hr');
+    expect(zeroRateCny?.dim).toBe(true);
+
+    // 3. spend-limit: auto preserves payload currency, CNY converts USD payload, avoids double-converting CNY payload
+    expect((await evalOne({ id: 'sl-auto', type: 'spend-limit' }, ctx))?.text).toBe(
+      '💳 $10.00/$50.00 (20%)',
+    );
+    expect((await evalOne({ id: 'sl-cny', type: 'spend-limit', currency: 'CNY' }, ctx))?.text).toBe(
+      '💳 ¥72.00/¥360.00 (20%)',
+    );
+    expect(
+      (
+        await evalOne(
+          { id: 'sl-cny-rem', type: 'spend-limit', currency: 'CNY', direction: 'remaining' },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💳 ¥288.00 left (80%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'sl-cny-rate', type: 'spend-limit', currency: 'CNY', exchangeRate: 7.0 },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💳 ¥70.00/¥350.00 (20%)');
+    expect(
+      (
+        await evalOne(
+          { id: 'sl-cny-same', type: 'spend-limit', currency: 'CNY', exchangeRate: 1 },
+          ctx,
+        )
+      )?.text,
+    ).toBe('💳 ¥10.00/¥50.00 (20%)');
+
+    const eurSpendCtx = makeCtx({
+      quotas: {
+        extra: {
+          spend_limit: { usedPercent: 50, usedUsd: 25, limitUsd: 50, currency: 'EUR' },
+        },
+      },
+    });
+    expect((await evalOne({ id: 'sl-eur', type: 'spend-limit' }, eurSpendCtx))?.text).toBe(
+      '💳 €25.00/€50.00 (50%)',
+    );
+
+    const cnyPayloadCtx = makeCtx({
+      quotas: {
+        extra: {
+          spend_limit: { usedPercent: 20, usedUsd: 72, limitUsd: 360, currency: 'CNY' },
+        },
+      },
+    });
+    expect(
+      (await evalOne({ id: 'sl-cny-nodbl', type: 'spend-limit', currency: 'CNY' }, cnyPayloadCtx))
+        ?.text,
+    ).toBe('💳 ¥72.00/¥360.00 (20%)');
+    expect(
+      (await evalOne({ id: 'sl-cny-to-usd', type: 'spend-limit', currency: 'USD' }, cnyPayloadCtx))
+        ?.text,
+    ).toBe('💳 $10.00/$50.00 (20%)');
+
+    // The rate converts between USD and CNY only: a CNY payload is never scaled again, and other
+    // currencies keep their own symbol and amount instead of being relabeled.
+    const spendText = async (
+      source: string,
+      config: { currency: 'USD' | 'CNY'; exchangeRate?: number },
+    ) => {
+      const spendCtx = makeCtx({
+        quotas: {
+          extra: {
+            spend_limit: { usedPercent: 50, usedUsd: 25, limitUsd: 50, currency: source },
+          },
+        },
+      });
+      const segment = await evalOne({ id: 'sl-src', type: 'spend-limit', ...config }, spendCtx);
+      return [segment?.text, segment?.meta?.currency];
+    };
+    for (const source of ['CNY', 'RMB', ' rmb ']) {
+      for (const exchangeRate of [undefined, 7.25]) {
+        expect(await spendText(source, { currency: 'CNY', exchangeRate })).toEqual([
+          '💳 ¥25.00/¥50.00 (50%)',
+          'CNY',
+        ]);
+      }
+    }
+    expect(await spendText('RMB', { currency: 'USD', exchangeRate: 5 })).toEqual([
+      '💳 $5.00/$10.00 (50%)',
+      'USD',
+    ]);
+    for (const [source, symbol] of [
+      ['EUR', '€'],
+      ['GBP', '£'],
+      ['JPY', '¥'],
+    ] as const) {
+      for (const currency of ['USD', 'CNY'] as const) {
+        expect(await spendText(source, { currency, exchangeRate: 7.25 })).toEqual([
+          `💳 ${symbol}25.00/${symbol}50.00 (50%)`,
+          source,
+        ]);
+      }
+    }
+  });
+
+  it('applies warn/danger threshold colors on session-cost and cost-rate in USD and CNY', async () => {
+    const lowCtx = makeCtx({
+      cost: { totalUsd: 2.0 },
+      session: { durationMs: 3_600_000 },
+    });
+    const midCtx = makeCtx({
+      cost: { totalUsd: 6.0 }, // $6 (¥43.20) -> >= default $5 / ¥36 warn
+      session: { durationMs: 3_600_000 },
+    });
+    const highCtx = makeCtx({
+      cost: { totalUsd: 25.0 }, // $25 (¥180.00) -> >= default $20 / ¥144 danger
+      session: { durationMs: 3_600_000 },
+    });
+
+    // Default USD thresholds ($5 warn, $20 danger)
+    expect((await evalOne({ id: 'sc-low', type: 'session-cost' }, lowCtx))?.fg).toBe(
+      'widgets.cost',
+    );
+    expect((await evalOne({ id: 'sc-mid', type: 'session-cost' }, midCtx))?.fg).toBe('warn');
+    expect((await evalOne({ id: 'sc-high', type: 'session-cost' }, highCtx))?.fg).toBe('danger');
+
+    // Default CNY thresholds automatically scale with exchange rate (¥36 warn, ¥144 danger)
+    expect(
+      (await evalOne({ id: 'sc-cny-low', type: 'session-cost', currency: 'CNY' }, lowCtx))?.fg,
+    ).toBe('widgets.cost');
+    expect(
+      (await evalOne({ id: 'sc-cny-mid', type: 'session-cost', currency: 'CNY' }, midCtx))?.fg,
+    ).toBe('warn');
+    expect(
+      (await evalOne({ id: 'sc-cny-high', type: 'session-cost', currency: 'CNY' }, highCtx))?.fg,
+    ).toBe('danger');
+
+    // Custom CNY thresholds (evaluated in displayed currency, including values > 100)
+    const cnyThresholds = {
+      id: 'sc-cny-custom',
+      type: 'session-cost' as const,
+      currency: 'CNY' as const,
+      warnAt: 30,
+      dangerAt: 150,
+    };
+    expect((await evalOne(cnyThresholds, lowCtx))?.fg).toBe('widgets.cost'); // ¥14.40 < 30
+    expect((await evalOne(cnyThresholds, midCtx))?.fg).toBe('warn'); // ¥43.20 >= 30
+    expect((await evalOne(cnyThresholds, highCtx))?.fg).toBe('danger'); // ¥180.00 >= 150
+
+    // Setting only warnAt does not trigger a surprise default dangerAt below it
+    expect(
+      (await evalOne({ id: 'sc-only-warn', type: 'session-cost', warnAt: 30 }, highCtx))?.fg,
+    ).toBe('widgets.cost'); // $25 < 30
+    expect(
+      (await evalOne({ id: 'sc-only-warn2', type: 'session-cost', warnAt: 20 }, highCtx))?.fg,
+    ).toBe('warn'); // $25 >= 20, dangerAt unset -> warn
+
+    // Setting only dangerAt does not trigger a surprise default warnAt below it
+    expect(
+      (await evalOne({ id: 'sc-only-danger', type: 'session-cost', dangerAt: 10 }, midCtx))?.fg,
+    ).toBe('widgets.cost'); // $6 < 10
+    expect(
+      (await evalOne({ id: 'sc-only-danger2', type: 'session-cost', dangerAt: 10 }, highCtx))?.fg,
+    ).toBe('danger'); // $25 >= 10
+
+    // Explicit fg override still wins over threshold color
+    expect(
+      (await evalOne({ id: 'sc-fg-ov', type: 'session-cost', fg: 'accent' }, highCtx))?.fg,
+    ).toBe('accent');
+
+    // cost-rate follows the exact same normal -> warn -> danger threshold semantics
+    expect((await evalOne({ id: 'cr-low', type: 'cost-rate' }, lowCtx))?.fg).toBe('widgets.cost');
+    expect((await evalOne({ id: 'cr-mid', type: 'cost-rate' }, midCtx))?.fg).toBe('warn');
+    expect((await evalOne({ id: 'cr-high', type: 'cost-rate' }, highCtx))?.fg).toBe('danger');
+    expect(
+      (
+        await evalOne(
+          { id: 'cr-cny-custom', type: 'cost-rate', currency: 'CNY', warnAt: 40, dangerAt: 120 },
+          midCtx,
+        )
+      )?.fg,
+    ).toBe('warn'); // ¥43.20/hr >= 40
+    expect(
+      (
+        await evalOne(
+          { id: 'cr-cny-custom2', type: 'cost-rate', currency: 'CNY', warnAt: 40, dangerAt: 120 },
+          highCtx,
+        )
+      )?.fg,
+    ).toBe('danger'); // ¥180.00/hr >= 120
+  });
 });

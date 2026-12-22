@@ -116,6 +116,10 @@ export type NumberStyle = z.infer<typeof NumberStyleSchema>;
 export const NUMBER_FORMAT_KINDS = ['token', 'speed', 'percent', 'memory', 'cost'] as const;
 export type NumberFormatKind = (typeof NUMBER_FORMAT_KINDS)[number];
 
+export const COST_CURRENCIES = ['USD', 'CNY'] as const;
+export const CostCurrencySchema = z.enum(COST_CURRENCIES);
+export type CostCurrency = z.infer<typeof CostCurrencySchema>;
+
 export const NumberFormatSchema = z.object({
   style: NumberStyleSchema.optional(),
   decimals: z.number().int().min(0).max(6).optional(),
@@ -223,8 +227,8 @@ export const WidgetConfigSchema = z.looseObject({
   fishStyle: z.boolean().optional(),
   invertFill: z.boolean().optional(),
   width: z.number().int().positive().max(100).optional(),
-  warnAt: z.number().min(0).max(100).optional(),
-  dangerAt: z.number().min(0).max(100).optional(),
+  warnAt: z.number().min(0).max(1_000_000).optional(),
+  dangerAt: z.number().min(0).max(1_000_000).optional(),
   threshold: z.number().min(1).max(100).optional(),
   showReasoning: z.boolean().optional(),
   showReset: z.boolean().optional(),
@@ -273,6 +277,8 @@ export const WidgetConfigSchema = z.looseObject({
   lowThreshold: z.number().min(0).optional(),
   scope: z.string().optional(),
   precision: z.number().int().min(0).max(6).optional(),
+  currency: CostCurrencySchema.optional(),
+  exchangeRate: z.number().positive().max(10000).optional(),
   clickable: z.union([z.boolean(), z.enum(['file', 'vscode', 'cursor', 'zed'])]).optional(),
   character: z.string().optional(),
   text: z.string().optional(),

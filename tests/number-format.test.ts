@@ -439,4 +439,51 @@ describe('Phase 1 foundation: schema, store hasError/threading, and themes/icons
       }
     }
   });
+
+  it('validates cost widget currency and exchangeRate options in WidgetConfigSchema', () => {
+    expect(
+      WidgetConfigSchema.parse({
+        id: 'c1',
+        type: 'session-cost',
+        currency: 'USD',
+      }),
+    ).toMatchObject({ currency: 'USD' });
+
+    expect(
+      WidgetConfigSchema.parse({
+        id: 'c2',
+        type: 'cost-rate',
+        currency: 'CNY',
+        exchangeRate: 7.25,
+        warnAt: 50,
+        dangerAt: 200,
+      }),
+    ).toMatchObject({ currency: 'CNY', exchangeRate: 7.25, warnAt: 50, dangerAt: 200 });
+
+    expect(
+      WidgetConfigSchema.safeParse({
+        id: 'c3',
+        type: 'session-cost',
+        currency: 'BTC',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WidgetConfigSchema.safeParse({
+        id: 'c4',
+        type: 'session-cost',
+        currency: 'CNY',
+        exchangeRate: 0,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WidgetConfigSchema.safeParse({
+        id: 'c5',
+        type: 'spend-limit',
+        currency: 'CNY',
+        exchangeRate: -7.2,
+      }).success,
+    ).toBe(false);
+  });
 });

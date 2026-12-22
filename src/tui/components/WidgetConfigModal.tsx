@@ -5,6 +5,7 @@ import {
   MERGE_MODES,
   NUMBER_STYLES,
   normalizeMergeMode,
+  type CostCurrency,
   type GitUntrackedMode,
   type MergeMode,
   type NumberStyle,
@@ -13,6 +14,14 @@ import {
 } from '../../config/schema.js';
 import { QUICK_EMOJIS } from '../../render/themes.js';
 import { displayWidth, padRight } from '../../render/width.js';
+import {
+  DEFAULT_CNY_EXCHANGE_RATE,
+  DEFAULT_COST_RATE_DANGER_USD,
+  DEFAULT_COST_RATE_WARN_USD,
+  DEFAULT_SESSION_COST_DANGER_USD,
+  DEFAULT_SESSION_COST_WARN_USD,
+  resolveCostCurrency,
+} from '../../widgets/currency.js';
 import { WIDGET_REGISTRY } from '../../widgets/registry.js';
 import {
   isBackspaceKey,
@@ -101,7 +110,7 @@ type StringTextWidgetKey =
 export type FieldDef =
   | {
       kind: 'text';
-      key: StringTextWidgetKey | 'hideStates';
+      key: StringTextWidgetKey | 'hideStates' | 'exchangeRate' | 'warnAt' | 'dangerAt';
       label: string;
       placeholder?: string;
       /** Custom serializer/parser for non-string backing fields (e.g. `hideStates: string[]`). */
@@ -331,6 +340,81 @@ const EDITOR_CLICKABLE_OPTIONS: Array<{ value: WidgetConfig['clickable']; displa
   { value: 'zed', display: 'zed://' },
   { value: 'file', display: 'file://' },
 ];
+
+const COST_CURRENCY_OPTIONS: Array<{ value: CostCurrency; display: string }> = [
+  { value: 'USD', display: 'USD ($)' },
+  { value: 'CNY', display: 'CNY (¥)' },
+];
+
+const SPEND_LIMIT_CURRENCY_OPTIONS: Array<{
+  value: CostCurrency | undefined;
+  display: string;
+}> = [{ value: undefined, display: 'auto (payload / USD)' }, ...COST_CURRENCY_OPTIONS];
+
+const EXCHANGE_RATE_FIELD: FieldDef = {
+  kind: 'text',
+  key: 'exchangeRate',
+  label: 'USD/CNY Rate',
+  placeholder: `${DEFAULT_CNY_EXCHANGE_RATE} (1 = no conv)`,
+  getValue: (w) =>
+    typeof w.exchangeRate === 'number' && Number.isFinite(w.exchangeRate)
+      ? String(w.exchangeRate)
+      : '',
+  setValue: (w, raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return setOptionalField(w, 'exchangeRate', undefined);
+    }
+    if (!/^(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+      return w;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 10000) {
+      return w;
+    }
+    return { ...w, exchangeRate: parsed };
+  },
+};
+
+function makeCostThresholdField(
+  key: 'warnAt' | 'dangerAt',
+  label: string,
+  defaultUsd: number,
+  widget: WidgetConfig,
+  suffix = '',
+): FieldDef {
+  const { symbol, multiplier } = resolveCostCurrency(widget, 'USD');
+  const defaultDisplay = Number((defaultUsd * multiplier).toFixed(2));
+  // The defaults apply only while both thresholds are unset (see `resolveCostThresholdColor`).
+  const otherKey = key === 'warnAt' ? 'dangerAt' : 'warnAt';
+  return {
+    kind: 'text',
+    key,
+    label,
+    placeholder:
+      widget[otherKey] === undefined
+        ? `${symbol}${defaultDisplay}${suffix} (default)`
+        : `off (${otherKey === 'warnAt' ? 'warn' : 'danger'} only)`,
+    getValue: (w) => {
+      const val = w[key];
+      return typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+    },
+    setValue: (w, raw) => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return setOptionalField(w, key, undefined);
+      }
+      if (!/^(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+        return w;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        return w;
+      }
+      return { ...w, [key]: parsed };
+    },
+  };
+}
 
 export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
   const fields: FieldDef[] = [];
@@ -808,12 +892,21 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
   } else if (widget.type === 'spend-limit') {
     fields.push({
       kind: 'cycle',
+      key: 'currency',
+      label: 'Currency Unit',
+      options: SPEND_LIMIT_CURRENCY_OPTIONS,
+      getValue: (w) => w.currency,
+      setValue: (w, val) => setOptionalField(w, 'currency', val as CostCurrency | undefined),
+    });
+    fields.push(EXCHANGE_RATE_FIELD);
+    fields.push({
+      kind: 'cycle',
       key: 'mode',
       label: 'Display Mode',
       options: [
-        { value: 'both', display: 'both ($ + %)' },
+        { value: 'both', display: 'both ($/¥ + %)' },
         { value: 'usage', display: 'usage (%)' },
-        { value: 'amount', display: 'amount ($)' },
+        { value: 'amount', display: 'amount ($/¥)' },
       ],
       getValue: (w) => w.mode ?? 'both',
       setValue: (w, val) => ({ ...w, mode: val as string }),
@@ -1274,6 +1367,15 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
   } else if (widget.type === 'cost-rate') {
     fields.push({
       kind: 'cycle',
+      key: 'currency',
+      label: 'Currency Unit',
+      options: COST_CURRENCY_OPTIONS,
+      getValue: (w) => w.currency ?? 'USD',
+      setValue: (w, val) => ({ ...w, currency: val as CostCurrency }),
+    });
+    fields.push(EXCHANGE_RATE_FIELD);
+    fields.push({
+      kind: 'cycle',
       key: 'basis',
       label: 'Duration Basis',
       options: [
@@ -1291,6 +1393,18 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       getValue: (w) => w.precision ?? 2,
       setValue: (w, val) => ({ ...w, precision: val as number }),
     });
+    fields.push(
+      makeCostThresholdField('warnAt', 'Warn Threshold', DEFAULT_COST_RATE_WARN_USD, widget, '/hr'),
+    );
+    fields.push(
+      makeCostThresholdField(
+        'dangerAt',
+        'Danger Threshold',
+        DEFAULT_COST_RATE_DANGER_USD,
+        widget,
+        '/hr',
+      ),
+    );
     fields.push({
       kind: 'boolean',
       key: 'hideWhenZero',
@@ -1860,6 +1974,15 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
   } else if (widget.type === 'session-cost') {
     fields.push({
       kind: 'cycle',
+      key: 'currency',
+      label: 'Currency Unit',
+      options: COST_CURRENCY_OPTIONS,
+      getValue: (w) => w.currency ?? 'USD',
+      setValue: (w, val) => ({ ...w, currency: val as CostCurrency }),
+    });
+    fields.push(EXCHANGE_RATE_FIELD);
+    fields.push({
+      kind: 'cycle',
       key: 'precision',
       label: 'Decimal Places',
       options: [2, 3, 4].map((v) => ({ value: v, display: `${v} digits` })),
@@ -1872,6 +1995,17 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Show Subagent Cost',
       defaultValue: false,
     });
+    fields.push(
+      makeCostThresholdField('warnAt', 'Warn Threshold', DEFAULT_SESSION_COST_WARN_USD, widget),
+    );
+    fields.push(
+      makeCostThresholdField(
+        'dangerAt',
+        'Danger Threshold',
+        DEFAULT_SESSION_COST_DANGER_USD,
+        widget,
+      ),
+    );
     fields.push({
       kind: 'boolean',
       key: 'hideWhenZero',
