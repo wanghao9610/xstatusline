@@ -273,6 +273,9 @@ export function detectAgyPayload(payload: unknown): number {
   if (!isRecord(payload)) {
     return 0;
   }
+  if (typeof payload.harness === 'string' && payload.harness.toLowerCase() === 'pi') {
+    return 0;
+  }
 
   let uniqueSignals = 0;
 

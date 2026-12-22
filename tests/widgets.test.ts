@@ -187,12 +187,14 @@ describe('Widget Registry Completeness', () => {
       agy: 'hidden',
       grok: 'native',
       codex: 'enriched',
+      pi: 'native',
     });
     expect(WIDGET_REGISTRY['agent-state'].compat).toEqual({
       claude: 'hidden',
       agy: 'native',
       grok: 'hidden',
       codex: 'native',
+      pi: 'native',
     });
     // Grok's native payload has no 5h window; `grok usage` short cycles enrich `quotas.fiveHour`.
     expect(WIDGET_REGISTRY['rate-limit-5h'].compat.grok).toBe('enriched');
@@ -1858,6 +1860,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       agy: 'native',
       grok: 'native',
       codex: 'native',
+      pi: 'native',
     });
 
     // active-agent
@@ -1876,6 +1879,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       agy: 'native',
       grok: 'hidden',
       codex: 'hidden',
+      pi: 'hidden',
     });
 
     // artifacts (hideWhenZero default true)
@@ -2012,6 +2016,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       agy: 'hidden',
       grok: 'hidden',
       codex: 'native',
+      pi: 'hidden',
     });
   });
 
@@ -2455,6 +2460,7 @@ describe('Phase 1b: 20 New Widgets & Cross-Harness Upgrades', () => {
       agy: 'enriched',
       grok: 'native',
       codex: 'enriched',
+      pi: 'enriched',
     });
 
     // git-sha

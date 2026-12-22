@@ -114,10 +114,10 @@ export interface AlignedRowProps {
   wrap?: 'truncate-end' | 'wrap' | 'truncate';
 }
 
-const COMPAT_HARNESS_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
+const COMPAT_HARNESS_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex', 'pi'];
 
 /**
- * Render the 4-harness compatibility badge (`[CC AGY GK CDX]`, width 15, or 16 with optional `*`
+ * Render the 5-harness compatibility badge (`[CC AGY GK CDX PI]`, width 18, or 19 with optional `*`
  * enriched marker) as nested `<Text>` spans for use inside `AlignedRow`.
  */
 export function renderCompatSpans(

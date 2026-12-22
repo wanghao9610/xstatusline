@@ -467,7 +467,7 @@ export const rateLimit5hWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '⏳',
   defaultPriority: 80,
-  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -500,7 +500,7 @@ export const rateLimitWeeklyWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '📅',
   defaultPriority: 62,
-  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -533,7 +533,7 @@ export const spendLimitWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '💳',
   defaultPriority: 58,
-  compat: { claude: 'native', agy: 'hidden', grok: 'enriched', codex: 'hidden' },
+  compat: { claude: 'native', agy: 'hidden', grok: 'enriched', codex: 'hidden', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -680,7 +680,7 @@ export const modelQuotaWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '🎯',
   defaultPriority: 56,
-  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'hidden', codex: 'native', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -769,7 +769,7 @@ export const quotaTimerWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '⏱',
   defaultPriority: 54,
-  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'enriched', codex: 'native', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: {
@@ -995,7 +995,7 @@ export const bankedResetsWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '🔁',
   defaultPriority: 55,
-  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'hidden' },
+  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'hidden', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { hideWhenZero: true, showExpiry: false },
@@ -1055,7 +1055,7 @@ export const aiCreditsWidget: WidgetDefinition = {
   category: 'cost-quota',
   icon: '💳',
   defaultPriority: 56,
-  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'native' },
+  compat: { claude: 'hidden', agy: 'native', grok: 'hidden', codex: 'native', pi: 'hidden' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { lowThreshold: 20, hideWhenZero: false },

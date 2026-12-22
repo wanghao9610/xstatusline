@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 describe('TUI App — Preview Switching, Editing Flow, Save & Unsaved Exit Guard', () => {
-  it('switches live preview across Claude/AGY/Grok/Codex, 4-harness compare mode, and width presets', async () => {
+  it('switches live preview across Claude/AGY/Grok/Codex/Pi, 5-harness compare mode, and width presets', async () => {
     const tmp = makeTempDir('xsl-tui-preview-');
     const configPath = path.join(tmp, 'settings.json');
 
@@ -52,7 +52,7 @@ describe('TUI App — Preview Switching, Editing Flow, Save & Unsaved Exit Guard
     await tick(80);
     expect(lastFrame()).toContain('[2:AGY]*');
 
-    // Direct numeric jump '3' -> Grok, '4' -> Codex
+    // Direct numeric jump '3' -> Grok, '4' -> Codex, '5' -> Pi
     stdin.write('3');
     await tick(80);
     expect(lastFrame()).toContain('[3:Grok]*');
@@ -61,7 +61,11 @@ describe('TUI App — Preview Switching, Editing Flow, Save & Unsaved Exit Guard
     await tick(80);
     expect(lastFrame()).toContain('[4:Codex]*');
 
-    // Press 'v' -> 4-Harness Compare Mode
+    stdin.write('5');
+    await tick(80);
+    expect(lastFrame()).toContain('[5:Pi]*');
+
+    // Press 'v' -> 5-Harness Compare Mode
     stdin.write('v');
     await tick(120);
     const compareFrame = lastFrame() ?? '';
@@ -70,6 +74,7 @@ describe('TUI App — Preview Switching, Editing Flow, Save & Unsaved Exit Guard
     expect(compareFrame).toContain('AGY');
     expect(compareFrame).toContain('GK ');
     expect(compareFrame).toContain('CDX');
+    expect(compareFrame).toContain('PI ');
 
     // Press 'w' -> cycles preview width Auto -> 120 -> 80 -> 60
     stdin.write('w');

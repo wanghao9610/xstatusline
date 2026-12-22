@@ -1,7 +1,7 @@
 {
   "name": "xstatusline",
   "version": "0.7.0",
-  "description": "Cross-CLI multi-harness statusline for Claude Code, Antigravity CLI (agy), Grok CLI, and Codex CLI",
+  "description": "Cross-CLI multi-harness statusline for Claude Code, Antigravity CLI (agy), Grok CLI, Codex CLI, and Pi CLI",
   "author": "xstatusline contributors",
   "license": "MIT",
   "repository": {
@@ -34,6 +34,8 @@
     "agy",
     "grok-cli",
     "codex",
+    "pi",
+    "pi-coding-agent",
     "powerline",
     "ink",
     "tui",

@@ -2,10 +2,10 @@ import type { StatuslineConfig, WidgetConfig, WidgetType } from '../config/schem
 import type { RenderedSegment } from '../render/ir.js';
 import type { IconSet, ThemePalette } from '../render/themes.js';
 
-export const HARNESS_IDS = ['claude', 'agy', 'grok', 'codex', 'generic'] as const;
+export const HARNESS_IDS = ['claude', 'agy', 'grok', 'codex', 'pi', 'generic'] as const;
 export type HarnessId = (typeof HARNESS_IDS)[number];
 
-export const PRIMARY_HARNESS_IDS = ['claude', 'agy', 'grok', 'codex'] as const;
+export const PRIMARY_HARNESS_IDS = ['claude', 'agy', 'grok', 'codex', 'pi'] as const;
 export type PrimaryHarnessId = (typeof PRIMARY_HARNESS_IDS)[number];
 
 export type HarnessProtocol = 'stdin-ansi' | 'mcp-ui-tree';

@@ -322,8 +322,8 @@ export async function collectDoctorReport(
     update,
     glyphSample: {
       powerline: '\uE0B0  \uE0B4  \uE0B8  \uE0B1',
-      nerdIcons: '\u{F06C4}  \u{F0674}  \u{F0B05}  \u{F09F0}  \uE0A0  \uF07C  \uE62B',
-      emojis: '✻ ✦ ⊘ ❖ 🧠 💰 🌿 ⚡',
+      nerdIcons: '\u{F06C4}  \u{F0674}  \u{F0B05}  \u{F09F0}  π  \uE0A0  \uF07C  \uE62B',
+      emojis: '✻ ✦ ⊘ ❖ π 🧠 💰 🌿 ⚡',
     },
     benchmark,
   };

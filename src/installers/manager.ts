@@ -17,7 +17,22 @@ import {
   type InstallActionResult,
   type PrimaryHarnessId,
 } from '../core/types.js';
-import { deepEqual, isPlainObject, readJsonFile, updateJsonFile } from './json-editor.js';
+import {
+  createBackupFile,
+  deepEqual,
+  formatUnifiedDiff,
+  isPlainObject,
+  readJsonFile,
+  updateJsonFile,
+  writeFileAtomic,
+} from './json-editor.js';
+import {
+  PI_EXTENSION_FILENAME,
+  PI_REFRESH_INTERVAL_MAX,
+  PI_REFRESH_INTERVAL_MIN,
+  generatePiExtensionSource,
+  parsePiExtensionMetadata,
+} from './pi-extension.js';
 import {
   deleteTomlKeys,
   deleteTomlSection,
@@ -84,6 +99,8 @@ export interface HostStatuslineParams {
   agyStackWithDefault?: boolean;
   /** Grok CLI `[ui.status_line] refresh_interval` (positive integer seconds). */
   grokRefreshInterval?: number;
+  /** Pi CLI managed extension periodic refresh interval (integer 1..60, or `null` for event-driven only). */
+  piRefreshInterval?: number | null;
 }
 
 export interface HostParamsInspectOptions {
@@ -160,6 +177,12 @@ export const HARNESS_INSTALL_METADATA: Record<PrimaryHarnessId, HarnessInstallMe
     displayName: 'Codex CLI',
     binaryName: 'codex',
     protocol: 'mcp-ui-tree',
+  },
+  pi: {
+    harnessId: 'pi',
+    displayName: 'Pi CLI',
+    binaryName: 'pi',
+    protocol: 'stdin-ansi',
   },
 };
 
@@ -284,6 +307,15 @@ export function getHarnessConfigPath(
     }
     case 'codex':
       return path.join(home, '.codex', 'config.toml');
+    case 'pi': {
+      if (!options?.homeDir) {
+        const piAgentDir = env.PI_CODING_AGENT_DIR?.trim();
+        if (piAgentDir) {
+          return path.join(expandHome(piAgentDir, home), 'extensions', PI_EXTENSION_FILENAME);
+        }
+      }
+      return path.join(home, '.pi', 'agent', 'extensions', PI_EXTENSION_FILENAME);
+    }
   }
 }
 
@@ -294,7 +326,7 @@ const XSL_EXECUTABLE_TOKEN_RE =
 const XSL_PACKAGE_SCRIPT_RE = /(?:^|[\s/\\"'=])xstatusline[/\\]dist[/\\]cli\.[cm]?js(?=$|[\s"'])/i;
 // Local-mode install (`node <any dir>/cli.js [mcp] --harness <id>`, or its `--hook` variant).
 const XSL_LOCAL_SCRIPT_ARGS_RE =
-  /(?:^|[\s/\\"'])cli\.[cm]?js['"]?\s+(?:mcp\s+)?(?:--harness(?:=|\s+)['"]?(?:claude|agy|grok|codex|generic)['"]?|--hook)(?=\s|$)/i;
+  /(?:^|[\s/\\"'])cli\.[cm]?js['"]?\s+(?:mcp\s+)?(?:--harness(?:=|\s+)['"]?(?:claude|agy|grok|codex|pi|generic)['"]?|--hook)(?=\s|$)/i;
 
 /**
  * Determine whether a command string belongs to `xstatusline` / `xsl`.
@@ -458,7 +490,7 @@ function extractFirstHookCommand(entry: Record<string, unknown>): string | undef
 
 function deriveClaudeHookBaseCommand(statusLineCommand: string): string {
   const stripped = statusLineCommand
-    .replace(/(?:^|\s+)--harness(?:=|\s+)(?:claude|agy|grok|codex|generic)(?=\s|$)/gi, '')
+    .replace(/(?:^|\s+)--harness(?:=|\s+)(?:claude|agy|grok|codex|pi|generic)(?=\s|$)/gi, '')
     .replace(/(?:^|\s+)--hook(?=\s|$)/gi, '')
     .trim();
   return stripped.length > 0 ? stripped : 'xstatusline';
@@ -817,6 +849,17 @@ function validateHostParamsForHarness(
       return `Invalid Grok refresh_interval (${String(params.grokRefreshInterval)}). Expected a positive integer.`;
     }
   }
+  if (harnessId === 'pi') {
+    if (
+      params.piRefreshInterval !== undefined &&
+      params.piRefreshInterval !== null &&
+      (!Number.isInteger(params.piRefreshInterval) ||
+        params.piRefreshInterval < PI_REFRESH_INTERVAL_MIN ||
+        params.piRefreshInterval > PI_REFRESH_INTERVAL_MAX)
+    ) {
+      return `Invalid Pi refreshInterval (${String(params.piRefreshInterval)}). Expected an integer between ${PI_REFRESH_INTERVAL_MIN} and ${PI_REFRESH_INTERVAL_MAX}, or null to disable periodic refresh.`;
+    }
+  }
   return undefined;
 }
 
@@ -880,6 +923,19 @@ export function inspectHostParams(
       }
       case 'codex':
         return {};
+      case 'pi': {
+        if (!fs.existsSync(configPath)) {
+          return {};
+        }
+        const raw = fs.readFileSync(configPath, 'utf8');
+        const meta = parsePiExtensionMetadata(raw);
+        if (!meta.managed) {
+          return {};
+        }
+        return meta.refreshInterval !== undefined
+          ? { piRefreshInterval: meta.refreshInterval }
+          : {};
+      }
     }
   } catch {
     return {};
@@ -1114,6 +1170,92 @@ export function updateHostParams(
           diff: '',
           message: `Codex CLI has no host statusLine parameters to update in ${configPath}.`,
         };
+
+      case 'pi': {
+        if (patch.piRefreshInterval === undefined) {
+          return {
+            harnessId: 'pi',
+            action: 'install',
+            success: true,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            message: `No Pi CLI host parameter updates requested for ${configPath}.`,
+          };
+        }
+
+        const exists = fs.existsSync(configPath);
+        const beforeContent = exists ? fs.readFileSync(configPath, 'utf8') : '';
+        const meta = exists ? parsePiExtensionMetadata(beforeContent) : { managed: false };
+        const warnings: string[] = [];
+
+        if (exists && !meta.managed) {
+          return {
+            harnessId: 'pi',
+            action: 'install',
+            success: false,
+            changed: false,
+            dryRun,
+            configPath,
+            diff: '',
+            beforeContent,
+            afterContent: beforeContent,
+            message: `Refusing to overwrite unmanaged Pi extension at ${configPath}. Run install to replace it explicitly.`,
+          };
+        }
+
+        if (!exists) {
+          warnings.push(
+            'Pi CLI extension was not installed yet; creating a managed xstatusline extension with global command mode.',
+          );
+        }
+
+        const defaultSpec = resolveCommandSpec('global', 'pi');
+        const spec: CommandSpec =
+          meta.command && meta.args
+            ? {
+                command: meta.command,
+                args: meta.args,
+                shellCommand:
+                  meta.shellCommand ??
+                  [meta.command, ...meta.args].map((arg) => shellQuote(arg)).join(' '),
+              }
+            : defaultSpec;
+
+        const afterContent = generatePiExtensionSource({
+          spec,
+          refreshInterval: patch.piRefreshInterval,
+        });
+        const changed = !exists || beforeContent !== afterContent;
+        const diff = changed ? formatUnifiedDiff(beforeContent, afterContent, configPath) : '';
+        let backupPath: string | undefined;
+        if (changed && !dryRun) {
+          if (exists) {
+            backupPath = createBackupFile(configPath);
+          }
+          writeFileAtomic(configPath, afterContent);
+        }
+
+        return {
+          harnessId: 'pi',
+          action: 'install',
+          success: true,
+          changed,
+          dryRun,
+          configPath,
+          backupPath,
+          diff,
+          beforeContent,
+          afterContent,
+          message: changed
+            ? dryRun
+              ? `Planned Pi CLI extension parameter update in ${configPath}.`
+              : `Updated Pi CLI extension parameters in ${configPath}.`
+            : `Pi CLI extension parameters are already up to date in ${configPath}.`,
+          warnings: warnings.length > 0 ? warnings : undefined,
+        };
+      }
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -1427,6 +1569,31 @@ function inspectCodexConfig(configPath: string): ConfigInspectionResult {
   }
 }
 
+function inspectPiConfig(configPath: string): ConfigInspectionResult {
+  try {
+    if (!fs.existsSync(configPath)) {
+      return { configExists: false, configState: 'not-configured' };
+    }
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const meta = parsePiExtensionMetadata(raw);
+    if (meta.managed) {
+      return {
+        configExists: true,
+        configState: 'installed',
+        currentCommand: meta.shellCommand ?? meta.command,
+      };
+    }
+    return {
+      configExists: true,
+      configState: 'custom-hook',
+      details: `Existing custom Pi extension at ${configPath} is not managed by xstatusline.`,
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { configExists: true, configState: 'error', details: msg };
+  }
+}
+
 function inspectHarnessConfig(
   harnessId: PrimaryHarnessId,
   configPath: string,
@@ -1440,6 +1607,8 @@ function inspectHarnessConfig(
       return inspectGrokConfig(configPath);
     case 'codex':
       return inspectCodexConfig(configPath);
+    case 'pi':
+      return inspectPiConfig(configPath);
   }
 }
 
@@ -2192,6 +2361,141 @@ function uninstallCodex(
   };
 }
 
+function installPi(
+  configPath: string,
+  spec: CommandSpec,
+  dryRun: boolean,
+  hostParams?: HostStatuslineParams,
+  config?: StatuslineConfig,
+): InstallActionResult {
+  const validationError = validateHostParamsForHarness('pi', hostParams);
+  if (validationError) {
+    return {
+      harnessId: 'pi',
+      action: 'install',
+      success: false,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: validationError,
+    };
+  }
+
+  const exists = fs.existsSync(configPath);
+  const beforeContent = exists ? fs.readFileSync(configPath, 'utf8') : '';
+  const meta = exists ? parsePiExtensionMetadata(beforeContent) : { managed: false };
+  const warnings: string[] = [];
+
+  if (exists && !meta.managed) {
+    warnings.push(`Overwriting existing unmanaged Pi extension at ${configPath}.`);
+  }
+
+  const usesLiveWidget = Boolean(config && configUsesLiveTimeWidget(config, 'pi'));
+  let refreshInterval: number | null;
+  if (hostParams?.piRefreshInterval !== undefined) {
+    refreshInterval = hostParams.piRefreshInterval;
+  } else if (meta.managed && meta.refreshInterval !== undefined) {
+    refreshInterval = meta.refreshInterval;
+  } else {
+    refreshInterval = usesLiveWidget ? DEFAULT_LIVE_REFRESH_INTERVAL_SECONDS : null;
+  }
+
+  const afterContent = generatePiExtensionSource({ spec, refreshInterval });
+  const changed = !exists || beforeContent !== afterContent;
+  const diff = changed ? formatUnifiedDiff(beforeContent, afterContent, configPath) : '';
+
+  let backupPath: string | undefined;
+  if (changed && !dryRun) {
+    if (exists) {
+      backupPath = createBackupFile(configPath);
+    }
+    writeFileAtomic(configPath, afterContent);
+  }
+
+  return {
+    harnessId: 'pi',
+    action: 'install',
+    success: true,
+    changed,
+    dryRun,
+    configPath,
+    backupPath,
+    diff,
+    beforeContent,
+    afterContent,
+    message: changed
+      ? dryRun
+        ? `Planned Pi CLI xstatusline extension install at ${configPath}.`
+        : `Installed Pi CLI xstatusline extension at ${configPath}.`
+      : `Pi CLI xstatusline extension is already up to date at ${configPath}.`,
+    warnings: warnings.length > 0 ? warnings : undefined,
+  };
+}
+
+function uninstallPi(configPath: string, force: boolean, dryRun: boolean): InstallActionResult {
+  if (!fs.existsSync(configPath)) {
+    return {
+      harnessId: 'pi',
+      action: 'uninstall',
+      success: true,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      message: `Pi CLI xstatusline extension not found at ${configPath}. Nothing to remove.`,
+    };
+  }
+
+  const beforeContent = fs.readFileSync(configPath, 'utf8');
+  const meta = parsePiExtensionMetadata(beforeContent);
+  const warnings: string[] = [];
+
+  if (!meta.managed && !force) {
+    return {
+      harnessId: 'pi',
+      action: 'uninstall',
+      success: true,
+      changed: false,
+      dryRun,
+      configPath,
+      diff: '',
+      beforeContent,
+      afterContent: beforeContent,
+      message: `Skipped Pi CLI: ${configPath} is not managed by xstatusline. Pass --force to remove it.`,
+      warnings: [`Preserved unmanaged Pi extension at ${configPath}.`],
+    };
+  }
+
+  if (!meta.managed && force) {
+    warnings.push(`Force-removing unmanaged Pi extension at ${configPath}.`);
+  }
+
+  const diff = formatUnifiedDiff(beforeContent, '', configPath);
+  let backupPath: string | undefined;
+  if (!dryRun) {
+    backupPath = createBackupFile(configPath);
+    fs.unlinkSync(configPath);
+  }
+
+  return {
+    harnessId: 'pi',
+    action: 'uninstall',
+    success: true,
+    changed: true,
+    dryRun,
+    configPath,
+    backupPath,
+    diff,
+    beforeContent,
+    afterContent: '',
+    message: dryRun
+      ? `Planned removal of Pi CLI xstatusline extension at ${configPath}.`
+      : `Removed Pi CLI xstatusline extension at ${configPath}.`,
+    warnings: warnings.length > 0 ? warnings : undefined,
+  };
+}
+
 /**
  * Preview installing `xstatusline` into a harness config file without touching disk.
  * Always executes with `dryRun: true`.
@@ -2237,6 +2541,8 @@ export async function applyInstall(
         return installGrok(configPath, spec, dryRun, options.hostParams, options.config);
       case 'codex':
         return installCodex(configPath, spec, codexMode, dryRun, options.config);
+      case 'pi':
+        return installPi(configPath, spec, dryRun, options.hostParams, options.config);
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -2289,6 +2595,8 @@ export async function applyUninstall(
         return uninstallGrok(configPath, force, dryRun);
       case 'codex':
         return uninstallCodex(configPath, options.codexMode, force, dryRun);
+      case 'pi':
+        return uninstallPi(configPath, force, dryRun);
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);

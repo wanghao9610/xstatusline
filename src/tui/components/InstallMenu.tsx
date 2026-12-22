@@ -65,7 +65,7 @@ export interface InstallMenuProps {
 }
 
 const COMMAND_MODES: HarnessCommandMode[] = ['global', 'npx', 'local'];
-const HARNESS_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
+const HARNESS_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex', 'pi'];
 const COMMAND_MODE_LABELS: Record<HarnessCommandMode, string> = {
   global: 'global binary (xstatusline)',
   npx: 'npx (npx -y xstatusline@latest)',
@@ -84,7 +84,7 @@ type PendingDiffAction =
   | { kind: 'install'; plans: InstallActionResult[] }
   | {
       kind: 'host-params';
-      harnessId: 'claude' | 'agy' | 'grok';
+      harnessId: 'claude' | 'agy' | 'grok' | 'pi';
       patch: HostStatuslineParams;
       plans: InstallActionResult[];
     }
@@ -116,6 +116,11 @@ function buildInitialDraftParams(
   if (harnessId === 'grok') {
     return {
       grokRefreshInterval: inspected.grokRefreshInterval ?? 60,
+    };
+  }
+  if (harnessId === 'pi') {
+    return {
+      piRefreshInterval: inspected.piRefreshInterval ?? null,
     };
   }
   return {};
@@ -162,6 +167,9 @@ function buildHostParamsPatch(view: HostParamsViewState): HostStatuslineParams {
   }
   if (view.harnessId === 'grok') {
     return { grokRefreshInterval: view.draftParams.grokRefreshInterval ?? 60 };
+  }
+  if (view.harnessId === 'pi') {
+    return { piRefreshInterval: view.draftParams.piRefreshInterval ?? null };
   }
   return {};
 }
@@ -609,7 +617,7 @@ export function InstallMenu({
           ? claudeInstalled
             ? 3
             : 2
-          : hostParamsView.harnessId === 'grok'
+          : hostParamsView.harnessId === 'grok' || hostParamsView.harnessId === 'pi'
             ? 1
             : 2;
 
@@ -703,6 +711,19 @@ export function InstallMenu({
           setHostParamsView((prev) =>
             prev
               ? { ...prev, draftParams: { ...prev.draftParams, grokRefreshInterval: next } }
+              : null,
+          );
+        } else if (hostParamsView.harnessId === 'pi') {
+          const cur = hostParamsView.draftParams.piRefreshInterval ?? null;
+          const idx = CLAUDE_REFRESH_OPTIONS.indexOf(cur);
+          const base = idx >= 0 ? idx : 0;
+          const next =
+            CLAUDE_REFRESH_OPTIONS[
+              (base + dir + CLAUDE_REFRESH_OPTIONS.length) % CLAUDE_REFRESH_OPTIONS.length
+            ];
+          setHostParamsView((prev) =>
+            prev
+              ? { ...prev, draftParams: { ...prev.draftParams, piRefreshInterval: next } }
               : null,
           );
         }
@@ -860,6 +881,13 @@ export function InstallMenu({
         label: 'Refresh Interval',
         value: formatCycleValue(`${grokRefresh}s`),
         hint: '(1s · 2s · 5s · 10s · 30s · 60s · 300s · 600s)',
+      });
+    } else if (hostParamsView.harnessId === 'pi') {
+      const piRefresh = hostParamsView.draftParams.piRefreshInterval ?? null;
+      paramRows.push({
+        label: 'Refresh Interval',
+        value: formatCycleValue(piRefresh === null ? 'off' : `${piRefresh}s`),
+        hint: '(off · 1s · 2s · 5s · 10s · 30s · 60s)',
       });
     } else if (hostParamsView.harnessId === 'codex') {
       const codexStatus = statuses.find((s) => s.harnessId === 'codex');

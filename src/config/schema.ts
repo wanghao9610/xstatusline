@@ -351,6 +351,7 @@ export const HarnessOverridesMapSchema = z.object({
   agy: HarnessOverrideSchema.optional(),
   grok: HarnessOverrideSchema.optional(),
   codex: HarnessOverrideSchema.optional(),
+  pi: HarnessOverrideSchema.optional(),
   generic: HarnessOverrideSchema.optional(),
 });
 

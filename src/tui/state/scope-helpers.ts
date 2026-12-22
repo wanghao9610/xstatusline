@@ -60,6 +60,13 @@ export const HARNESS_META: Record<
     shortLabel: 'Codex',
     shortCode: 'CDX',
   },
+  pi: {
+    emoji: 'π',
+    accentColor: '#cba6f7',
+    displayName: 'Pi CLI',
+    shortLabel: 'Pi',
+    shortCode: 'PI',
+  },
 };
 
 export function getScopeBadgeInfo(scope: ConfigScope): ScopeBadgeInfo {
@@ -511,7 +518,7 @@ export function summarizeHarnessOverride(
  * List primary harnesses that currently have at least one active override.
  */
 export function listActiveOverrideHarnesses(config: StatuslineConfig): PrimaryHarnessId[] {
-  const harnesses: PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
+  const harnesses: PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex', 'pi'];
   return harnesses.filter((h) => summarizeHarnessOverride(config, h).count > 0);
 }
 

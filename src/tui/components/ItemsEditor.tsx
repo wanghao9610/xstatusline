@@ -48,7 +48,7 @@ export interface ItemsEditorProps {
 
 const NUM_COL_WIDTH = 3;
 const WIDGET_COL_WIDTH = 22;
-const COMPAT_COL_WIDTH = 15; // "[CC AGY GK CDX]"
+const COMPAT_COL_WIDTH = 18; // "[CC AGY GK CDX PI]"
 
 const WIDGET_NUMBER_STYLE_CYCLE: ReadonlyArray<NumberStyle | undefined> = [
   undefined,

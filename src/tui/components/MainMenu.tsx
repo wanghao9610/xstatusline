@@ -168,7 +168,7 @@ export function MainMenu({
     const overrideSummary =
       activeOverrides.length > 0 ? `Active: ${activeOverrides.join(', ')}` : 'None active';
 
-    let installSummary = 'Manage Claude, AGY, Grok & Codex';
+    let installSummary = 'Manage Claude, AGY, Grok, Codex & Pi';
     if (harnessStatuses && harnessStatuses.length > 0) {
       const detected = harnessStatuses.filter((h) => h.detected).length;
       const installed = harnessStatuses.filter((h) => h.state === 'installed').length;
@@ -372,8 +372,8 @@ export function MainMenu({
       <KeyHintBar
         hints={
           onOpenUpdate
-            ? '↑↓/jk Navigate · Enter Select · u Update · Tab/1-4 Preview · v All · w Width · ^S Save'
-            : '↑↓/jk Navigate · Enter Select · Tab/1-4 Preview · v Compare All · w Width · ^S Save'
+            ? '↑↓/jk Navigate · Enter Select · u Update · Tab/1-5 Preview · v All · w Width · ^S Save'
+            : '↑↓/jk Navigate · Enter Select · Tab/1-5 Preview · v Compare All · w Width · ^S Save'
         }
         width={width}
         compact={tokens.compact}

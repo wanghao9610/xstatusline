@@ -1062,7 +1062,7 @@ describe('detectHarnessInstallStatus & detectAllHarnesses', () => {
     await applyInstall('claude', { homeDir });
 
     const statuses = await detectAllHarnesses({ homeDir, envPath: binDir });
-    expect(statuses.map((s) => s.harnessId)).toEqual(['claude', 'agy', 'grok', 'codex']);
+    expect(statuses.map((s) => s.harnessId)).toEqual(['claude', 'agy', 'grok', 'codex', 'pi']);
 
     const [claude, agy, grok, codex] = statuses;
 

@@ -54,7 +54,7 @@ export interface AppProps {
 /**
  * Root TUI shell managing screen routing, scope state, and two-tier global hotkeys:
  * - Always-active (`allowWhenLocked: true`): `Ctrl+S` (save) and `Ctrl+C` (unsaved-changes guard).
- * - Unlocked-only (`allowWhenLocked: false`): `Tab`, `1-4`, `v`, `w` for live preview controls.
+ * - Unlocked-only (`allowWhenLocked: false`): `Tab`, `1-5`, `v`, `w` for live preview controls.
  *
  * When a top-level confirmation modal (`exitConfirmOpen` / `resetScopeConfirmOpen` /
  * `overwriteCorruptConfirm`) opens, the active screen stays mounted inside `display="none"` with
@@ -314,6 +314,10 @@ function AppShell({
       }
       if (input === '4') {
         dispatch({ type: 'SET_PREVIEW_HARNESS', harness: 'codex' });
+        return;
+      }
+      if (input === '5') {
+        dispatch({ type: 'SET_PREVIEW_HARNESS', harness: 'pi' });
         return;
       }
       if (input === 'v') {

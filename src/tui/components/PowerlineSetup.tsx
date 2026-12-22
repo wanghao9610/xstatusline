@@ -373,7 +373,9 @@ export function PowerlineSetup({
                     <Text color={HARNESS_META.grok.accentColor}>{HARNESS_META.grok.emoji}</Text>
                     <Text> Grok </Text>
                     <Text color={HARNESS_META.codex.accentColor}>{HARNESS_META.codex.emoji}</Text>
-                    <Text> Codex · 🧠 💰 📂 🌿 ⏳ 🔥 ✨</Text>
+                    <Text> Codex </Text>
+                    <Text color={HARNESS_META.pi.accentColor}>{HARNESS_META.pi.emoji}</Text>
+                    <Text> Pi · 🧠 💰 📂 🌿 ⏳ 🔥 ✨</Text>
                   </>
                 ),
               },

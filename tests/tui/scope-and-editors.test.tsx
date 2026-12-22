@@ -151,7 +151,7 @@ describe('ItemsEditor + WidgetPicker (ink-testing-library)', () => {
 
     const initialFrame = lastFrame() ?? '';
     expect(initialFrame).toContain('Edit Lines › Line 1 of 2');
-    expect(initialFrame).toContain('[CC AGY GK CDX]');
+    expect(initialFrame).toContain('[CC AGY GK CDX PI]');
     const originalCount = latestConfig.lines[0].length;
 
     // Press 'a' to open WidgetPicker

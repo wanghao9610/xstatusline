@@ -37,6 +37,9 @@ export const HARNESS_ALIASES: Record<string, HarnessId> = {
   antigravity: 'agy',
   grok: 'grok',
   codex: 'codex',
+  pi: 'pi',
+  'pi-cli': 'pi',
+  'pi-coding-agent': 'pi',
   generic: 'generic',
 };
 

@@ -85,7 +85,7 @@ export function useInputLock(): InputLockContextValue {
 
 /**
  * Acquire a ref-counted global input lock for the lifetime of an active text/search/hex/confirm
- * modal so global hotkeys (`Tab`, `v`, `w`, `1-4`) do not intercept typed characters.
+ * modal so global hotkeys (`Tab`, `v`, `w`, `1-5`) do not intercept typed characters.
  *
  * Uses `useLayoutEffect` so lock acquisition and release settle synchronously during commit
  * before Ink's passive `useInput` effects run — preventing a 2-hop passive-effect gap where

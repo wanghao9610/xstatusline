@@ -726,15 +726,16 @@ describe('CodexAdapter', () => {
 });
 
 describe('Adapter Registry, GenericAdapter & Fixtures', () => {
-  it('registers all 5 adapters and parses JSON strings safely', () => {
+  it('registers all 6 adapters and parses JSON strings safely', () => {
     expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual([
       'agy',
       'claude',
       'codex',
       'generic',
       'grok',
+      'pi',
     ]);
-    expect(listAdapters()).toHaveLength(5);
+    expect(listAdapters()).toHaveLength(6);
     expect(getAdapter('agy')).toBe(agyAdapter);
     expect(getAdapter('generic')).toBe(genericAdapter);
 

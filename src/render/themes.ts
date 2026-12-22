@@ -101,6 +101,7 @@ export interface ThemePalette {
     agy: ColorPair;
     grok: ColorPair;
     codex: ColorPair;
+    pi: ColorPair;
     generic: ColorPair;
   };
   widgets: {
@@ -162,6 +163,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#0f141e', bg: '#6bd5ee' },
       grok: { fg: '#0f141e', bg: '#e2e8f0' },
       codex: { fg: '#0f141e', bg: '#6ee7a8' },
+      pi: { fg: '#0f141e', bg: '#c084fc' },
       generic: { fg: '#0f141e', bg: '#94a3b8' },
     },
     widgets: {
@@ -205,6 +207,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#181825', bg: '#89b4fa' },
       grok: { fg: '#181825', bg: '#cdd6f4' },
       codex: { fg: '#181825', bg: '#a6e3a1' },
+      pi: { fg: '#181825', bg: '#cba6f7' },
       generic: { fg: '#181825', bg: '#94e2d5' },
     },
     widgets: {
@@ -248,6 +251,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#15161f', bg: '#82aaff' },
       grok: { fg: '#15161f', bg: '#c8d3f5' },
       codex: { fg: '#15161f', bg: '#4fd6be' },
+      pi: { fg: '#15161f', bg: '#c099ff' },
       generic: { fg: '#15161f', bg: '#86e1fc' },
     },
     widgets: {
@@ -291,6 +295,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#232832', bg: '#88c0d0' },
       grok: { fg: '#232832', bg: '#e5e9f0' },
       codex: { fg: '#232832', bg: '#a8c794' },
+      pi: { fg: '#232832', bg: '#cba9c7' },
       generic: { fg: '#232832', bg: '#9bb8d6' },
     },
     widgets: {
@@ -334,6 +339,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#21222c', bg: '#8be9fd' },
       grok: { fg: '#21222c', bg: '#f8f8f2' },
       codex: { fg: '#21222c', bg: '#72f19b' },
+      pi: { fg: '#21222c', bg: '#ff96d5' },
       generic: { fg: '#21222c', bg: '#ceaaff' },
     },
     widgets: {
@@ -377,6 +383,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#1d2021', bg: '#83a598' },
       grok: { fg: '#1d2021', bg: '#ebdbb2' },
       codex: { fg: '#1d2021', bg: '#b8bb26' },
+      pi: { fg: '#1d2021', bg: '#e7a4b7' },
       generic: { fg: '#1d2021', bg: '#d3869b' },
     },
     widgets: {
@@ -420,6 +427,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#141417', bg: '#c8cdd6' },
       grok: { fg: '#141417', bg: '#e4e4ea' },
       codex: { fg: '#141417', bg: '#cfd6d2' },
+      pi: { fg: '#141417', bg: '#d6cfe0' },
       generic: { fg: '#141417', bg: '#a4a4b0' },
     },
     widgets: {
@@ -463,6 +471,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#1e1f1a', bg: '#66d9ef' },
       grok: { fg: '#1e1f1a', bg: '#f8f8f2' },
       codex: { fg: '#1e1f1a', bg: '#a6e22e' },
+      pi: { fg: '#1e1f1a', bg: '#ff8ab3' },
       generic: { fg: '#1e1f1a', bg: '#c4a3ff' },
     },
     widgets: {
@@ -506,6 +515,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#00222b', bg: '#64b5f6' },
       grok: { fg: '#00222b', bg: '#eee8d5' },
       codex: { fg: '#00222b', bg: '#a9c742' },
+      pi: { fg: '#00222b', bg: '#f596c2' },
       generic: { fg: '#00222b', bg: '#4fd1c5' },
     },
     widgets: {
@@ -549,6 +559,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#1b1e24', bg: '#75bfff' },
       grok: { fg: '#1b1e24', bg: '#e1e6ef' },
       codex: { fg: '#1b1e24', bg: '#a4d482' },
+      pi: { fg: '#1b1e24', bg: '#d69cf0' },
       generic: { fg: '#1b1e24', bg: '#69ced9' },
     },
     widgets: {
@@ -593,6 +604,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
       agy: { fg: '#1d222b', bg: '#8ed4e8' },
       grok: { fg: '#1d222b', bg: '#eff3f8' },
       codex: { fg: '#1d222b', bg: '#a7e09f' },
+      pi: { fg: '#1d222b', bg: '#e0aee3' },
       generic: { fg: '#1d222b', bg: '#d9a7dc' },
     },
     widgets: {
@@ -682,6 +694,7 @@ export interface IconSet {
   agy: string;
   grok: string;
   codex: string;
+  pi: string;
   generic: string;
   model: string;
   context: string;
@@ -759,6 +772,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     agy: '\u{F0674}',
     grok: '\u{F0B05}',
     codex: '\u{F09F0}',
+    pi: 'π',
     generic: '\uF489',
     model: '\u{F09D1}',
     context: '\uF200',
@@ -834,6 +848,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     agy: '✦',
     grok: '⊘',
     codex: '❖',
+    pi: 'π',
     generic: '▸',
     model: '🧠',
     context: '📊',
@@ -909,6 +924,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     agy: '✦',
     grok: '⊘',
     codex: '❖',
+    pi: 'π',
     generic: '▸',
     model: '🧠',
     context: '📊',
@@ -984,6 +1000,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     agy: 'AGY',
     grok: 'GK',
     codex: 'CDX',
+    pi: 'PI',
     generic: 'CLI',
     model: 'mdl',
     context: 'ctx',
@@ -1059,6 +1076,7 @@ const ICON_SETS: Record<IconStyle, IconSet> = {
     agy: '',
     grok: '',
     codex: '',
+    pi: '',
     generic: '',
     model: '',
     context: '',

@@ -158,16 +158,16 @@ export function estimatePreviewCardRows(
 ): number {
   const safeLines = Math.max(1, previewLineCount);
   if (compareAll) {
-    // Brand bar(1) + previewHeaderGap + borders(2) + compare header(1) + optional subtitle(!compact) + sectionGap + cardPaddingY*2 + 4 harnesses x safeLines + 3 optional blank gaps
+    // Brand bar(1) + previewHeaderGap + borders(2) + compare header(1) + optional subtitle(!compact) + sectionGap + cardPaddingY*2 + 5 harnesses x safeLines + 4 optional blank gaps
     const subtitleRow = tokens.compact ? 0 : 1;
-    const gaps = tokens.compact ? 0 : 3;
+    const gaps = tokens.compact ? 0 : 4;
     return (
       4 +
       tokens.previewHeaderGap +
       subtitleRow +
       tokens.sectionGap +
       tokens.cardPaddingY * 2 +
-      4 * safeLines +
+      5 * safeLines +
       gaps
     );
   }

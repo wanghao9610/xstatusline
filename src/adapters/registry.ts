@@ -10,6 +10,7 @@ import { claudeAdapter } from './claude.js';
 import { codexAdapter } from './codex.js';
 import { genericAdapter } from './generic.js';
 import { grokAdapter } from './grok.js';
+import { piAdapter } from './pi.js';
 
 export type ParsePayloadOptions = AdapterParseOptions & {
   harness?: HarnessId;
@@ -20,6 +21,7 @@ export const ADAPTER_REGISTRY: Record<HarnessId, HarnessAdapter> = {
   agy: agyAdapter,
   grok: grokAdapter,
   codex: codexAdapter,
+  pi: piAdapter,
   generic: genericAdapter,
 };
 
@@ -28,7 +30,7 @@ export function getAdapter(id: HarnessId): HarnessAdapter {
 }
 
 export function listAdapters(): HarnessAdapter[] {
-  return [claudeAdapter, agyAdapter, grokAdapter, codexAdapter, genericAdapter];
+  return [claudeAdapter, agyAdapter, grokAdapter, codexAdapter, piAdapter, genericAdapter];
 }
 
 export function parsePayload(raw: unknown, options?: ParsePayloadOptions): NormalizedStatusContext {

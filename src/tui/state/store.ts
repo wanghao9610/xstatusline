@@ -53,7 +53,7 @@ export type TuiAction =
   | { type: 'SET_TOAST'; toast: ToastMessage | null }
   | { type: 'SET_INPUT_LOCKED'; locked: boolean };
 
-const PREVIEW_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
+const PREVIEW_ORDER: readonly PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex', 'pi'];
 
 /**
  * Key-order-independent deep equality that ignores `undefined` object properties,

@@ -229,6 +229,7 @@ describe('CLI E2E (dist/cli.js)', () => {
       'agy',
       'grok',
       'codex',
+      'pi',
     ]);
     expect(doctorReport.benchmark.iterations).toBeGreaterThan(0);
 

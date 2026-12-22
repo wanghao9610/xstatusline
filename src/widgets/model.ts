@@ -47,7 +47,7 @@ export const modelWidget: WidgetDefinition = {
   category: 'context',
   icon: '🧠',
   defaultPriority: 92,
-  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native', pi: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { format: 'full', showReasoning: true },

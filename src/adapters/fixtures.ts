@@ -355,6 +355,90 @@ function createMockRawPayloads(now: number): Record<PrimaryHarnessId, Record<str
         },
       },
     },
+
+    pi: {
+      harness: 'pi',
+      schema_version: 1,
+      version: '1.11.0',
+      cwd: '/Users/dev/projects/xstatusline',
+      session_id: 'pi-sess-6d4e9a12',
+      session_name: 'pi-extension-bridge',
+      transcript_path: '/tmp/pi-session-6d4e9a12.jsonl',
+      terminal_width: 120,
+      model: {
+        id: 'deepseek-v4.1-flash',
+        display_name: 'DeepSeek V4.1 Flash',
+        provider: 'deepseek',
+        reasoning: true,
+        context_window: 200000,
+      },
+      thinking: {
+        enabled: true,
+        level: 'high',
+      },
+      context_window: {
+        context_window_size: 200000,
+        used_tokens: 76400,
+        used_percentage: 38.2,
+        remaining_percentage: 61.8,
+        usable_threshold_percent: 91.8,
+        total_input_tokens: 132600,
+        total_output_tokens: 24800,
+        total_cache_read_tokens: 286000,
+        total_cache_write_tokens: 22400,
+        current_usage: {
+          input_tokens: 10800,
+          output_tokens: 2640,
+          cache_read_input_tokens: 60400,
+          cache_write_input_tokens: 5200,
+        },
+      },
+      prompt_cache: {
+        hit_ratio: 0.791,
+        warm: true,
+        ttl: '5m',
+        ttl_seconds: 300,
+        expires_at: now + 225_000,
+        requests: 10,
+        misses: 1,
+        cache_write_tokens: 5200,
+        miss_recache_tokens: 14800,
+        last_miss_at: now - 165_000,
+      },
+      cost: {
+        total_usd: 0.348,
+        estimated: false,
+        total_duration_ms: 585_000,
+        total_api_duration_ms: 92_400,
+      },
+      session: {
+        turn_count: 7,
+        turn_duration_ms: 9_600,
+        compaction_count: 1,
+        compaction_details: {
+          auto: 1,
+          manual: 0,
+          unknown: 0,
+          reclaimed_tokens: 54_000,
+        },
+      },
+      speed: {
+        output_tok_per_sec: 64.2,
+        input_tok_per_sec: 342.8,
+        total_tok_per_sec: 407.0,
+      },
+      agent_state: 'working',
+      pending_input_count: 0,
+      tool_confirmation_pending: false,
+      exceeds_200k_tokens: false,
+      vcs: {
+        type: 'git',
+        branch: 'feat/multi-harness',
+      },
+      workspace: {
+        current_dir: '/Users/dev/projects/xstatusline',
+      },
+    },
   };
 }
 
@@ -475,6 +559,34 @@ const MOCK_GIT_ENRICHMENT: Record<PrimaryHarnessId, NonNullable<NormalizedStatus
       ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
     },
   },
+  pi: {
+    type: 'git',
+    branch: 'feat/multi-harness',
+    sha: 'a1b2c3d',
+    dirty: true,
+    staged: 1,
+    unstaged: 2,
+    untracked: 0,
+    ahead: 1,
+    behind: 0,
+    insertions: 72,
+    deletions: 18,
+    remoteHost: 'github.com',
+    remoteOwner: 'dev',
+    remoteRepo: 'xstatusline',
+    upstreamHost: 'github.com',
+    upstreamOwner: 'xstatusline',
+    upstreamRepo: 'xstatusline',
+    isFork: true,
+    pr: {
+      number: 142,
+      url: 'https://github.com/dev/xstatusline/pull/142',
+      reviewState: 'APPROVED',
+      title: 'Expand multi-harness widgets',
+      kind: 'pr',
+      ciChecks: { state: 'passing', failing: 0, pending: 0, success: 5 },
+    },
+  },
 };
 
 export function getMockStatusContext(
@@ -520,11 +632,13 @@ export function getMockStatusContext(
                 recent: ['plan', 'test-runner', 'code-review'],
               },
             }
-          : {
-              turnCount: 8,
-              compactionCount: 1,
-              compactionDetails: { auto: 0, manual: 1, unknown: 0, reclaimedTokens: 62_400 },
-            };
+          : harnessId === 'pi'
+            ? {}
+            : {
+                turnCount: 8,
+                compactionCount: 1,
+                compactionDetails: { auto: 0, manual: 1, unknown: 0, reclaimedTokens: 62_400 },
+              };
   const mockSpeed =
     parsed.speed ??
     (harnessId === 'agy'

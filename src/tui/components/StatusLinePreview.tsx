@@ -37,9 +37,10 @@ const PREVIEW_TABS: Array<{ id: PrimaryHarnessId; keyNum: string; label: string 
   { id: 'agy', keyNum: '2', label: 'AGY' },
   { id: 'grok', keyNum: '3', label: 'Grok' },
   { id: 'codex', keyNum: '4', label: 'Codex' },
+  { id: 'pi', keyNum: '5', label: 'Pi' },
 ];
 
-// Invariant: every `HARNESS_META[h].emoji` is a 1-column symbol (`✻`/`✦`/`⊘`/`❖`),
+// Invariant: every `HARNESS_META[h].emoji` is a 1-column symbol (`✻`/`✦`/`⊘`/`❖`/`π`),
 // so `${meta.emoji} ${code} │ ` is strictly 2 + 3 + 3 = 8 display columns.
 const COMPARE_PREFIX_WIDTH = 8;
 
@@ -79,6 +80,7 @@ export function StatusLinePreview({
     agy: [],
     grok: [],
     codex: [],
+    pi: [],
   });
 
   useEffect(() => {
@@ -100,7 +102,7 @@ export function StatusLinePreview({
             }),
           );
           if (!cancelled) {
-            const map = { claude: [], agy: [], grok: [], codex: [] } as Record<
+            const map = { claude: [], agy: [], grok: [], codex: [], pi: [] } as Record<
               PrimaryHarnessId,
               string[]
             >;
@@ -129,6 +131,7 @@ export function StatusLinePreview({
               agy: ['(preview error)'],
               grok: ['(preview error)'],
               codex: ['(preview error)'],
+              pi: ['(preview error)'],
             });
           } else {
             setSingleLines(['(preview error)']);
@@ -209,7 +212,7 @@ export function StatusLinePreview({
     compareHasIcon ? `🔍 ${fittedCompareTitleText}` : fittedCompareTitleText,
   );
 
-  const compareSubtitleRaw = 'Showing live mock payloads across all 4 CLI harnesses';
+  const compareSubtitleRaw = 'Showing live mock payloads across all 5 CLI harnesses';
   const fittedCompareSubtitle = padRight(
     displayWidth(compareSubtitleRaw) > cardInnerWidth
       ? truncateAnsi(compareSubtitleRaw, cardInnerWidth)

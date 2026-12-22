@@ -45,7 +45,7 @@ const PICKER_TABS: Array<{ id: PickerTab; label: string }> = [
 ];
 
 const WIDGET_COL_WIDTH = 22;
-const COMPAT_COL_WIDTH = 16; // "[CC AGY GK CDX]*"
+const COMPAT_COL_WIDTH = 19; // "[CC AGY GK CDX PI]*"
 
 export function WidgetPicker({
   lineNumber,

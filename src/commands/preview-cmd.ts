@@ -33,6 +33,7 @@ const HARNESS_PREVIEW_LABELS: Record<PrimaryHarnessId, { emoji: string; label: s
   agy: { emoji: '✦', label: 'Antigravity CLI (agy)' },
   grok: { emoji: '⊘', label: 'Grok CLI' },
   codex: { emoji: '❖', label: 'Codex CLI (MCP UI Tree)' },
+  pi: { emoji: 'π', label: 'Pi CLI (Extension Footer)' },
 };
 
 function applyThemeOverride(config: StatuslineConfig, theme: ThemeId): StatuslineConfig {

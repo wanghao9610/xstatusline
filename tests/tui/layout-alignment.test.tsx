@@ -943,7 +943,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
         // Compat column must align with header "Compat" across ALL rows
         assertIdenticalColumns([
           { row: 'Header', col: findColumnOf(lines, 'Options', 'Compat') },
-          { row: 'harness', col: findColumnOf(lines, 'harness', '[CC AGY GK CDX]') },
+          { row: 'harness', col: findColumnOf(lines, 'harness', '[CC AGY GK CDX PI]') },
           { row: 'agent-state', col: findColumnOf(lines, 'agent-state', '[') },
           { row: 'version', col: findColumnOf(lines, 'version', '[') },
           { row: 'separator', col: findColumnOf(lines, '│  separator', '[') },
@@ -1310,7 +1310,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
         unmount();
       }
 
-      // 3. Compare Mode across all 4 harnesses (Claude / AGY / Grok / Codex, with ⚡ & ⏳)
+      // 3. Compare Mode across all 5 harnesses (Claude / AGY / Grok / Codex / Pi, with ⚡ & ⏳)
       {
         const { lastFrame, unmount } = render(
           wrap(
@@ -1340,7 +1340,7 @@ describe('TUI Strict Left-Aligned Column Verification & Authentic Product Icons'
           l.includes('Preview: All Harnesses (Compare Mode)'),
         );
         const cmpSubIdx = comparePlainLines.findIndex((l) =>
-          l.includes('Showing live mock payloads across all 4 CLI harnesses'),
+          l.includes('Showing live mock payloads across all 5 CLI harnesses'),
         );
         expect(cmpBrandIdx).toBe(0);
         expect(cmpTitleIdx).toBeGreaterThan(cmpBrandIdx);
@@ -1895,7 +1895,7 @@ describe('TUI Gradient Brand Header & OKLab Utilities', () => {
 
   it('renders KeyHintBar with dual-tone keycap styling while preserving exact plain-text content without wrapping', async () => {
     const hints =
-      '↑↓/jk Navigate · Enter Select · Tab/1-4 Preview · v Compare All · w Width · ^S Save';
+      '↑↓/jk Navigate · Enter Select · Tab/1-5 Preview · v Compare All · w Width · ^S Save';
     const layout = getLayoutTokens(100, 36);
 
     // 1. Verify dual-tone React <Text> styling tokens unconditionally (even under non-TTY / NO_COLOR)

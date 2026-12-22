@@ -31,7 +31,7 @@ export interface HarnessOverridesMenuProps {
   onBack: () => void;
 }
 
-const HARNESS_LIST: PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex'];
+const HARNESS_LIST: PrimaryHarnessId[] = ['claude', 'agy', 'grok', 'codex', 'pi'];
 
 function formatHostRefreshSummary(
   harnessId: PrimaryHarnessId,
@@ -48,6 +48,12 @@ function formatHostRefreshSummary(
   if (harnessId === 'grok') {
     const interval = inspectHostParams('grok', { homeDir }).grokRefreshInterval;
     return interval !== undefined ? `Refresh: ${interval}s` : 'Refresh: default';
+  }
+  if (harnessId === 'pi') {
+    const interval = inspectHostParams('pi', { homeDir }).piRefreshInterval;
+    return interval !== undefined && interval !== null
+      ? `Refresh: ${interval}s`
+      : 'Refresh: event-driven';
   }
   const codexMode = getEffectiveConfigForScope(config, 'codex').codex?.mode ?? 'mcp';
   return codexMode === 'legacy' ? 'Refresh: built-in' : 'Refresh: ~1s (MCP)';

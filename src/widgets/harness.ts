@@ -6,6 +6,7 @@ const HARNESS_SHORT_CODES: Record<HarnessId, string> = {
   agy: 'AGY',
   grok: 'GK',
   codex: 'CDX',
+  pi: 'PI',
   generic: 'CLI',
 };
 
@@ -14,6 +15,7 @@ const HARNESS_BADGE_LABELS: Record<HarnessId, string> = {
   agy: 'AGY',
   grok: 'GROK',
   codex: 'CODEX',
+  pi: 'PI',
   generic: 'CLI',
 };
 
@@ -22,17 +24,18 @@ const HARNESS_FULL_NAMES: Record<HarnessId, string> = {
   agy: 'Antigravity',
   grok: 'Grok CLI',
   codex: 'Codex CLI',
+  pi: 'Pi CLI',
   generic: 'CLI',
 };
 
 export const harnessWidget: WidgetDefinition = {
   type: 'harness',
   name: 'Harness Badge',
-  description: 'Active CLI harness badge (Claude, AGY, Grok, Codex)',
+  description: 'Active CLI harness badge (Claude, AGY, Grok, Codex, Pi)',
   category: 'harness',
   icon: '✻',
   defaultPriority: 95,
-  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native' },
+  compat: { claude: 'native', agy: 'native', grok: 'native', codex: 'native', pi: 'native' },
   supportsRawValue: true,
   supportsCustomLabel: true,
   defaultOptions: { style: 'badge' },

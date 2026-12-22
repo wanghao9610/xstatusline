@@ -379,11 +379,12 @@ describe('CLI Runtime Commands (render, preview, doctor, capture, mcp)', () => {
     expect(report.nodeSupported).toBe(true);
     expect(report.config.exists).toBe(true);
     expect(report.config.warnings).toEqual([]);
-    expect(report.harnesses).toHaveLength(4);
+    expect(report.harnesses).toHaveLength(5);
     expect(report.glyphSample.emojis).toContain('✻');
     expect(report.glyphSample.emojis).toContain('✦');
     expect(report.glyphSample.emojis).toContain('⊘');
     expect(report.glyphSample.emojis).toContain('❖');
+    expect(report.glyphSample.emojis).toContain('π');
     expect(report.glyphSample.emojis).not.toContain('\uFE0F');
     expect(report.benchmark.iterations).toBe(5);
     expect(report.benchmark.avgMs).toBeGreaterThanOrEqual(0);
