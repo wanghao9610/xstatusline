@@ -3,7 +3,7 @@
  * Engine Parity & Share Code Round-Trip Verification Script
  *
  * Verifies:
- *  1. 100% 1:1 parity between all 75 widget types in `src/widgets/registry.ts` and
+ *  1. 100% 1:1 parity between all 76 widget types in `src/widgets/registry.ts` and
  *     `site/src/data/widgets-i18n.ts` (zero missing, zero stale, non-empty EN & ZH copy,
  *     valid sample snippets, exact category counts).
  *  2. All 8 curated presets (including all 4 official GitHub Discussion #1 setups) in
@@ -11,7 +11,7 @@
  *  3. Every preset encoded by browser `encodeShareCodeBrowser` (`fflate`) decodes cleanly via
  *     the real CLI `decodeShareCode` (`node:zlib`) in `src/config/transfer.ts` with deep-equal config!
  *  4. Live preview evaluation across all 4 harnesses + width fitting (Auto / 120 / 80 / 60) +
- *     3-zone multi-flex & globalBold/bold:false invariants + all 75 × 4 single-widget samples succeed.
+ *     3-zone multi-flex & globalBold/bold:false invariants + all 76 × 5 single-widget samples succeed.
  */
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -61,15 +61,15 @@ async function run() {
     const shareCodeMod = await siteServer.ssrLoadModule('/src/engine/share-code.ts');
     const previewEngine = await siteServer.ssrLoadModule('/src/engine/preview-engine.ts');
 
-    // ── Check 1: 75/75 Widget Bilingual Parity ──────────────────────────────
+    // ── Check 1: 76/76 Widget Bilingual Parity ──────────────────────────────
     const cliDefs = cliRegistry.listWidgetDefinitions();
     const cliTypes = new Set(cliDefs.map((d) => d.type));
     const i18nMap = widgetsI18n.WIDGETS_BILINGUAL;
     const i18nList = widgetsI18n.WIDGET_LIST_BILINGUAL;
     const i18nTypes = new Set(Object.keys(i18nMap));
 
-    assert.equal(cliDefs.length, 75, `Expected 75 CLI widget definitions, got ${cliDefs.length}`);
-    assert.equal(i18nList.length, 75, `Expected 75 bilingual widget entries, got ${i18nList.length}`);
+    assert.equal(cliDefs.length, 76, `Expected 76 CLI widget definitions, got ${cliDefs.length}`);
+    assert.equal(i18nList.length, 76, `Expected 76 bilingual widget entries, got ${i18nList.length}`);
 
     const missing = [...cliTypes].filter((t) => !i18nTypes.has(t));
     const extra = [...i18nTypes].filter((t) => !cliTypes.has(t));
@@ -95,12 +95,12 @@ async function run() {
     assert.deepEqual(Object.fromEntries(categoryCounts), {
       'harness-session': 28,
       'model-context': 18,
-      'cost-quota': 10,
+      'cost-quota': 11,
       'workspace-git': 12,
       'layout-custom': 7,
     });
 
-    console.log('✓ [1/4] 75/75 widgets bilingual EN+ZH parity, categories & sample snippets verified');
+    console.log('✓ [1/4] 76/76 widgets bilingual EN+ZH parity, categories & sample snippets verified');
 
     // ── Check 2 & 3: 8 Presets (incl. 4 GitHub #1 Official) Schema + Round-Trip ─
     const presets = presetsMod.CURATED_PRESETS;
@@ -172,11 +172,11 @@ async function run() {
       `✓ [3/4] ${presets.length}/${presets.length} browser xsl1: share codes round-trip identically through real CLI decodeShareCode (node:zlib)`,
     );
 
-    // ── Check 4: Live Browser Preview Engine + Width Fitting + 300 Samples ──
+    // ── Check 4: Live Browser Preview Engine + Width Fitting + Samples ────
     for (const preset of presets) {
-      const allFour = await previewEngine.evaluateAllHarnessesPreview(preset.config, 'auto');
-      assert.equal(allFour.length, 4);
-      for (const prev of allFour) {
+      const allHarnesses = await previewEngine.evaluateAllHarnessesPreview(preset.config, 'auto');
+      assert.equal(allHarnesses.length, previewEngine.PRIMARY_HARNESS_IDS.length);
+      for (const prev of allHarnesses) {
         assert.ok(prev.lines.length >= 1, `No lines rendered for ${preset.id} on ${prev.harness}`);
       }
       const narrow60 = await previewEngine.evaluateHarnessPreview(preset.config, 'claude', 60);
@@ -266,7 +266,7 @@ async function run() {
     );
 
     console.log(
-      `✓ [4/4] Browser preview engine verified (${presets.length} presets × 4 harnesses + 60-col fitting + 3-zone/bold invariants + ${renderedCompatible} compatible / ${hiddenCount} hidden single-widget samples)`,
+      `✓ [4/4] Browser preview engine verified (${presets.length} presets × ${previewEngine.PRIMARY_HARNESS_IDS.length} harnesses + 60-col fitting + 3-zone/bold invariants + ${renderedCompatible} compatible / ${hiddenCount} hidden single-widget samples)`,
     );
     console.log('ALL PARITY CHECKS PASSED!');
   } finally {

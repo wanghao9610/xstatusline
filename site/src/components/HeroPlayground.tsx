@@ -61,11 +61,11 @@ const HARNESS_META: Record<
     keyNum: '1',
     accentVar: 'var(--harness-claude)',
     promptContextEn: [
-      '● Edit(src/render/gradient.ts) · calibrated 15 OKLab presets across 4 harnesses',
+      '● Edit(src/render/gradient.ts) · calibrated 15 OKLab presets across 5 harnesses',
       '  ✓ 248 unit tests passed in 1.14s · hot-path budget 18.4ms (<50ms)',
     ],
     promptContextZh: [
-      '● Edit(src/render/gradient.ts) · 已在 4 个 CLI 间校准 15 套 OKLab 渐变预设',
+      '● Edit(src/render/gradient.ts) · 已在 5 个 CLI 间校准 15 套 OKLab 渐变预设',
       '  ✓ 248 项单元测试通过 (1.14s) · 热路径渲染耗时 18.4ms (<50ms)',
     ],
   },
@@ -112,6 +112,21 @@ const HARNESS_META: Record<
     promptContextZh: [
       '❖ MCP(xstatusline mcp --harness codex) · JSON-RPC 2.0 UI Tree (34 / 256 节点)',
       '  ✓ 已开启 settings.json 热重载 · 自动应用单行无 Powerline 覆盖配置',
+    ],
+  },
+  pi: {
+    symbol: 'π',
+    label: 'Pi CLI',
+    shortLabel: 'Pi',
+    keyNum: '5',
+    accentVar: 'var(--harness-pi)',
+    promptContextEn: [
+      'π Extension(~/.pi/agent/extensions/xstatusline.ts) · ctx.ui.setFooter() live bridge',
+      '  ✓ Async non-blocking render · preserves extension statuses · /xstatusline toggle',
+    ],
+    promptContextZh: [
+      'π 扩展(~/.pi/agent/extensions/xstatusline.ts) · ctx.ui.setFooter() 实时桥接',
+      '  ✓ 异步非阻塞渲染 · 保留其他扩展状态栏 · 支持 /xstatusline 快捷切换',
     ],
   },
 };
@@ -371,7 +386,7 @@ export function HeroPlayground({
     };
   }, [config, activeHarness, compareMode, widthPreset]);
 
-  // Global keyboard shortcuts (`1-4` harness, `v` compare, `w` width) paused in text inputs
+  // Global keyboard shortcuts (`1-5` harness, `v` compare, `w` width) paused in text inputs
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) {
@@ -388,7 +403,7 @@ export function HeroPlayground({
         return;
       }
 
-      if (event.key >= '1' && event.key <= '4') {
+      if (event.key >= '1' && event.key <= '5') {
         const idx = Number.parseInt(event.key, 10) - 1;
         const harness = PRIMARY_HARNESS_IDS[idx];
         if (harness) {
@@ -739,8 +754,8 @@ export function HeroPlayground({
           <p className="hero-subhead">
             {pickLocale(
               locale,
-              'Configure once in ~/.config/xstatusline/settings.json — stream native ANSI or MCP UI Trees across Claude Code, Antigravity, Grok CLI, and Codex CLI with OKLab gradients and <50ms hot-path latency.',
-              '一次配置 ~/.config/xstatusline/settings.json，即可在 Claude Code、Antigravity、Grok CLI 与 Codex CLI 间无缝输出原生 ANSI 或 MCP UI Tree，支持 OKLab 感知渐变与 <50ms 热路径渲染。',
+              'Configure once in ~/.config/xstatusline/settings.json — stream native ANSI or MCP UI Trees across Claude Code, Antigravity, Grok CLI, Codex CLI, and Pi CLI with OKLab gradients and <50ms hot-path latency.',
+              '一次配置 ~/.config/xstatusline/settings.json，即可在 Claude Code、Antigravity、Grok CLI、Codex CLI 与 Pi CLI 间无缝输出原生 ANSI 或 MCP UI Tree，支持 OKLab 感知渐变与 <50ms 热路径渲染。',
             )}
           </p>
 
@@ -748,12 +763,12 @@ export function HeroPlayground({
           <div className="hero-telemetry-row" role="list">
             <div className="hero-stat-pill mono" role="listitem">
               <span className="hero-stat-dot hero-stat-dot-aurora" />
-              <strong>4+</strong>
+              <strong>5+</strong>
               <span>{pickLocale(locale, 'Harnesses', '主流 CLI')}</span>
             </div>
             <div className="hero-stat-pill mono" role="listitem">
               <span className="hero-stat-dot hero-stat-dot-indigo" />
-              <strong>75</strong>
+              <strong>76</strong>
               <span>{pickLocale(locale, 'Widgets', '内置组件')}</span>
             </div>
             <div className="hero-stat-pill mono" role="listitem">
@@ -788,7 +803,7 @@ export function HeroPlayground({
             </div>
 
             <a href="#widgets" className="btn btn-ghost hero-explore-link">
-              {pickLocale(locale, 'Browse 75 Widgets', '浏览 75 个组件')}
+              {pickLocale(locale, 'Browse 76 Widgets', '浏览 76 个组件')}
               <span aria-hidden="true">↓</span>
             </a>
           </div>
@@ -850,14 +865,14 @@ export function HeroPlayground({
               </div>
 
               <div className="pg-topbar-tools">
-                {/* Compare All 4 (`v`) */}
+                {/* Compare All 5 (`v`) */}
                 <button
                   type="button"
                   className={`pg-tool-btn${compareMode ? ' is-active' : ''}`}
                   onClick={() => setCompareMode((p) => !p)}
                   aria-pressed={compareMode}
                 >
-                  <span>{pickLocale(locale, 'Compare All 4', '四端对比')}</span>
+                  <span>{pickLocale(locale, 'Compare All 5', '五端对比')}</span>
                   <kbd className="kbd">v</kbd>
                 </button>
 
@@ -955,7 +970,7 @@ export function HeroPlayground({
                       ? pickLocale(
                           locale,
                           'xsl preview --all · unified settings.json fan-out',
-                          'xsl preview --all · 单一配置四端实时渲染',
+                          'xsl preview --all · 单一配置五端实时渲染',
                         )
                       : `${activeHarnessMeta.symbol} ${activeHarnessMeta.label} · ~/projects/xstatusline`}
                   </span>
@@ -1037,7 +1052,7 @@ export function HeroPlayground({
                   </div>
                 </div>
               ) : (
-                /* Compare All 4 Harnesses Stacked Body */
+                /* Compare All 5 Harnesses Stacked Body */
                 <div className="pg-compare-stack">
                   {allPreviews.map((preview) => {
                     const meta = HARNESS_META[preview.harness];
@@ -1390,17 +1405,17 @@ export function HeroPlayground({
           {/* Subtle keyboard shortcut legend beneath the chassis */}
           <div className="pg-shortcut-legend">
             <span>
-              <kbd className="kbd">1</kbd>–<kbd className="kbd">4</kbd>{' '}
+              <kbd className="kbd">1</kbd>–<kbd className="kbd">5</kbd>{' '}
               {pickLocale(locale, 'Switch harness', '切换 CLI')}
             </span>
             <span>
-              <kbd className="kbd">v</kbd> {pickLocale(locale, 'Compare all 4', '四端对比')}
+              <kbd className="kbd">v</kbd> {pickLocale(locale, 'Compare all 5', '五端对比')}
             </span>
             <span>
               <kbd className="kbd">w</kbd> {pickLocale(locale, 'Cycle width', '切换列宽')}
             </span>
             <span>
-              <kbd className="kbd">/</kbd> {pickLocale(locale, 'Search 75 widgets', '搜索 75 个组件')}
+              <kbd className="kbd">/</kbd> {pickLocale(locale, 'Search 76 widgets', '搜索 76 个组件')}
             </span>
           </div>
         </div>

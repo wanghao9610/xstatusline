@@ -46,8 +46,8 @@ export function Footer({ locale }: { locale: Locale }): JSX.Element {
             <p className="ft-tagline">
               {pickLocale(
                 locale,
-                'One statusline studio for every terminal coding agent — Claude Code, Antigravity (agy), Grok CLI & Codex CLI.',
-                '一套配置，统一所有终端 Coding Agent 的状态栏 —— 原生适配 Claude Code、Antigravity (agy)、Grok CLI 与 Codex CLI。',
+                'One statusline studio for every terminal coding agent — Claude Code, Antigravity (agy), Grok CLI, Codex CLI & Pi CLI.',
+                '一套配置，统一所有终端 Coding Agent 的状态栏 —— 原生适配 Claude Code、Antigravity (agy)、Grok CLI、Codex CLI 与 Pi CLI。',
               )}
             </p>
 
@@ -156,8 +156,8 @@ export function Footer({ locale }: { locale: Locale }): JSX.Element {
             <span>
               {pickLocale(
                 locale,
-                '75 Widgets · 11 Themes · 15 OKLab Gradients · <50ms Hot Path',
-                '75 组件 · 11 主题 · 15 OKLab 渐变 · <50ms 热路径',
+                '76 Widgets · 11 Themes · 15 OKLab Gradients · <50ms Hot Path',
+                '76 组件 · 11 主题 · 15 OKLab 渐变 · <50ms 热路径',
               )}
             </span>
           </div>

@@ -25,9 +25,9 @@ export const CURATED_PRESETS: CuratedPreset[] = [
     tagEn: '1-Line · Pure Text',
     tagZh: '纯文本 · 免 Nerd Font',
     descriptionEn:
-      'Single-line bold 3-zone pure-text HUD — zero icons, zero Nerd Font, elastic Left · Center · Right balance across all 4 CLIs.',
+      'Single-line bold 3-zone pure-text HUD — zero icons, zero Nerd Font, elastic Left · Center · Right balance across all 5 CLIs.',
     descriptionZh:
-      '单行粗体三栏纯文本 HUD：零图标干扰、免 Nerd Font，左·中·右三栏弹性平衡，四端开箱一致渲染。',
+      '单行粗体三栏纯文本 HUD：零图标干扰、免 Nerd Font，左·中·右三栏弹性平衡，五端开箱一致渲染。',
     source: 'github',
     sourceUrl: `${GITHUB_SHOWCASE_URL}#discussioncomment-20176865`,
     featured: true,

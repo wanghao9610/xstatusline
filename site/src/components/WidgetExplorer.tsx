@@ -45,6 +45,7 @@ const HARNESS_META: Record<
   agy: { glyph: '✦', short: 'AGY', name: 'Antigravity', accent: 'var(--harness-agy)' },
   grok: { glyph: '⊘', short: 'GK', name: 'Grok CLI', accent: 'var(--harness-grok)' },
   codex: { glyph: '❖', short: 'CDX', name: 'Codex CLI', accent: 'var(--harness-codex)' },
+  pi: { glyph: 'π', short: 'PI', name: 'Pi CLI', accent: 'var(--harness-pi)' },
 };
 
 async function copyText(text: string): Promise<boolean> {
@@ -145,7 +146,7 @@ export function WidgetExplorer({
     });
   }, [query, activeCategory, activeHarness, defByType]);
 
-  // Fetch live 4-harness rendered widget samples whenever inspected widget/theme/iconStyle changes
+  // Fetch live 5-harness rendered widget samples whenever inspected widget/theme/iconStyle changes
   useEffect(() => {
     if (!selectedType) {
       setSamples(null);
@@ -266,20 +267,20 @@ export function WidgetExplorer({
       <div className="container">
         <div className="we-header">
           <div className="section-eyebrow">
-            {pickLocale(locale, '05 · 75 BUILT-IN WIDGETS', '05 · 75 个内置组件矩阵')}
+            {pickLocale(locale, '05 · 76 BUILT-IN WIDGETS', '05 · 76 个内置组件矩阵')}
           </div>
           <h2 className="section-title">
             {pickLocale(
               locale,
-              'Every signal across all four harnesses.',
+              'Every signal across all five harnesses.',
               '覆盖全维度遥测，按宿主精准兼容。',
             )}
           </h2>
           <p className="section-desc">
             {pickLocale(
               locale,
-              'Search all 75 widgets, filter by category or host CLI, and click any card to launch the Live Widget Inspector — rendering real segments on your active playground theme.',
-              '即时搜索全部 75 个内置组件，按分类或宿主 CLI 筛选；点击任意组件卡片即可打开实时检查器，基于当前体验台主题呈现四宿主真实渲染效果。',
+              'Search all 76 widgets, filter by category or host CLI, and click any card to launch the Live Widget Inspector — rendering real segments on your active playground theme.',
+              '即时搜索全部 76 个内置组件，按分类或宿主 CLI 筛选；点击任意组件卡片即可打开实时检查器，基于当前体验台主题呈现五宿主真实渲染效果。',
             )}
           </p>
         </div>
@@ -311,8 +312,8 @@ export function WidgetExplorer({
                 className="we-search-input"
                 placeholder={pickLocale(
                   locale,
-                  'Search 75 widgets by id, name, description, or option…',
-                  '搜索 75 个组件（支持 ID、中英文名称、说明或配置项）…',
+                  'Search 76 widgets by id, name, description, or option…',
+                  '搜索 76 个组件（支持 ID、中英文名称、说明或配置项）…',
                 )}
                 aria-label={pickLocale(locale, 'Search widgets', '搜索组件')}
               />
@@ -573,11 +574,11 @@ export function WidgetExplorer({
                 </div>
               )}
 
-              {/* Live 4-Harness Preview Surface */}
+              {/* Live 5-Harness Preview Surface */}
               <div className="we-live-panel">
                 <div className="we-live-head">
                   <span className="we-modal-sublabel">
-                    {pickLocale(locale, 'Live 4-Harness Render', '四宿主实时渲染标本')}
+                    {pickLocale(locale, 'Live 5-Harness Render', '五宿主实时渲染标本')}
                   </span>
                   <span className="we-theme-context mono">
                     {activeTheme.name} · {activeIconStyle}

@@ -15,7 +15,7 @@ const NAV_ITEMS = [
   { href: '#harnesses', en: 'Harnesses', zh: '适配工具' },
   { href: '#engineering', en: 'Engine', zh: '工程架构' },
   { href: '#studio', en: 'Studio', zh: 'TUI' },
-  { href: '#widgets', en: '75 Widgets', zh: '75 组件' },
+  { href: '#widgets', en: '76 Widgets', zh: '76 组件' },
   { href: '#quickstart', en: 'Quick Start', zh: '快速安装' },
 ] as const;
 

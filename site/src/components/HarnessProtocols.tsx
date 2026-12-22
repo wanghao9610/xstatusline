@@ -3,7 +3,7 @@ import { pickLocale, type Locale } from '../data/i18n';
 import '../styles/sections-detail.css';
 
 interface HarnessSpec {
-  id: 'claude' | 'agy' | 'grok' | 'codex';
+  id: 'claude' | 'agy' | 'grok' | 'codex' | 'pi';
   glyph: string;
   name: string;
   alias: string;
@@ -127,6 +127,33 @@ const HARNESS_SPECS: readonly HarnessSpec[] = [
       '--codex-mode legacy 自动映射当前布局至旧版内置 tui.status_line',
     ],
   },
+  {
+    id: 'pi',
+    glyph: 'π',
+    name: 'Pi CLI',
+    alias: 'pi',
+    accentVar: 'var(--harness-pi)',
+    configPath: '~/.pi/agent/extensions/xstatusline.ts',
+    configPathNoteEn: 'Honors $PI_CODING_AGENT_DIR',
+    configPathNoteZh: '遵循 $PI_CODING_AGENT_DIR',
+    configKey: 'ctx.ui.setFooter() managed extension',
+    protocolBadgeEn: 'Pi Extension → stdin JSON → ANSI',
+    protocolBadgeZh: 'Pi 扩展 → stdin JSON → ANSI',
+    highlightsEn: [
+      'Zero-dep managed extension auto-discovered by Pi (hot-reloadable via /reload)',
+      'Async non-blocking footer bridge — never blocks TUI typing or streaming',
+      'Native session totals, cache hit/TTL/misses, compactions, turn timer & token speed',
+      'Preserves other Pi extensions’ ctx.ui.setStatus() texts & adds /xstatusline toggle',
+      'Manages optional --refresh-interval (1–60s or off) with safe uninstall guard',
+    ],
+    highlightsZh: [
+      '零依赖托管扩展，Pi 自动发现且支持 /reload 热重载',
+      '异步非阻塞渲染桥接，绝不卡顿 TUI 输入或流式输出',
+      '原生采集会话统计、缓存命中/TTL/失效、压缩次数、回合计时与输出速率',
+      '保留其他 Pi 扩展的 ctx.ui.setStatus() 状态行，并内置 /xstatusline 开关命令',
+      '支持管理 --refresh-interval（1–60 秒或关闭），卸载默认保护非托管扩展',
+    ],
+  },
 ];
 
 export function HarnessProtocols({ locale }: { locale: Locale }): JSX.Element {
@@ -138,7 +165,7 @@ export function HarnessProtocols({ locale }: { locale: Locale }): JSX.Element {
             {pickLocale(locale, '02 · NATIVE HARNESS PROTOCOLS', '02 · 多宿主原生协议适配')}
           </div>
           <h2 className="section-title">
-            {pickLocale(locale, 'One config. Four native protocols.', '一份配置，四种原生协议。')}
+            {pickLocale(locale, 'One config. Five native harnesses.', '一份配置，五大原生宿主。')}
           </h2>
           <p className="section-desc">
             {pickLocale(
@@ -174,22 +201,23 @@ export function HarnessProtocols({ locale }: { locale: Locale }): JSX.Element {
             {/* Central trunk */}
             <path d="M560 0 V24" className="hp-bus-line hp-bus-trunk" />
             {/* Horizontal distribution bus */}
-            <path d="M140 24 H980" className="hp-bus-line" />
-            {/* 4 branch drops to the 4 cards */}
-            <path d="M140 24 V64" className="hp-bus-line hp-bus-claude" />
-            <path d="M420 24 V64" className="hp-bus-line hp-bus-agy" />
-            <path d="M700 24 V64" className="hp-bus-line hp-bus-grok" />
-            <path d="M980 24 V64" className="hp-bus-line hp-bus-codex" />
+            <path d="M112 24 H1008" className="hp-bus-line" />
+            {/* 5 branch drops to the 5 cards */}
+            <path d="M112 24 V64" className="hp-bus-line hp-bus-claude" />
+            <path d="M336 24 V64" className="hp-bus-line hp-bus-agy" />
+            <path d="M560 24 V64" className="hp-bus-line hp-bus-grok" />
+            <path d="M784 24 V64" className="hp-bus-line hp-bus-codex" />
+            <path d="M1008 24 V64" className="hp-bus-line hp-bus-pi" />
             {/* Junction nodes */}
-            <circle cx="560" cy="24" r="3.5" className="hp-bus-node-center" />
-            <circle cx="140" cy="24" r="3" fill="var(--harness-claude)" />
-            <circle cx="420" cy="24" r="3" fill="var(--harness-agy)" />
-            <circle cx="700" cy="24" r="3" fill="var(--harness-grok)" />
-            <circle cx="980" cy="24" r="3" fill="var(--harness-codex)" />
+            <circle cx="112" cy="24" r="3" fill="var(--harness-claude)" />
+            <circle cx="336" cy="24" r="3" fill="var(--harness-agy)" />
+            <circle cx="560" cy="24" r="3.5" fill="var(--harness-grok)" />
+            <circle cx="784" cy="24" r="3" fill="var(--harness-codex)" />
+            <circle cx="1008" cy="24" r="3" fill="var(--harness-pi)" />
           </svg>
         </div>
 
-        {/* 4 Native Harness Cards */}
+        {/* 5 Native Harness Cards */}
         <div className="hp-grid">
           {HARNESS_SPECS.map((h) => {
             const highlights = pickLocale(locale, h.highlightsEn, h.highlightsZh);

@@ -29,18 +29,18 @@ const KEYCAP_GROUPS: readonly KeycapGroup[] = [
     accent: 'var(--accent-aurora-1)',
     bindings: [
       {
-        keys: ['Tab', '1-4'],
+        keys: ['Tab', '1-5'],
         actionEn: 'Switch sticky live preview harness',
-        actionZh: '切换顶部粘性预览宿主（Claude / AGY / Grok / Codex）',
-        hintEn: 'Claude · AGY · Grok · Codex',
-        hintZh: '四宿主即时切换',
+        actionZh: '切换顶部粘性预览宿主（Claude / AGY / Grok / Codex / Pi）',
+        hintEn: 'Claude · AGY · Grok · Codex · Pi',
+        hintZh: '五宿主即时切换',
       },
       {
         keys: ['v'],
-        actionEn: 'Toggle 4-Harness Compare Mode',
-        actionZh: '展开 / 收起四宿主同屏对比模式',
-        hintEn: 'Inspect all 4 bars at once',
-        hintZh: '单屏对比四宿主渲染',
+        actionEn: 'Toggle 5-Harness Compare Mode',
+        actionZh: '展开 / 收起五宿主同屏对比模式',
+        hintEn: 'Inspect all 5 bars at once',
+        hintZh: '单屏对比五宿主渲染',
       },
       {
         keys: ['w'],
@@ -102,8 +102,8 @@ const KEYCAP_GROUPS: readonly KeycapGroup[] = [
     bindings: [
       {
         keys: ['a'],
-        actionEn: 'Open searchable 75-widget Picker',
-        actionZh: '打开可搜索 75 组件选择器',
+        actionEn: 'Open searchable 76-widget Picker',
+        actionZh: '打开可搜索 76 组件选择器',
         hintEn: 'Live filter + Tab across 5 categories',
         hintZh: '键入实时过滤 + Tab 切分类',
       },
@@ -197,8 +197,8 @@ export function TuiSpotlight({ locale }: { locale: Locale }): JSX.Element {
           <p className="section-desc">
             {pickLocale(
               locale,
-              'Run xsl in any interactive terminal to launch the lazy-loaded Ink 5 configurator — complete with sticky 4-harness live preview, searchable 75-widget picker, OKLab gradient editor, and Solar Amber per-harness override scopes.',
-              '在交互式终端运行 xsl 即可启动懒加载 Ink 5 配置界面：内置顶部四宿主粘性预览、75 组件可搜索选择器、OKLab 渐变取色器与琥珀金按宿主覆盖作用域。',
+              'Run xsl in any interactive terminal to launch the lazy-loaded Ink 5 configurator — complete with sticky 5-harness live preview, searchable 76-widget picker, OKLab gradient editor, and Solar Amber per-harness override scopes.',
+              '在交互式终端运行 xsl 即可启动懒加载 Ink 5 配置界面：内置顶部五宿主粘性预览、76 组件可搜索选择器、OKLab 渐变取色器与琥珀金按宿主覆盖作用域。',
             )}
           </p>
         </div>
@@ -224,8 +224,8 @@ export function TuiSpotlight({ locale }: { locale: Locale }): JSX.Element {
                 src={demoGif}
                 alt={pickLocale(
                   locale,
-                  'xstatusline interactive TUI walkthrough showing multi-harness preview, 4-harness Compare Mode, searchable widget picker, Powerline themes, OKLab gradients, and Solar Amber per-harness overrides',
-                  'xstatusline 交互式 TUI 配置演示：多宿主实时预览、四宿主同屏对比、可搜索组件选择器、Powerline 主题、OKLab 渐变色与琥珀金按宿主覆盖',
+                  'xstatusline interactive TUI walkthrough showing multi-harness preview, 5-harness Compare Mode, searchable widget picker, Powerline themes, OKLab gradients, and Solar Amber per-harness overrides',
+                  'xstatusline 交互式 TUI 配置演示：多宿主实时预览、五宿主同屏对比、可搜索组件选择器、Powerline 主题、OKLab 渐变色与琥珀金按宿主覆盖',
                 )}
                 className="ts-demo-img"
                 loading="lazy"
@@ -234,7 +234,7 @@ export function TuiSpotlight({ locale }: { locale: Locale }): JSX.Element {
 
             <div className="ts-caption">
               <div className="ts-caption-pills mono">
-                <span>{pickLocale(locale, 'Sticky 4-Harness Preview', '顶部四宿主粘性预览')}</span>
+                <span>{pickLocale(locale, 'Sticky 5-Harness Preview', '顶部五宿主粘性预览')}</span>
                 <span>{pickLocale(locale, 'Solar Amber Overrides', '琥珀金按宿主覆盖')}</span>
                 <span>{pickLocale(locale, 'Smart Input Lock', '输入态防误触锁')}</span>
               </div>

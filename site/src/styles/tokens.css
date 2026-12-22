@@ -51,6 +51,7 @@
   --harness-agy: #6bd5ee;
   --harness-grok: #cbd5e1;
   --harness-codex: #6ee7a8;
+  --harness-pi: #c084fc;
 
   /* --- Typography Families --- */
   --font-display:
@@ -128,6 +129,7 @@
   --harness-agy: #0284c7;
   --harness-grok: #475569;
   --harness-codex: #059669;
+  --harness-pi: #9333ea;
 
   --glass-nav: rgba(244, 246, 250, 0.84);
   --dot-grid-color: rgba(15, 23, 42, 0.09);

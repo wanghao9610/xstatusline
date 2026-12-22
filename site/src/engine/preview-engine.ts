@@ -93,6 +93,10 @@ const HARNESS_META: Record<
     protocol: 'mcp-ui-tree',
     configPath: '~/.codex/config.toml',
   },
+  pi: {
+    protocol: 'stdin-ansi',
+    configPath: '~/.pi/agent/extensions/xstatusline.ts',
+  },
 };
 
 function mergeGlobalNumberFormat(
@@ -495,8 +499,8 @@ export async function evaluateHarnessPreview(
 }
 
 /**
- * Evaluate a `StatuslineConfig` concurrently across all 4 primary harnesses
- * (`claude`, `agy`, `grok`, `codex`) for Compare Mode.
+ * Evaluate a `StatuslineConfig` concurrently across all 5 primary harnesses
+ * (`claude`, `agy`, `grok`, `codex`, `pi`) for Compare Mode.
  */
 export async function evaluateAllHarnessesPreview(
   config: StatuslineConfig,
@@ -517,16 +521,16 @@ function patchSampleContextForWidget(
   if (widgetType === 'output-style' && harness === 'claude') {
     cloned.session.outputStyle = 'concise';
   }
-  if (widgetType === 'exceeds-200k' && (harness === 'claude' || harness === 'agy')) {
+  if (widgetType === 'exceeds-200k' && (harness === 'claude' || harness === 'agy' || harness === 'pi')) {
     cloned.session.exceeds200k = true;
   }
   if (widgetType === 'fast-mode' && (harness === 'claude' || harness === 'codex')) {
     cloned.session.fastMode = true;
   }
-  if (widgetType === 'pending-input' && harness === 'agy') {
+  if (widgetType === 'pending-input' && (harness === 'agy' || harness === 'pi')) {
     cloned.session.pendingInputCount = 2;
   }
-  if (widgetType === 'tool-confirmation' && harness === 'agy') {
+  if (widgetType === 'tool-confirmation' && (harness === 'agy' || harness === 'pi')) {
     cloned.session.toolConfirmationPending = true;
   }
   if (widgetType === 'sandbox' && harness === 'claude' && !cloned.sandbox) {
@@ -587,8 +591,8 @@ function buildSampleWidgetConfig(
 }
 
 /**
- * Render a single realistic sample segment for any of the 75 built-in widgets against a
- * specific harness, theme, and icon style (powers the 75-Widget Explorer Live Inspector).
+ * Render a single realistic sample segment for any of the 76 built-in widgets against a
+ * specific harness, theme, and icon style (powers the 76-Widget Explorer Live Inspector).
  */
 export async function renderSingleWidgetSample(
   widgetType: WidgetType,

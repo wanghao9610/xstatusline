@@ -3,7 +3,7 @@ import { pickLocale, type Locale } from '../data/i18n';
 import '../styles/sections-detail.css';
 
 type InvokeMode = 'global' | 'npx' | 'local';
-type InstallTarget = 'all' | 'claude' | 'agy' | 'grok' | 'codex';
+type InstallTarget = 'all' | 'claude' | 'agy' | 'grok' | 'codex' | 'pi';
 
 interface HostQuickChip {
   target: Exclude<InstallTarget, 'all'>;
@@ -13,7 +13,8 @@ interface HostQuickChip {
     | 'claudeSyncHooks'
     | 'agyStack'
     | 'grokRefresh'
-    | 'codexLegacy';
+    | 'codexLegacy'
+    | 'piRefresh';
   label: string;
 }
 
@@ -24,6 +25,7 @@ const HOST_QUICK_CHIPS: readonly HostQuickChip[] = [
   { target: 'agy', flagKey: 'agyStack', label: 'agy: --stack-with-default' },
   { target: 'grok', flagKey: 'grokRefresh', label: 'grok: --refresh-interval 120' },
   { target: 'codex', flagKey: 'codexLegacy', label: 'codex: --codex-mode legacy' },
+  { target: 'pi', flagKey: 'piRefresh', label: 'pi: --refresh-interval 5' },
 ];
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -61,6 +63,7 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
   const [agyStack, setAgyStack] = useState(false);
   const [grokRefresh, setGrokRefresh] = useState(false);
   const [codexLegacy, setCodexLegacy] = useState(false);
+  const [piRefresh, setPiRefresh] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
 
@@ -112,6 +115,8 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
       if (grokRefresh) parts.push('--refresh-interval', '120');
     } else if (target === 'codex') {
       if (codexLegacy) parts.push('--codex-mode', 'legacy');
+    } else if (target === 'pi') {
+      if (piRefresh) parts.push('--refresh-interval', '5');
     }
 
     if (dryRun) {
@@ -128,6 +133,7 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
     agyStack,
     grokRefresh,
     codexLegacy,
+    piRefresh,
   ]);
 
   const applyQuickHostChip = (chip: HostQuickChip) => {
@@ -138,6 +144,7 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
     if (chip.flagKey === 'agyStack') setAgyStack(true);
     if (chip.flagKey === 'grokRefresh') setGrokRefresh(true);
     if (chip.flagKey === 'codexLegacy') setCodexLegacy(true);
+    if (chip.flagKey === 'piRefresh') setPiRefresh(true);
   };
 
   const verifyCommands: ReadonlyArray<{ id: string; cmd: string; descEn: string; descZh: string }> =
@@ -145,8 +152,8 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
       {
         id: 'verify-preview',
         cmd: 'xsl preview --all --width 110',
-        descEn: 'Side-by-side 4-harness fixture preview',
-        descZh: '并排预览四大宿主仿真渲染',
+        descEn: 'Side-by-side 5-harness fixture preview',
+        descZh: '并排预览五大宿主仿真渲染',
       },
       {
         id: 'verify-doctor',
@@ -199,6 +206,7 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
     { id: 'agy', label: 'agy', glyph: '✦', accent: 'var(--harness-agy)' },
     { id: 'grok', label: 'grok', glyph: '⊘', accent: 'var(--harness-grok)' },
     { id: 'codex', label: 'codex', glyph: '❖', accent: 'var(--harness-codex)' },
+    { id: 'pi', label: 'pi', glyph: 'π', accent: 'var(--harness-pi)' },
   ];
 
   return (
@@ -430,6 +438,22 @@ export function QuickStartBuilder({ locale }: { locale: Locale }): JSX.Element {
                     <code className="mono">--codex-mode legacy</code>
                     <span className="qs-switch-desc">
                       {pickLocale(locale, 'Legacy built-in items', '映射至旧版内置项')}
+                    </span>
+                  </button>
+                )}
+
+                {target === 'pi' && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={piRefresh}
+                    className={`qs-switch-chip ${piRefresh ? 'is-on' : ''}`}
+                    onClick={() => setPiRefresh((v) => !v)}
+                  >
+                    <span className="qs-switch-dot" aria-hidden="true" />
+                    <code className="mono">--refresh-interval 5</code>
+                    <span className="qs-switch-desc">
+                      {pickLocale(locale, 'Periodic footer refresh', '定时刷新扩展状态栏')}
                     </span>
                   </button>
                 )}
