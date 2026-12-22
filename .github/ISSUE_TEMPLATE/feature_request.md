@@ -16,6 +16,7 @@ Describe the widget, adapter, CLI flag, or TUI behavior you would like to see.
 - [ ] Antigravity CLI (`agy`)
 - [ ] Grok CLI
 - [ ] Codex CLI
+- [ ] Pi CLI
 - [ ] Generic / Other (specify below)
 
 ## Additional Context

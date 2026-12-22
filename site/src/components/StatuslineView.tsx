@@ -1491,7 +1491,7 @@ export function StatuslineView({
 }
 
 /* ==========================================================================
-   Public Export 2: Single Segment Pill Preview (for 75-Widget Inspector)
+   Public Export 2: Single Segment Pill Preview (for 76-Widget Inspector)
    ========================================================================== */
 
 export function SegmentPillPreview({

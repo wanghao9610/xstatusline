@@ -55,7 +55,7 @@ export function App(): JSX.Element {
     persistLocale(locale);
   }, [locale]);
 
-  // Global `/` shortcut focuses the 75-Widget Explorer search box and scrolls smoothly
+  // Global `/` shortcut focuses the 76-Widget Explorer search box and scrolls smoothly
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) {
