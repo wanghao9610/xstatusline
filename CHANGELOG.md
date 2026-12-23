@@ -4,6 +4,12 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-22
+
+### Fixed
+
+- **AGY Orchestrator Quota Selection**: Recognize `Orchestrator` and Gemini 4 codenames (`neon`, `carbon`, `hydrogen`, `helium`, `argon`) as the `gemini` model family (while still prioritizing `claude` / `gpt` when named), and treat `3p-*` / `third-party` quota keys as third-party pools rather than unscoped defaults. AGY now selects `gemini-5h` / `gemini-weekly` instead of `3p-5h` / `3p-weekly` when running Orchestrator, never falls back to `3p-5h` on weekly-only Gemini plans, and still routes third-party Orchestrator planners (such as Claude) to `3p-*` quotas.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added
