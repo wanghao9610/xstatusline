@@ -78,6 +78,7 @@ const SIX_HOURS_SECONDS = 6 * 3600;
 const FIVE_HOURS_SECONDS = 5 * 3600;
 const SEVEN_DAYS_SECONDS = 7 * 86_400;
 const CREDITS_KEY_PATTERN = /credit|g1/i;
+const THIRD_PARTY_KEY_PATTERN = /(?:^|[^a-z0-9])(?:3p|third[-_\s]?party)(?:$|[^a-z0-9])/i;
 const SESSION_KEY_PATTERN = /(?:5h|five[-_\s]?hour|short|session|hourly|hour)/i;
 const WEEKLY_KEY_PATTERN = /(?:weekly|7d|seven[-_\s]?day|seven|week)/i;
 const AGY_TRAILING_EFFORT_PATTERN =
@@ -135,6 +136,7 @@ interface ParsedAgyQuotaEntry {
   key: string;
   kind: QuotaBucketKind;
   family?: ModelFamily;
+  isThirdParty?: boolean;
   bucket?: QuotaBucket;
   remainingAmount?: number;
   resetInSeconds?: number;
@@ -181,6 +183,7 @@ function parseAgyQuotaEntry(
   }
 
   const family = detectModelFamily(key);
+  const isThirdParty = family === undefined && THIRD_PARTY_KEY_PATTERN.test(key);
   let kind: QuotaBucketKind = 'other';
   // Treat as credits only when the key names a credit bucket or when no fractional
   // quota is present (so a 5h/weekly bucket that also carries `remaining_amount` still
@@ -217,6 +220,7 @@ function parseAgyQuotaEntry(
     key,
     kind,
     family,
+    ...(isThirdParty ? { isThirdParty: true } : {}),
     bucket,
     remainingAmount,
     resetInSeconds,
@@ -231,11 +235,15 @@ function scoreQuotaEntry(
   if (activeFamily) {
     if (entry.family === activeFamily) {
       score += 100;
-    } else if (entry.family === undefined) {
+    } else if (entry.isThirdParty && activeFamily !== 'gemini') {
+      score += 75;
+    } else if (entry.family === undefined && !entry.isThirdParty) {
       score += 50;
     }
-  } else if (entry.family === undefined) {
+  } else if (entry.family === undefined && !entry.isThirdParty) {
     score += 20;
+  } else if (entry.family === 'gemini') {
+    score += 10;
   }
   if (entry.bucket !== undefined || entry.remainingAmount !== undefined) {
     score += 5;
@@ -246,8 +254,9 @@ function scoreQuotaEntry(
 /**
  * Pick the best quota entry for the active model family. With `restrictToFamily` (rolling
  * 5h/weekly windows), entries tagged with a different model family are never eligible, so a
- * weekly-only family cannot borrow another family's 5h bucket. Account-wide pools such as
- * credits keep the scored fallback (active family > unscoped > other family).
+ * weekly-only family cannot borrow another family's 5h bucket. Third-party (`3p-*`) pools are
+ * likewise excluded for Gemini while remaining eligible for third-party families (Claude/GPT).
+ * Account-wide pools such as credits keep the scored fallback (active family > unscoped > other).
  */
 function pickBestAgyQuota(
   entries: ParsedAgyQuotaEntry[],
@@ -256,7 +265,11 @@ function pickBestAgyQuota(
 ): ParsedAgyQuotaEntry | undefined {
   const eligible =
     activeFamily && options?.restrictToFamily === true
-      ? entries.filter((entry) => entry.family === undefined || entry.family === activeFamily)
+      ? entries.filter(
+          (entry) =>
+            entry.family === activeFamily ||
+            (entry.family === undefined && !(activeFamily === 'gemini' && entry.isThirdParty)),
+        )
       : entries;
   if (eligible.length === 0) {
     return undefined;

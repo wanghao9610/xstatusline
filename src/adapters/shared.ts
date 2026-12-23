@@ -374,7 +374,11 @@ export function detectModelFamily(text: string | undefined): ModelFamily | undef
   if (/(?:gpt|openai|chatgpt|codex|\bo[134](?:[-_\s.]|$))/.test(lower)) {
     return 'gpt';
   }
-  if (/gemini/.test(lower)) {
+  if (
+    /(?:gemini|(?:^|[^a-z0-9])(?:orchestrator|neon|carbon|hydrogen|helium|argon)(?:$|[^a-z0-9]))/.test(
+      lower,
+    )
+  ) {
     return 'gemini';
   }
   return undefined;

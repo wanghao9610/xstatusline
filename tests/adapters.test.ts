@@ -4037,4 +4037,59 @@ describe('Enrichers (cache, git, transcript)', () => {
       expect(parsed.quotas?.credits).toEqual({ remaining: expected });
     }
   });
+
+  it('selects Gemini quotas instead of 3p-5h/3p-weekly for AGY Orchestrator and Gemini 4 codenames', () => {
+    const now = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const quota = {
+      '3p-5h': { remaining_fraction: 1, reset_in_seconds: 7200 },
+      '3p-weekly': { remaining_fraction: 0.9, reset_in_seconds: 403_200 },
+      'gemini-5h': { remaining_fraction: 0.65, reset_in_seconds: 7200 },
+      'gemini-weekly': { remaining_fraction: 0.78, reset_in_seconds: 403_200 },
+    };
+
+    for (const model of [
+      { id: 'orchestrator-neon', display_name: 'Orchestrator (Neon)' },
+      { id: 'orchestrator-carbon', display_name: 'Orchestrator (Carbon)' },
+      { id: 'PLACEHOLDER_ORCH', display_name: 'Orchestrator' },
+      { id: 'PLACEHOLDER_NEON', display_name: 'Neon (High)' },
+      { id: 'PLACEHOLDER_ARGON', display_name: 'Argon' },
+      { id: 'unknown-future-model', display_name: 'Unknown Model' },
+    ]) {
+      const parsed = parseAgyPayload({ cwd: '/repo', model, quota }, { now });
+      expect(parsed.quotas?.fiveHour?.label).toBe('gemini-5h');
+      expect(parsed.quotas?.fiveHour?.usedPercent).toBe(35);
+      expect(parsed.quotas?.weekly?.label).toBe('gemini-weekly');
+      expect(parsed.quotas?.weekly?.usedPercent).toBe(22);
+    }
+
+    // Weekly-only Gemini Orchestrator never falls back to third-party 3p-5h.
+    const weeklyOnly = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'orchestrator-neon', display_name: 'Orchestrator (Neon)' },
+        quota: {
+          '3p-5h': { remaining_fraction: 0.95, reset_in_seconds: 7200 },
+          'gemini-weekly': { remaining_fraction: 0.7, reset_in_seconds: 403_200 },
+        },
+      },
+      { now },
+    );
+    expect(weeklyOnly.quotas?.fiveHour).toBeUndefined();
+    expect(weeklyOnly.quotas?.weekly?.label).toBe('gemini-weekly');
+
+    // Third-party planner in Orchestrator mode still maps to Claude/3p quotas.
+    const claudeOrchestrator = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'orchestrator-claude-opus', display_name: 'Orchestrator (Claude Opus 5.5)' },
+        quota: {
+          'unnamed-5h': { remaining_fraction: 0.5, reset_in_seconds: 7200 },
+          ...quota,
+        },
+      },
+      { now },
+    );
+    expect(claudeOrchestrator.quotas?.fiveHour?.label).toBe('3p-5h');
+    expect(claudeOrchestrator.quotas?.weekly?.label).toBe('3p-weekly');
+  });
 });
