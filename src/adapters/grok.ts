@@ -20,6 +20,7 @@ import {
   resolveGrokCacheDenominator,
   round2,
   setTokenCacheSemantics,
+  totalIncludesCache,
 } from './shared.js';
 
 export type GrokParseOptions = AdapterParseOptions;
@@ -155,18 +156,10 @@ export function parseGrokPayload(
     asNonNegNumber(currentUsageRaw?.cacheCreationInputTokens);
   const currentTotalTokens =
     asNonNegNumber(currentUsageRaw?.total_tokens) ?? asNonNegNumber(currentUsageRaw?.totalTokens);
-  const turnCacheSum = (turnCachedRead ?? 0) + (turnCachedWrite ?? 0);
-  const turnTotalProvesInclusive =
-    currentTotalTokens !== undefined &&
-    turnInput !== undefined &&
-    turnOutput !== undefined &&
-    turnCacheSum > 0 &&
-    turnInput >= turnCacheSum &&
-    currentTotalTokens === turnInput + turnOutput;
   const turnExplicitInclusive =
     (currentRawInput === undefined && currentPromptInput !== undefined) ||
     (currentStdCachedRead === undefined && currentInclusiveCachedRead !== undefined) ||
-    turnTotalProvesInclusive;
+    totalIncludesCache(currentTotalTokens, turnInput, turnOutput, turnCachedRead, turnCachedWrite);
 
   // Context window: live window prefers explicit `context_tokens`/`used_tokens`, falling back
   // only to single-turn `current_usage` (never cumulative `session_usage` / `session_input_tokens`).
@@ -258,6 +251,15 @@ export function parseGrokPayload(
     asNonNegNumber(cwRaw?.cache_write_input_tokens) ??
     asNonNegNumber(cwRaw?.cache_write_tokens);
   const sessionExplicitInclusive =
+    totalIncludesCache(
+      asNonNegNumber(sessionUsageRaw?.total_tokens) ?? asNonNegNumber(sessionUsageRaw?.totalTokens),
+      sessionUsageInput,
+      asNonNegNumber(sessionUsageRaw?.output_tokens) ??
+        asNonNegNumber(sessionUsageRaw?.outputTokens) ??
+        asNonNegNumber(sessionUsageRaw?.completion_tokens),
+      sessionUsageStdRead ?? sessionUsageInclusiveRead,
+      sessionCachedWrite,
+    ) ||
     (sessionUsageRawInput === undefined && sessionUsagePromptInput !== undefined) ||
     (sessionUsageStdRead === undefined && sessionUsageInclusiveRead !== undefined) ||
     (sessionUsageStdRead === undefined &&
@@ -284,6 +286,10 @@ export function parseGrokPayload(
   let sessionInputIncludesCache: boolean | undefined;
   const turnInputIncludesCache = turnExplicitInclusive;
 
+  const hasAnySessionInput =
+    sessionInputTokens !== undefined ||
+    sessionUsageInput !== undefined ||
+    cwInputTokens !== undefined;
   if (hasSessionCache) {
     const cr = sessionCachedRead ?? 0;
     const cw = sessionCachedWrite ?? 0;
@@ -295,10 +301,10 @@ export function parseGrokPayload(
       cachedWrite: cw,
       explicitInclusive: sessionExplicitInclusive,
     });
-    sessionDenom = denom;
+    sessionDenom = hasAnySessionInput ? denom : undefined;
     sessionInputIncludesCache =
       sessionExplicitInclusive || (tokensInput !== undefined && denom <= tokensInput);
-    if (denom > 0) {
+    if (hasAnySessionInput && denom > 0) {
       promptCache = {
         hitRatio: clamp(cr / denom, 0, 1),
       };
@@ -310,7 +316,7 @@ export function parseGrokPayload(
       ? Math.max(turnInput ?? 0, cr + cw)
       : (turnInput ?? 0) + cr + cw;
     turnDenom = denom;
-    if (denom > 0) {
+    if (turnInput !== undefined && denom > 0) {
       promptCache = {
         hitRatio: clamp(cr / denom, 0, 1),
       };
@@ -321,10 +327,6 @@ export function parseGrokPayload(
     (sessionInputTokens !== undefined && sessionInputTokens > 0) ||
     (sessionUsageInput !== undefined && sessionUsageInput > 0) ||
     (cwInputTokens !== undefined && cwInputTokens > 0);
-  const hasAnySessionInput =
-    sessionInputTokens !== undefined ||
-    sessionUsageInput !== undefined ||
-    cwInputTokens !== undefined;
   const inputCameOnlyFromTurn =
     turnInput !== undefined && (!hasAnySessionInput || (!hasPositiveSessionInput && turnInput > 0));
   const totalInputForTotal =

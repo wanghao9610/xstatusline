@@ -195,20 +195,20 @@ export function parsePiPayload(
       : {}),
   });
 
-  // Prompt cache telemetry
-  let cacheHitRatio: number | undefined;
-  if (promptCacheRaw) {
+  // The extension's hit_ratio describes only the last call. Session widgets
+  // need the ratio of cumulative counts, including uncached and write tokens.
+  let cacheHitRatio =
+    totalInput !== undefined && totalCacheRead !== undefined
+      ? computeAdditiveCacheHitRatio(totalInput, totalCacheRead, totalCacheWrite)
+      : undefined;
+  if (cacheHitRatio === undefined && promptCacheRaw) {
     const rawHit = asNonNegNumber(promptCacheRaw.hit_ratio);
     if (rawHit !== undefined) {
       cacheHitRatio = clamp(rawHit > 1 ? rawHit / 100 : rawHit, 0, 1);
     }
   }
   if (cacheHitRatio === undefined) {
-    cacheHitRatio =
-      computeAdditiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite) ??
-      (hasSessionCache
-        ? computeAdditiveCacheHitRatio(totalInput, totalCacheRead, totalCacheWrite)
-        : undefined);
+    cacheHitRatio = computeAdditiveCacheHitRatio(turnInput, turnCachedRead, turnCachedWrite);
   }
 
   let promptCache: PromptCacheInfo | undefined;
@@ -278,7 +278,7 @@ export function parsePiPayload(
       ...(nativeTotalSpeed !== undefined ? { totalTokPerSec: round1(nativeTotalSpeed) } : {}),
       source: 'api-duration',
     };
-  } else if (apiDurationMs !== undefined && apiDurationMs > 0) {
+  } else if (!speedRaw && apiDurationMs !== undefined && apiDurationMs > 0) {
     const apiSec = apiDurationMs / 1000;
     const outRate =
       tokensOutput !== undefined && tokensOutput > 0 ? round1(tokensOutput / apiSec) : undefined;

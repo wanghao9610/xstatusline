@@ -244,6 +244,8 @@ describe('Codex subagent thread tokens', () => {
       cachedRead: 900_000,
     });
 
+    expect(enriched.promptCache?.hitRatio).toBe(0.9);
+    expect(getTokenCacheSemantics(enriched.tokens)?.sessionCacheTotalInput).toBe(1_000_000);
     // Warm cache yields the same totals.
     const again = await enrichCodexSubagentTokens(parseCodex(PARENT), opts);
     expect(again.tokens).toMatchObject({ input: 1_182_159, output: 5_624, total: 1_187_783 });

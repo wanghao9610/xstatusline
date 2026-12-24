@@ -739,6 +739,28 @@ describe('Widgets V2 Enhancements & 16 New Widgets', () => {
     expect(conflictSeg?.fg).toBe('danger');
   });
 
+  it('keeps missing turn data distinct from a measured zero and preserves small hits', async () => {
+    const turn = { id: 'turn', type: 'cache-rate', scope: 'turn', rawValue: true } as const;
+    const sessionOnly = makeCtx({
+      tokens: { input: 10000, cachedRead: 9000 },
+      promptCache: { hitRatio: 0.9 },
+    });
+    expect((await evalOne(turn, sessionOnly))?.text).toBe('—');
+    expect(await evalOne({ ...turn, hideWhenZero: true }, sessionOnly)).toBeNull();
+    const cold = makeCtx({
+      tokens: { turnInput: 1000, turnCachedRead: 0 },
+      promptCache: { hitRatio: 0.9 },
+    });
+    expect((await evalOne(turn, cold))?.text).toBe('0%');
+    const small = makeCtx({ tokens: { turnInput: 999, turnCachedRead: 1 } });
+    expect((await evalOne({ ...turn, hideWhenZero: true }, small))?.text).toBe('<1%');
+    const missingInput = makeCtx({
+      tokens: { turnCachedRead: 500 },
+      promptCache: { hitRatio: 0.9 },
+    });
+    expect((await evalOne(turn, missingInput))?.text).toBe('—');
+  });
+
   it('renders token-speed, cache-rate, and cache-timer widgets', async () => {
     const ctx = makeCtx({
       tokens: {
@@ -3810,7 +3832,7 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
           makeCtx(claudeOmittedTurnIn),
         )
       )?.text,
-    ).toBe('💾 R:60k (87%)');
+    ).toBe('💾 R:60k');
     expect(
       (
         await evalOne(
@@ -3818,7 +3840,7 @@ describe('Phase 2b: Final Widgets (75 total) & quota-timer forecast/ETA', () => 
           makeCtx(claudeOmittedTurnIn),
         )
       )?.text,
-    ).toBe('💾 R:60k (87%)');
+    ).toBe('💾 R:60k');
 
     // 8. Claude ttl: 0 must NOT render a bogus warm '0s' timer
     const claudeZeroTtl = parsePayload(

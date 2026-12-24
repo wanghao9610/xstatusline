@@ -236,6 +236,21 @@ describe('Pi extension runtime', () => {
     });
   });
 
+  it('replaces the previous stream speed on short and unmeasurable assistant calls', async () => {
+    const pi = await startHost();
+    for (const [ms, tokens, expected] of [
+      [1000, 100, 100],
+      [50, 10, 200],
+      [0, 1, undefined],
+    ] as const) {
+      await pi.emit('turn_start');
+      await pi.emit('message_start', { message: { role: 'assistant' } });
+      clock += ms;
+      await pi.emit('message_end', assistantMessage(100, 0, 0, tokens));
+      expect((await pi.snapshot()).speed?.output_tok_per_sec).toBe(expected);
+    }
+  });
+
   it('counts user turns and times the whole run across tool calls and retries', async () => {
     const pi = await startHost();
     pi.host.idle = false;

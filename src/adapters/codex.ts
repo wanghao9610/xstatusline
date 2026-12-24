@@ -242,10 +242,7 @@ function parseCodexUsageBucket(raw: Record<string, unknown> | undefined): Parsed
     extractAnthropicCacheCreationTokens(raw) ??
     asNonNegNumber(raw.cache_write_tokens);
   const cacheSum = (cachedRead ?? 0) + (cachedWrite ?? 0);
-  const derivedTotalInput =
-    otherInput !== undefined || cachedRead !== undefined || cachedWrite !== undefined
-      ? (otherInput ?? 0) + cacheSum
-      : undefined;
+  const derivedTotalInput = otherInput !== undefined ? otherInput + cacheSum : undefined;
   const explicitLooksNonInclusive =
     otherInput !== undefined && explicitTotalInput !== undefined && explicitTotalInput < cacheSum;
   const input =

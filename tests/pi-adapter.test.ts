@@ -193,8 +193,8 @@ describe('Pi Adapter & Detection', () => {
       turnInputIncludesCache: false,
       totalsScope: 'session',
     });
-    // Additive turn cache hit ratio: 36000 / (8000 + 36000 + 4000) = 0.75
-    expect(parsed.promptCache?.hitRatio).toBeCloseTo(0.75, 4);
+    // Session hit rate differs from the most recent call (75%).
+    expect(parsed.promptCache?.hitRatio).toBeCloseTo(210000 / 320000, 4);
     expect(parsed.promptCache?.warm).toBe(true);
     expect(parsed.promptCache?.ttlSeconds).toBe(300);
     expect(parsed.promptCache?.misses).toBe(1);

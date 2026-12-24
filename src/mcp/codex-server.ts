@@ -70,6 +70,7 @@ interface ThreadSpeedSample {
   lastBurstTs?: number;
   outputTokens: number;
   inputTokens: number;
+  resetOnBurst?: boolean;
   wasActive?: boolean;
   endedActiveAtMs?: number;
   emaOutput?: number;
@@ -84,7 +85,7 @@ function round2(value: number): number {
 /**
  * Lightweight per-`thread.id` in-memory EMA token throughput tracker for the stateful
  * Codex MCP server. Computes `speed` (`source: 'mcp-delta'`) whenever `output_tokens`
- * increases over `500ms <= Δt <= 300_000ms`.
+ * increases over `500ms <= Δt <= 300_000ms`, or a shorter turn ends.
  *
  * Tracks `thread.agent.state` so mid-turn `dOut === 0` polls while the model is actively
  * thinking/working/running tools never drag `ts` forward before a batch `token_count`
@@ -170,12 +171,17 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
           now - prev.endedActiveAtMs <= CODEX_ENDED_ACTIVE_GRACE_MS
         ) {
           const endedDur = prev.endedActiveAtMs - prev.ts;
-          if (endedDur >= minDeltaMs) {
+          if (endedDur > 0) {
             dt = endedDur;
           }
         }
 
-        if (dt >= minDeltaMs && dt <= maxDeltaMs) {
+        // A completed burst cannot accumulate more active time. Waiting for the next
+        // idle poll would dilute its rate with arbitrary idle time.
+        const finished =
+          IDLE_AGENT_STATES.has(agentState) &&
+          (prev.wasActive || prev.endedActiveAtMs !== undefined);
+        if (dt > 0 && (dt >= minDeltaMs || finished) && dt <= maxDeltaMs) {
           const sec = dt / 1000;
           const instOut = dOut / sec;
           const instIn = dIn / sec;
@@ -192,6 +198,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
               ...(hasFreshEma
                 ? {
                     lastBurstTs: prev.lastBurstTs,
+                    resetOnBurst: prev.resetOnBurst,
                     emaOutput: prev.emaOutput,
                     emaInput: prev.emaInput,
                     emaTotal: prev.emaTotal,
@@ -201,14 +208,13 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
             return priorEma;
           }
 
-          const emaOutput =
-            prev.emaOutput === undefined ? instOut : alpha * instOut + (1 - alpha) * prev.emaOutput;
-          const emaInput =
-            prev.emaInput === undefined ? instIn : alpha * instIn + (1 - alpha) * prev.emaInput;
-          const emaTotal =
-            prev.emaTotal === undefined
-              ? instTotal
-              : alpha * instTotal + (1 - alpha) * prev.emaTotal;
+          const smooth = (sample: number, prior?: number) =>
+            hasFreshEma && !prev.resetOnBurst && prior !== undefined
+              ? alpha * sample + (1 - alpha) * prior
+              : sample;
+          const emaOutput = smooth(instOut, prev.emaOutput);
+          const emaInput = smooth(instIn, prev.emaInput);
+          const emaTotal = smooth(instTotal, prev.emaTotal);
 
           setThreadSample(threadId, {
             ts: now,
@@ -243,6 +249,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
       const freshEmaFields = hasFreshEma
         ? {
             lastBurstTs: prev.lastBurstTs,
+            resetOnBurst: prev.resetOnBurst,
             emaOutput: prev.emaOutput,
             emaInput: prev.emaInput,
             emaTotal: prev.emaTotal,
@@ -260,6 +267,8 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
           inputTokens: prev.wasActive ? prev.inputTokens : inputTokens,
           wasActive: true,
           ...freshEmaFields,
+          // Keep displaying the last speed until this turn produces its first sample.
+          resetOnBurst: !prev.wasActive || prev.resetOnBurst,
         });
         return priorEma;
       }

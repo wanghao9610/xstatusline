@@ -25,6 +25,7 @@ import {
   parseContextWindowOverride,
   resolveColorLevel,
   setTokenCacheSemantics,
+  totalIncludesCache,
   type ModelFamily,
 } from './shared.js';
 
@@ -406,7 +407,14 @@ export function parseAgyPayload(
     asNonNegNumber(currentUsageRaw?.cache_write_tokens);
   const turnInputIncludesCache =
     (additiveTurnInput === undefined && inclusiveTurnInput !== undefined) ||
-    (additiveTurnCachedRead === undefined && inclusiveTurnCachedRead !== undefined);
+    (additiveTurnCachedRead === undefined && inclusiveTurnCachedRead !== undefined) ||
+    totalIncludesCache(
+      asNonNegNumber(currentUsageRaw?.total_tokens) ?? asNonNegNumber(currentUsageRaw?.totalTokens),
+      turnInput,
+      turnOutput,
+      turnCachedRead,
+      turnCachedWrite,
+    );
 
   let derivedTurnUsedTokens: number | undefined;
   if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {

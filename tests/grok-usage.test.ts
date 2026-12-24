@@ -720,6 +720,82 @@ describe('Grok session clock enricher (enrichGrokSessionClock)', () => {
 });
 
 describe('Grok session speed delta enricher (enrichGrokSpeed)', () => {
+  it('excludes only paired, overlapping ACP tool waits from the Grok wall clock', async () => {
+    const cacheDir = createTempDir('xsl-grok-tools-');
+    const transcript_path = path.join(cacheDir, 'updates.jsonl');
+    const config = createDefaultConfig();
+    config.overrides.grok = { lines: [[{ id: 's', type: 'token-speed' }]] };
+    const poll = (ms: number, output: number) =>
+      runPipeline(
+        {
+          session_id: 'tools',
+          trigger: 'state',
+          cwd: cacheDir,
+          transcript_path,
+          turn: ms === 0 ? { started_at_ms: NOW } : {},
+          context_window: { session_input_tokens: 100, session_output_tokens: output },
+        },
+        { config, harness: 'grok', cacheDir, now: NOW + ms },
+      );
+    fs.writeFileSync(transcript_path, '');
+    await poll(0, 0);
+    const tool = (ms: number, toolCallId: string, status: string) =>
+      JSON.stringify({
+        timestamp: new Date(NOW + ms).toISOString(),
+        method: 'session/update',
+        params: {
+          update: {
+            toolCallId,
+            status,
+            sessionUpdate: status === 'in_progress' ? 'tool_call' : 'tool_call_update',
+          },
+        },
+      });
+    fs.writeFileSync(
+      transcript_path,
+      [
+        tool(100, 'unmatched', 'in_progress'),
+        tool(1000, 'a', 'in_progress'),
+        tool(3000, 'b', 'in_progress'),
+        tool(7000, 'a', 'completed'),
+        tool(9000, 'b', 'failed'),
+        '',
+      ].join('\n'),
+    );
+    expect((await poll(10000, 200)).status.speed?.outputTokPerSec).toBe(100);
+  });
+
+  it('uses the full API delta through tool waits, isolates turns and finalizes short flushes', () => {
+    const cacheDir = createTempDir('xsl-grok-timing-');
+    const poll = (id: string, t: number, out: number, start?: number, api?: number) => {
+      const now = NOW + t;
+      const status = makeGrokStatus(
+        {
+          session_id: id,
+          turn: start === undefined ? {} : { started_at_ms: NOW + start },
+          cost: { total_api_duration_ms: api },
+          context_window: { session_input_tokens: out * 2, session_output_tokens: out },
+        },
+        now,
+      );
+      return enrichGrokSpeed(status, { cacheDir, now }).speed?.outputTokPerSec;
+    };
+    poll('short', 0, 0, 0);
+    expect(poll('short', 300, 60)).toBe(200);
+    expect(poll('short', 3000, 60)).toBe(200);
+    poll('short', 4000, 60, 4000);
+    poll('short', 4300, 60);
+    expect(poll('short', 5000, 90)).toBe(100);
+    poll('turns', 0, 0, 0);
+    expect(poll('turns', 1000, 100)).toBe(100);
+    poll('turns', 10000, 100, 10000);
+    expect(poll('turns', 11000, 120)).toBe(20);
+    // Resumed session with a delayed ledger flush after 2s of API time and 8s waiting.
+    poll('api', 0, 20000, 0, 0);
+    poll('api', 2000, 20000, 0, 2000);
+    expect(poll('api', 10000, 20200, undefined, 2000)).toBe(100);
+  });
+
   it('computes non-zero tok/s across two updates without total_api_duration_ms and preserves speed when idle', () => {
     const cacheDir = createTempDir('xsl-grok-speed-');
 

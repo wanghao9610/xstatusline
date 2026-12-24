@@ -1830,7 +1830,7 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     }
   });
 
-  it('computes consistent end-to-end cache metrics across Claude, AGY, Grok, and Codex in runPipeline', async () => {
+  it('computes consistent end-to-end cache metrics across Claude, AGY, Grok, Pi, and Codex in runPipeline', async () => {
     const tmpRoot = createTempDir('xsl-pipe-cache-audit-');
     const now = Date.parse('2026-12-05T04:05:00.000Z');
     const anchorIso = new Date(now - 120_000).toISOString(); // 2m ago -> 3m left on 5m TTL
@@ -1910,6 +1910,24 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     expect(claudeRes.plain).toContain('💾 R:120k (75%)');
     expect(claudeRes.plain).toContain('💾 R:20k (50%)');
 
+    // A complete session of token counts can differ from the host-reported ratio.
+    const nativeAndTranscript = await runPipeline(
+      {
+        cwd: tmpRoot,
+        transcript_path: claudeTranscript,
+        prompt_cache: { hit_ratio: 0.94, warm: true },
+        context_window: {
+          current_usage: {
+            input_tokens: 10000,
+            cache_read_input_tokens: 20000,
+            cache_creation_input_tokens: 10000,
+          },
+        },
+      },
+      { harness: 'claude', config: cacheCfg, cacheDir: tmpRoot, terminalWidth: 140, now },
+    );
+    expect(nativeAndTranscript.plain).toMatch(/75%.*50%.*R:120k \(75%\)/);
+
     // 2. AGY with transcript: gets session hitRatio & volumes WITHOUT fabricating a Claude 5m TTL
     const agyTranscript = path.join(tmpRoot, 'agy.jsonl');
     fs.writeFileSync(
@@ -1980,6 +1998,77 @@ describe('Phase 2b Pipeline Wiring: Strict Lazy Gating, Config Error Badge & --h
     // 134000 / 225400 = 59.4% -> 59%
     expect(codexRes.plain).toContain('🔥 59%');
     expect(codexRes.plain).toContain('💾 R:134k (59%)');
+
+    // Pi reports a last-call hit_ratio alongside additive session totals.
+    const piRes = await runPipeline(
+      {
+        context_window: {
+          total_input_tokens: 30000,
+          total_cache_read_tokens: 60000,
+          total_cache_write_tokens: 10000,
+          current_usage: {
+            input_tokens: 1000,
+            cache_read_input_tokens: 7000,
+            cache_write_input_tokens: 2000,
+          },
+        },
+        prompt_cache: { hit_ratio: 0.7 },
+      },
+      { harness: 'pi', config: cacheCfg, skipEnrichers: true, terminalWidth: 140, now },
+    );
+    expect(piRes.plain).toMatch(/60%.*70%.*R:60k/);
+    expect(piRes.plain).toContain('R:60k (60%)');
+    expect(piRes.plain).toContain('R:7k (70%)');
+
+    // The usage total proves input already includes cached tokens.
+    const usage = {
+      input_tokens: 10000,
+      output_tokens: 500,
+      total_tokens: 10500,
+      cache_read_input_tokens: 6000,
+      cache_write_input_tokens: 1000,
+    };
+    for (const harness of ['agy', 'grok'] as const) {
+      const inclusive = await runPipeline(
+        {
+          context_window: {
+            current_usage: usage,
+            ...(harness === 'grok' ? { session_usage: usage } : {}),
+          },
+        },
+        { harness, config: cacheCfg, skipEnrichers: true, terminalWidth: 140, now },
+      );
+      expect(inclusive.plain).toMatch(/60%.*R:6k \(60%\)/);
+      expect(inclusive.plain).not.toContain('35%');
+    }
+
+    const claudeAlias = await runPipeline(
+      {
+        context_window: {
+          current_usage: {
+            input_tokens: 200,
+            cache_read_input_tokens: 600,
+            cache_write_input_tokens: 200,
+          },
+        },
+      },
+      { harness: 'claude', config: cacheCfg, skipEnrichers: true, terminalWidth: 140, now },
+    );
+    expect(claudeAlias.plain).toContain('R:600 (60%)');
+
+    const readOnly = { cache_read_input_tokens: 600 };
+    for (const harness of ['codex', 'grok', 'agy', 'claude', 'pi'] as const) {
+      const incomplete = await runPipeline(
+        {
+          thread: { usage: { total: readOnly, last: readOnly } },
+          context_window: { session_usage: readOnly, current_usage: readOnly },
+        },
+        { harness, config: cacheCfg, skipEnrichers: true, terminalWidth: 140, now },
+      );
+      expect(incomplete.status.promptCache?.hitRatio, harness).toBeUndefined();
+      expect(incomplete.plain, harness).toContain('—');
+      expect(incomplete.plain, harness).not.toContain('100%');
+    }
 
     // 4. Shared multi-harness config WITH `cache-timer` must NEVER fabricate a Claude 5m TTL
     //    or un-hide `cache-timer` on AGY or Grok transcripts

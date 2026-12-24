@@ -19,6 +19,7 @@ import {
   enrichCodexRolloutCompactions,
   enrichCodexSubagentTokens,
 } from '../enrichers/codex-subagents.js';
+import { readCodexSpeed } from '../enrichers/codex-speed.js';
 import { enrichGit, resolveWorkspaceCwd } from '../enrichers/git.js';
 import {
   enrichGrokSessionClock,
@@ -528,6 +529,7 @@ export async function runPipeline(
     }
 
     const statusBeforeEnrich = status;
+    const grokTools: [number, number][] = [];
     const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
       await Promise.allSettled([
         needVcs
@@ -553,6 +555,9 @@ export async function runPipeline(
           needTurns,
           needCompactions,
           needSpeed,
+          ...(needSpeed && status.harness.id === 'grok' && !status.speed
+            ? { onToolInterval: (start: number, end: number) => grokTools.push([start, end]) }
+            : {}),
           ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
           needSessionCache,
           needSessionCacheVolumes,
@@ -606,6 +611,24 @@ export async function runPipeline(
         ...(trVal.speed ? { speed: trVal.speed } : {}),
         contextWindow: trVal.contextWindow,
       };
+    }
+
+    // Match the parent thread's own counters before adding any descendant usage.
+    if (
+      status.harness.id === 'codex' &&
+      activeWidgets.has('token-speed') &&
+      status.session.id &&
+      status.tokens?.output &&
+      (!status.speed || status.speed.source === 'mcp-delta')
+    ) {
+      const speed = await readCodexSpeed(
+        status.session.id,
+        status.tokens.output,
+        now,
+        options?.env,
+        speedWindowSeconds,
+      );
+      if (speed) status = { ...status, speed };
     }
 
     if (needSessionTokens && status.harness.id === 'codex') {
@@ -675,8 +698,21 @@ export async function runPipeline(
       });
     }
 
-    if (status.harness.id === 'grok' && !status.speed && activeWidgets.has('token-speed')) {
-      status = enrichGrokSpeed(status, { now, cacheDir: effectiveCacheDir });
+    if (
+      status.harness.id === 'grok' &&
+      !statusBeforeEnrich.speed &&
+      activeWidgets.has('token-speed')
+    ) {
+      // Only the host supplies cumulative API time. A transcript-derived duration
+      // may cover just the tail and cannot be differenced against the session ledger.
+      const measured = enrichGrokSpeed(statusBeforeEnrich, {
+        now,
+        cacheDir: effectiveCacheDir,
+        toolIntervals: grokTools,
+      });
+      if (measured.speed && (!status.speed || grokTools.length > 0)) {
+        status = { ...status, speed: measured.speed };
+      }
     }
 
     if (

@@ -84,6 +84,7 @@ export interface GrokUsageEnrichOptions {
 }
 
 export interface GrokSpeedEnrichOptions {
+  toolIntervals?: readonly [number, number][];
   cacheDir?: string;
   now?: number;
   alpha?: number;
@@ -1068,11 +1069,7 @@ export function enrichGrokSpeed(
                 : isSameTurn && prev.activePromptId
                   ? { activePromptId: prev.activePromptId }
                   : {}),
-              ...(apiDurationMs !== undefined
-                ? { apiDurationMs }
-                : prev.apiDurationMs !== undefined
-                  ? { apiDurationMs: prev.apiDurationMs }
-                  : {}),
+              apiDurationMs: prev.apiDurationMs ?? apiDurationMs,
             },
             GROK_SPEED_CACHE_TTL_MS,
             cacheOpts,
@@ -1088,11 +1085,7 @@ export function enrichGrokSpeed(
               inputTokens: prev.inputTokens,
               endedTurnStartedAtMs: prev.activeTurnStartedAtMs,
               endedTurnAtMs: now,
-              ...(apiDurationMs !== undefined
-                ? { apiDurationMs }
-                : prev.apiDurationMs !== undefined
-                  ? { apiDurationMs: prev.apiDurationMs }
-                  : {}),
+              apiDurationMs: prev.apiDurationMs ?? apiDurationMs,
             },
             GROK_SPEED_CACHE_TTL_MS,
             cacheOpts,
@@ -1198,7 +1191,7 @@ export function enrichGrokSpeed(
       let wallDt: number;
       if (usedEndedTurn && !hadTokenChangeInThisTurn && prev.endedTurnAtMs !== undefined) {
         const endedTurnDur = prev.endedTurnAtMs - turnStart!;
-        wallDt = endedTurnDur >= minDeltaMs ? endedTurnDur : now - turnStart!;
+        wallDt = endedTurnDur > 0 ? endedTurnDur : now - turnStart!;
       } else {
         const effectiveStartTs =
           turnStart !== undefined && !hadTokenChangeInThisTurn ? turnStart : prev.ts;
@@ -1219,10 +1212,22 @@ export function enrichGrokSpeed(
         }
       }
 
-      const dt = apiDt !== undefined && apiDt >= minDeltaMs ? apiDt : wallDt;
+      // Clip to this batch and merge overlap before subtracting tool time.
+      // Never subtract from API time, which already excludes tool execution.
+      if (options?.toolIntervals?.length && turnStart !== undefined) {
+        const end = usedEndedTurn ? prev.endedTurnAtMs! : now;
+        let cursor = end - wallDt;
+        for (const [start, stop] of [...options.toolIntervals].sort((a, b) => a[0] - b[0])) {
+          const until = Math.min(stop, end);
+          wallDt -= Math.max(0, until - Math.max(cursor, start));
+          cursor = Math.max(cursor, until);
+        }
+      }
+      const finished = !isTurnActive && turnStart !== undefined;
+      const dt = apiDt !== undefined && (apiDt >= minDeltaMs || finished) ? apiDt : wallDt;
       const effectiveMaxDeltaMs = turnStart !== undefined ? maxTurnDeltaMs : maxDeltaMs;
 
-      if (dt >= minDeltaMs && dt <= effectiveMaxDeltaMs) {
+      if (dt > 0 && (dt >= minDeltaMs || finished) && dt <= effectiveMaxDeltaMs) {
         const sec = dt / 1_000;
         const instOut = dOut / sec;
         const instIn = dIn / sec;
@@ -1270,7 +1275,10 @@ export function enrichGrokSpeed(
         }
 
         const hasMeasuredPrev =
-          isPlausibleOutputTokPerSec(prev.lastOutputTokPerSec) && prev.isEstimate !== true;
+          isLastFresh &&
+          prev.isEstimate !== true &&
+          (turnStart === undefined ||
+            (prev.lastBurstTs !== undefined && prev.lastBurstTs >= turnStart));
         const emaOut = hasMeasuredPrev
           ? alpha * instOut + (1 - alpha) * prev.lastOutputTokPerSec!
           : instOut;
@@ -1372,12 +1380,9 @@ export function enrichGrokSpeed(
       : {};
     const preservedTokenChangeField =
       prevLastTokenChangeTs !== undefined ? { lastTokenChangeTs: prevLastTokenChangeTs } : {};
-    const nextApiDurationField =
-      apiDurationMs !== undefined
-        ? { apiDurationMs }
-        : prev.apiDurationMs !== undefined
-          ? { apiDurationMs: prev.apiDurationMs }
-          : {};
+    // API time can arrive before the usage ledger. Keep its baseline aligned with
+    // the last output counter until the corresponding batch is available.
+    const nextApiDurationField = { apiDurationMs: prev.apiDurationMs ?? apiDurationMs };
 
     // 2. Turn in flight (`dOut === 0`): anchor `ts` to the turn's start (for a new turn) or
     // keep `prev.ts` frozen (for mid-turn ticks on the same turn) so batch-flushed output

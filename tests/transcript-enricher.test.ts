@@ -445,7 +445,7 @@ describe('Transcript Enricher Phase 2', () => {
         source: 'transcript',
       });
 
-      // Overrides native full-session Claude speed when speedWindowSeconds > 0, preserves native when 0
+      // Inferred event gaps must not override measured Claude API timing.
       const nativeSpeedCtx = claudeAdapter.parse({
         cwd: dir,
         transcript_path: transcriptPath,
@@ -478,15 +478,28 @@ describe('Transcript Enricher Phase 2', () => {
         speedWindowSeconds: 60,
         now,
       });
-      expect(nativeWindowed.speed).toEqual({
-        outputTokPerSec: 50,
-        inputTokPerSec: 500,
-        totalTokPerSec: 550,
-        source: 'transcript',
+      expect(nativeWindowed.speed).toEqual(nativeSpeedCtx.speed);
+      writeJsonl(transcriptPath, [
+        {
+          type: 'assistant',
+          timestamp: new Date(now - 1000).toISOString(),
+          duration_ms: 2000,
+          message: {
+            id: 'timed',
+            role: 'assistant',
+            usage: { input_tokens: 400, output_tokens: 100 },
+          },
+        },
+      ]);
+      const measured = await enrichTranscript(nativeSpeedCtx, {
+        needSpeed: true,
+        speedWindowSeconds: 60,
+        now,
       });
+      expect(measured.speed).toMatchObject({ source: 'transcript', outputTokPerSec: 50 });
     });
 
-    it('falls back to full-session speed when no windowed duration >= 500ms and clamps window bounds to 1..3600s', async () => {
+    it('uses short measured AGY samples and clamps window bounds to 1..3600s', async () => {
       const dir = createTempDir('xsl-transcript-speed-fallback-');
       const transcriptPath = path.join(dir, 'session.jsonl');
 
@@ -509,7 +522,7 @@ describe('Transcript Enricher Phase 2', () => {
           input_tokens: 2_000,
           output_tokens: 400,
         },
-        // 10s before `now`: duration only 200ms (< 500ms minimum)
+        // 10s before `now`: explicit duration of 200ms
         { type: 'USER_INPUT', created_at: '2026-12-02T01:29:50.000Z' },
         {
           type: 'PLANNER_RESPONSE',
@@ -527,14 +540,13 @@ describe('Transcript Enricher Phase 2', () => {
         model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
       });
 
-      // 60s window has only 200ms (< 500ms) -> falls back to full-session speed:
-      // total out = 2420 over 6.2s = 390.32 tok/s
+      // The measured 200ms window covers 20 output tokens.
       const fallback = await enrichTranscript(agyCtx, {
         needSpeed: true,
         speedWindowSeconds: 60,
         now,
       });
-      expect(fallback.speed?.outputTokPerSec).toBe(390.32);
+      expect(fallback.speed?.outputTokPerSec).toBe(100);
       expect(fallback.speed?.source).toBe('transcript');
 
       // Window > 3600 (e.g. 9999) clamps to 3600s -> includes 45m + 10s samples (420 out / 4.2s = 100 tok/s),
@@ -550,6 +562,31 @@ describe('Transcript Enricher Phase 2', () => {
         totalTokPerSec: 600,
         source: 'transcript',
       });
+    });
+
+    it('never substitutes AGY user idle time for a missing planner end', async () => {
+      const dir = createTempDir('xsl-agy-timing-');
+      for (const [type, ms, expected] of [
+        ['USER_INPUT', 100000, undefined],
+        ['GENERIC', 300, 200],
+      ] as const) {
+        const transcript_path = path.join(dir, type + '.jsonl');
+        writeJsonl(transcript_path, [
+          { type: 'USER_INPUT', step_index: 0, created_at: new Date(100000).toISOString() },
+          {
+            type: 'PLANNER_RESPONSE',
+            step_index: 1,
+            input_tokens: 20,
+            output_tokens: 60,
+            created_at: new Date(100000).toISOString(),
+          },
+          { type, step_index: 2, created_at: new Date(100000 + ms).toISOString() },
+        ]);
+        const result = await enrichTranscript(parseAgyPayload({ cwd: dir, transcript_path }), {
+          needSpeed: true,
+        });
+        expect(result.speed?.outputTokPerSec).toBe(expected);
+      }
     });
 
     it('measures AGY step_index PLANNER_RESPONSE forward to next tool step and excludes USER_INPUT idle gaps', async () => {
@@ -1286,10 +1323,8 @@ describe('Transcript Enricher Phase 2', () => {
         needSessionCacheVolumes: true,
         maxTailBytes: 1024,
       });
-      // Tail hitRatio is computed consistently from tail records (~85%),
-      // while cachedRead stays at turn fallback (45k) because tailOffset > 0
-      expect(truncated.promptCache?.hitRatio).toBeGreaterThan(0.8);
-      expect(truncated.promptCache?.hitRatio).toBeLessThan(0.9);
+      // A partial tail cannot represent a session. Keep the same live fallback as cache-io.
+      expect(truncated.promptCache?.hitRatio).toBeCloseTo(0.9);
       expect(truncated.tokens?.cachedRead).toBe(45_000);
     });
 

@@ -10,6 +10,7 @@ import {
   getContextWindowMeta,
   getTokenCacheSemantics,
   setTokenCacheSemantics,
+  totalIncludesCache,
 } from '../adapters/shared.js';
 import { expandHome } from '../config/defaults.js';
 import type {
@@ -35,9 +36,11 @@ export interface TranscriptEnrichOptions {
   needCompactions?: boolean;
   /** Force reading transcript for speed/API duration even when duration/tokens exist. */
   needSpeed?: boolean;
+  /** Matched ACP tool intervals from the same tail scan used for usage. */
+  onToolInterval?: (start: number, end: number) => void;
   /** Rolling throughput window in seconds (`0..3600`; `0` or omitted = full session). */
   speedWindowSeconds?: number;
-  /** Force reading transcript for session-level cache hit ratio (Claude without native prompt_cache & AGY). */
+  /** Request full-session token counts for Claude and AGY cache widgets. */
   needSessionCache?: boolean;
   /** Force reading transcript for session-level cache read/write token volumes (e.g. `cache-io` session scope, `tokens-cached`). */
   needSessionCacheVolumes?: boolean;
@@ -505,20 +508,17 @@ function extractUsage(record: Record<string, unknown>): ExtractedUsage | undefin
     return undefined;
   }
 
-  const cacheSum = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
-  const totalProvesInclusive =
-    explicitTotalTokens !== undefined &&
-    inputTokens !== undefined &&
-    outputTokens !== undefined &&
-    cacheSum > 0 &&
-    inputTokens >= cacheSum &&
-    explicitTotalTokens === inputTokens + outputTokens;
-
   const inclusive =
     fromAcpMetaInclusive ||
     (anthropicOrRawInput === undefined && inclusivePromptInput !== undefined) ||
     (additiveCacheRead === undefined && inclusiveCacheRead !== undefined) ||
-    totalProvesInclusive;
+    totalIncludesCache(
+      explicitTotalTokens,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+    );
 
   const msgId =
     (typeof message?.id === 'string' && message.id) ||
@@ -2086,6 +2086,7 @@ async function scanSubagentUsage(
 }
 
 interface SpeedSample {
+  measured?: boolean;
   ts: number;
   deltaIn: number;
   deltaOut: number;
@@ -2345,8 +2346,7 @@ function needsTranscriptEnrichment(
   const wantSessionCache =
     wantSessionCacheVolumes ||
     (Boolean(options?.needSessionCache) &&
-      (status.harness.id === 'agy' ||
-        (status.harness.id === 'claude' && !hasNativePromptCacheHitRatio(status))));
+      (status.harness.id === 'agy' || status.harness.id === 'claude'));
   const wantCacheAnchor =
     Boolean(options?.needCacheAnchor) &&
     status.promptCache?.expiresAt === undefined &&
@@ -2482,6 +2482,9 @@ export async function enrichTranscript(
     const tailTitles: ExtractedSessionTitles = {};
 
     let activeDurationMs = 0;
+    const isAgy = status.harness.id === 'agy';
+    const minSampleMs = isAgy ? 100 : MIN_SPEED_DURATION_MS;
+    let sawPlannerStart = false;
     let measuredInputTokens = 0;
     let measuredOutputTokens = 0;
     let pendingZeroDtStep: {
@@ -2491,6 +2494,7 @@ export async function enrichTranscript(
       dedupKey?: string;
     } | null = null;
     const speedSamples: SpeedSample[] = [];
+    const toolStarts = options?.onToolInterval ? new Map<string, number>() : undefined;
 
     const seenKeys = new Map<string, ExtractedUsage>();
     const mainCacheSeenKeys = new Map<string, ExtractedUsage>();
@@ -2512,6 +2516,24 @@ export async function enrichTranscript(
 
       const ts = extractTimestampMs(parsed);
       const isSidechain = isSidechainRecord(parsed);
+      if (toolStarts && !isSidechain && ts !== undefined) {
+        const update = isRecord(parsed.params) ? parsed.params.update : parsed.update;
+        if (
+          isRecord(update) &&
+          typeof update.toolCallId === 'string' &&
+          update.toolCallId &&
+          (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+        ) {
+          const id = update.toolCallId;
+          if (update.status === 'completed' || update.status === 'failed') {
+            const start = toolStarts.get(id);
+            if (start !== undefined && start < ts) options?.onToolInterval?.(start, ts);
+            toolStarts.delete(id);
+          } else if (update.status === 'in_progress' && !toolStarts.has(id)) {
+            toolStarts.set(id, ts);
+          }
+        }
+      }
       const isApiError = isApiErrorRecord(parsed);
       const rawType = (asString(parsed.type) ?? '').toUpperCase();
       const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
@@ -2669,6 +2691,7 @@ export async function enrichTranscript(
       const isAgyStepStartRecord =
         rawType === 'PLANNER_RESPONSE' && typeof parsed.step_index === 'number';
 
+      if (isAgyStepStartRecord) sawPlannerStart = true;
       let resolvedPendingThisLine = false;
       let consumedUsageInPending = false;
       if (
@@ -2726,7 +2749,13 @@ export async function enrichTranscript(
           measuredInputTokens += deltaIn;
           measuredOutputTokens += deltaOut;
           if (ts !== undefined) {
-            speedSamples.push({ ts, deltaIn, deltaOut, activeMs: explicitDurationMs });
+            speedSamples.push({
+              ts,
+              deltaIn,
+              deltaOut,
+              activeMs: explicitDurationMs,
+              measured: true,
+            });
           }
         } else if (isAgyStepStartRecord && ts !== undefined) {
           if (deltaIn > 0 || deltaOut > 0) {
@@ -2786,7 +2815,7 @@ export async function enrichTranscript(
 
     if (pendingZeroDtStep !== null && Number.isFinite(stat.mtimeMs)) {
       const tailDt = stat.mtimeMs - pendingZeroDtStep.ts;
-      if (tailDt >= MIN_SPEED_DURATION_MS && tailDt <= MAX_ACTIVE_TURN_MS) {
+      if (tailDt >= minSampleMs && tailDt <= MAX_ACTIVE_TURN_MS) {
         activeDurationMs += tailDt;
         measuredInputTokens += pendingZeroDtStep.inputTokens;
         measuredOutputTokens += pendingZeroDtStep.outputTokens;
@@ -2830,8 +2859,7 @@ export async function enrichTranscript(
       Boolean(options?.needSessionCacheVolumes) && harnessUsesTranscriptSessionCache;
     const wantTranscriptSessionHitRatio =
       Boolean(options?.needSessionCache) &&
-      (status.harness.id === 'agy' ||
-        (status.harness.id === 'claude' && !hasNativePromptCacheHitRatio(status)));
+      (status.harness.id === 'agy' || status.harness.id === 'claude');
     const wantSessionTokens = wantsSessionTokenTotals(status, options);
     const wantFullSessionCache =
       wantSessionTokens ||
@@ -2858,7 +2886,6 @@ export async function enrichTranscript(
     const claudeApiDurationMs =
       status.harness.id === 'claude' &&
       status.speed === undefined &&
-      speedWindowSec === 0 &&
       status.session.apiDurationMs !== undefined &&
       status.session.apiDurationMs >= MIN_SPEED_DURATION_MS
         ? status.session.apiDurationMs
@@ -2969,11 +2996,19 @@ export async function enrichTranscript(
     let speedInputTokens = measuredInputTokens;
     let speedOutputTokens = measuredOutputTokens;
 
-    if (effectiveDurationMs <= 0 && transcriptSpanMs !== undefined && transcriptSpanMs > 0) {
+    // A planner start without an end can span an arbitrary user idle gap.
+    const allowSpanFallback = !(isAgy && sawPlannerStart);
+    if (
+      allowSpanFallback &&
+      effectiveDurationMs <= 0 &&
+      transcriptSpanMs !== undefined &&
+      transcriptSpanMs > 0
+    ) {
       effectiveDurationMs = transcriptSpanMs;
       speedInputTokens = sumInput;
       speedOutputTokens = sumOutput;
     } else if (
+      allowSpanFallback &&
       effectiveDurationMs <= 0 &&
       Number.isFinite(stat.mtimeMs) &&
       firstTimestampMs !== undefined
@@ -2988,32 +3023,6 @@ export async function enrichTranscript(
 
     let nextSpeed: TokenSpeedInfo | undefined = status.speed;
     const allowSpeedUpdate = options?.needSpeed !== false;
-    if (allowSpeedUpdate && speedWindowSec > 0 && speedSamples.length > 0) {
-      const refTs = explicitNow ?? lastTimestampMs;
-      if (refTs !== undefined) {
-        const cutoff = refTs - speedWindowSec * 1000;
-        let windowActiveMs = 0;
-        let windowInputTokens = 0;
-        let windowOutputTokens = 0;
-        for (const sample of speedSamples) {
-          if (sample.ts >= cutoff && sample.ts <= refTs) {
-            windowActiveMs += sample.activeMs;
-            windowInputTokens += sample.deltaIn;
-            windowOutputTokens += sample.deltaOut;
-          }
-        }
-        if (windowActiveMs >= MIN_SPEED_DURATION_MS) {
-          const elapsedSec = windowActiveMs / 1000;
-          nextSpeed = {
-            outputTokPerSec: round2(windowOutputTokens / elapsedSec),
-            inputTokPerSec: round2(windowInputTokens / elapsedSec),
-            totalTokPerSec: round2((windowInputTokens + windowOutputTokens) / elapsedSec),
-            source: 'transcript',
-          };
-        }
-      }
-    }
-
     if (
       allowSpeedUpdate &&
       nextSpeed === undefined &&
@@ -3031,11 +3040,43 @@ export async function enrichTranscript(
       };
     }
 
+    if (allowSpeedUpdate && speedWindowSec > 0 && speedSamples.length > 0) {
+      const refTs = explicitNow ?? lastTimestampMs;
+      if (refTs !== undefined) {
+        const cutoff = refTs - speedWindowSec * 1000;
+        let allMeasured = true;
+        let windowActiveMs = 0;
+        let windowInputTokens = 0;
+        let windowOutputTokens = 0;
+        for (const sample of speedSamples) {
+          if (sample.ts >= cutoff && sample.ts <= refTs) {
+            if (!sample.measured) allMeasured = false;
+            windowActiveMs += sample.activeMs;
+            windowInputTokens += sample.deltaIn;
+            windowOutputTokens += sample.deltaOut;
+          }
+        }
+        // Inferred event gaps may include tool execution. Only explicit API
+        // timings may supersede authoritative Claude session throughput.
+        const preserveApi =
+          status.harness.id === 'claude' && nextSpeed?.source === 'api-duration' && !allMeasured;
+        if (!preserveApi && windowActiveMs >= minSampleMs) {
+          const elapsedSec = windowActiveMs / 1000;
+          nextSpeed = {
+            outputTokPerSec: round2(windowOutputTokens / elapsedSec),
+            inputTokPerSec: round2(windowInputTokens / elapsedSec),
+            totalTokPerSec: round2((windowInputTokens + windowOutputTokens) / elapsedSec),
+            source: 'transcript',
+          };
+        }
+      }
+    }
+
     if (
       allowSpeedUpdate &&
       nextSpeed === undefined &&
       sawUsage &&
-      effectiveDurationMs >= MIN_SPEED_DURATION_MS
+      effectiveDurationMs >= minSampleMs
     ) {
       const elapsedSec = effectiveDurationMs / 1000;
       nextSpeed = {
@@ -3052,12 +3093,13 @@ export async function enrichTranscript(
     const wantSessionVolumes =
       Boolean(options?.needSessionCache || options?.needSessionCacheVolumes) &&
       (status.harness.id === 'agy' || status.harness.id === 'claude');
-    const canUpgradeSessionCacheVolumes =
-      wantSessionVolumes &&
+    const coversLiveCache =
       sawMainCacheTokens &&
       isFullSessionCacheScan &&
       mainSumCacheRead >= (status.tokens?.turnCachedRead ?? 0) &&
       mainSumCacheWrite >= (status.tokens?.turnCachedWrite ?? 0);
+
+    const canUpgradeSessionCacheVolumes = wantSessionVolumes && coversLiveCache;
 
     // Context-scoped totals are only replaced by full-session sums (tail-only sums would undercount).
     const replaceContextTotals = wantSessionTokens && isFullSessionCacheScan;
@@ -3158,7 +3200,13 @@ export async function enrichTranscript(
       (status.harness.id === 'claude' &&
         Boolean(options?.needSessionCache) &&
         !hasNativePromptCacheHitRatio(status));
-    if (sawUsage && sawMainCacheTokens && canUpdateHitRatio && mainCacheTotalInput > 0) {
+    if (
+      sawUsage &&
+      sawMainCacheTokens &&
+      canUpdateHitRatio &&
+      mainCacheTotalInput > 0 &&
+      (!harnessUsesTranscriptSessionCache || coversLiveCache)
+    ) {
       const hasPositiveLiveRatio =
         status.promptCache?.hitRatio !== undefined && status.promptCache.hitRatio > 0;
       if (mainSumCacheRead > 0 || !hasPositiveLiveRatio) {

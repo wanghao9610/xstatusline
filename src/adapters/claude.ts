@@ -288,9 +288,14 @@ export function parseClaudePayload(
   const maxTokens = asPosNumber(cwRaw?.context_window_size);
   const turnInput = asNonNegNumber(currentUsageRaw?.input_tokens);
   const turnOutput = asNonNegNumber(currentUsageRaw?.output_tokens);
-  const turnCachedRead = asNonNegNumber(currentUsageRaw?.cache_read_input_tokens);
+  const turnCachedRead =
+    asNonNegNumber(currentUsageRaw?.cache_read_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_read_tokens);
   const turnCacheCreation = extractAnthropicCacheCreationDetails(currentUsageRaw);
-  const turnCachedWrite = turnCacheCreation.total;
+  const turnCachedWrite =
+    turnCacheCreation.total ??
+    asNonNegNumber(currentUsageRaw?.cache_write_input_tokens) ??
+    asNonNegNumber(currentUsageRaw?.cache_write_tokens);
 
   let derivedTurnUsedTokens: number | undefined;
   if (turnInput !== undefined || turnCachedWrite !== undefined || turnCachedRead !== undefined) {

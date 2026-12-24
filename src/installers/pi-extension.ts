@@ -127,7 +127,7 @@ const XSL_REFRESH_INTERVAL_SECONDS: number | null = ${refreshLiteral};
 const RENDER_TIMEOUT_MS = 4000;
 const DEBOUNCE_MS = 80;
 const IDLE_POLL_MS = 250;
-const MIN_SPEED_SAMPLE_MS = 100;
+
 const DEFAULT_CACHE_TTL_SECONDS = 300;
 const DEFAULT_COMPACTION_RESERVE_TOKENS = 16384;
 // Same noise floor as Pi's own cache-miss notices.
@@ -1100,19 +1100,21 @@ export default function xstatuslineExtension(pi: any) {
       if (agentState === "thinking") {
         agentState = "working";
       }
+      // An empty sample marks a completed message without measurable timing.
+      lastSpeed = {};
       if (llmCallStartedAt > 0) {
         const now = Date.now();
-        const requestMs = Math.max(1, now - llmCallStartedAt);
+        const requestMs = Math.max(0, now - llmCallStartedAt);
         const streamMs = llmStreamStartedAt > 0 ? now - llmStreamStartedAt : 0;
         totalApiDurationMs += requestMs;
         const usage = event.message.usage;
-        if (usage && typeof usage === "object" && requestMs >= MIN_SPEED_SAMPLE_MS) {
+        if (usage && typeof usage === "object" && requestMs > 0) {
           const rate = (tokens: number, ms: number) => Math.round((tokens / (ms / 1000)) * 10) / 10;
           const out = asNum(usage.output);
           const inp = asNum(usage.input);
           const tot = asNum(usage.totalTokens) || inp + out;
           // Output is generated while streaming; input is processed before the first token.
-          const outMs = streamMs >= MIN_SPEED_SAMPLE_MS ? streamMs : requestMs;
+          const outMs = streamMs > 0 ? streamMs : requestMs;
           lastSpeed = {
             ...(out > 0 ? { output_tok_per_sec: rate(out, outMs) } : {}),
             ...(inp > 0 ? { input_tok_per_sec: rate(inp, requestMs) } : {}),

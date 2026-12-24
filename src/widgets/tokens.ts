@@ -1,4 +1,8 @@
-import { getTokenCacheSemantics } from '../adapters/shared.js';
+import {
+  computeAdditiveCacheHitRatio,
+  computeInclusiveCacheHitRatio,
+  getTokenCacheSemantics,
+} from '../adapters/shared.js';
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { PromptCacheMissCause, WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
@@ -44,7 +48,7 @@ function formatPercent(
   if (hasCustomNumberFormat('percent', widgetConfig, ctx)) {
     return formatMetricNumber(value, 'percent', widgetConfig, ctx.config);
   }
-  return `${Math.round(value)}%`;
+  return value > 0 && value < 0.5 ? '<1%' : `${Math.round(value)}%`;
 }
 
 function formatRelativeAge(timestampMs: number, now: number): string {
@@ -384,30 +388,37 @@ export const cacheRateWidget: WidgetDefinition = {
   defaultOptions: { scope: 'session', showTtl: true, showMisses: false, showIcon: true },
   render(widgetConfig, ctx) {
     const scope = widgetConfig.scope === 'turn' ? 'turn' : 'session';
+    const t = ctx.status.tokens;
+    const semantics = getTokenCacheSemantics(t);
     let hitRatio: number | undefined;
-
     if (scope === 'turn') {
-      const t = ctx.status.tokens;
-      const turnRead = toNonNeg(t?.turnCachedRead);
-      const turnWrite = toNonNeg(t?.turnCachedWrite);
-      if (turnRead !== undefined || turnWrite !== undefined) {
-        const turnIn = toNonNeg(t?.turnInput) ?? 0;
-        const r = turnRead ?? 0;
-        const w = turnWrite ?? 0;
-        const harnessId = ctx.status.harness.id;
-        const semantics = getTokenCacheSemantics(t);
-        const isTurnInclusive =
+      const input = toNonNeg(t?.turnInput);
+      const read = toNonNeg(t?.turnCachedRead);
+      const write = toNonNeg(t?.turnCachedWrite);
+      if (read !== undefined || write !== undefined) {
+        const inclusive =
           semantics?.turnInputIncludesCache ??
-          (harnessId === 'codex' || (harnessId === 'grok' && turnIn >= r + w));
-        const denom = isTurnInclusive ? Math.max(turnIn, r + w) : turnIn + r + w;
-        if (denom > 0) {
-          hitRatio = Math.min(1, Math.max(0, r / denom));
-        }
+          (ctx.status.harness.id === 'codex' ||
+            (ctx.status.harness.id === 'grok' && (input ?? 0) >= (read ?? 0) + (write ?? 0)));
+        hitRatio = inclusive
+          ? computeInclusiveCacheHitRatio(input, read, write)
+          : computeAdditiveCacheHitRatio(input, read, write);
       }
-    }
-
-    if (hitRatio === undefined) {
-      hitRatio = ctx.status.promptCache?.hitRatio;
+    } else {
+      // Use the exact same matched token totals as cache-io(read). Keep native
+      // telemetry intact for clients that need the host's own ratio.
+      if (
+        semantics?.cacheScope === 'session' &&
+        semantics.sessionCacheTotalInput !== undefined &&
+        t?.cachedRead !== undefined
+      ) {
+        hitRatio = computeInclusiveCacheHitRatio(
+          semantics.sessionCacheTotalInput,
+          t.cachedRead,
+          t.cachedWrite,
+        );
+      }
+      hitRatio ??= ctx.status.promptCache?.hitRatio;
     }
 
     const hasRatio = hitRatio !== undefined && Number.isFinite(hitRatio);
@@ -418,12 +429,20 @@ export const cacheRateWidget: WidgetDefinition = {
     const effectiveRatio = hitRatio !== undefined && Number.isFinite(hitRatio) ? hitRatio : 0;
     const rawPct = Math.min(100, Math.max(0, effectiveRatio * 100));
     const pct = Math.round(rawPct);
-    const isZero = !hasRatio || pct <= 0;
+    const isZero = !hasRatio || rawPct <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
 
-    const pctStr = formatPercent(rawPct, widgetConfig, ctx);
+    const incomplete =
+      !hasRatio &&
+      (scope === 'turn'
+        ? ctx.status.promptCache?.hitRatio !== undefined ||
+          (t?.cachedRead ?? 0) > 0 ||
+          t?.turnCachedRead !== undefined ||
+          t?.turnCachedWrite !== undefined
+        : (t?.cachedRead ?? 0) > 0);
+    const pctStr = incomplete ? '—' : formatPercent(rawPct, widgetConfig, ctx);
     const defaultFg = isZero ? 'muted' : pct >= 75 ? 'success' : pct >= 40 ? 'warn' : 'danger';
     const pc = ctx.status.promptCache;
     const isHot = pc?.warm === true && pc.ttlLabel?.trim().toUpperCase() === 'HOT';
@@ -489,7 +508,7 @@ export const cacheRateWidget: WidgetDefinition = {
       defaultPriority: this.defaultPriority,
       defaultFg,
       defaultDim: isZero ? true : undefined,
-      meta: { codexColor: 'status-usage', hitPercent: pct },
+      meta: { codexColor: 'status-usage', ...(incomplete ? {} : { hitPercent: pct }) },
     });
   },
 };
@@ -738,8 +757,8 @@ export const cacheIoWidget: WidgetDefinition = {
         semantics.sessionCacheTotalInput > 0
       ) {
         shareDenom = Math.max(semantics.sessionCacheTotalInput, r + w);
-      } else {
-        const baseInput = rawBaseInput ?? 0;
+      } else if (rawBaseInput !== undefined) {
+        const baseInput = rawBaseInput;
         const isInclusive =
           effectiveScope === 'turn'
             ? (semantics?.turnInputIncludesCache ??

@@ -119,6 +119,25 @@ export function extractAnthropicCacheCreationTokens(
   return extractAnthropicCacheCreationDetails(raw).total;
 }
 
+/** Some hosts reuse additive field names for inclusive input. Require
+ * matching totals from the very same usage record before inferring this. */
+export function totalIncludesCache(
+  total: number | undefined,
+  input: number | undefined,
+  output: number | undefined,
+  read: number | undefined,
+  write: number | undefined,
+): boolean {
+  const cached = (read ?? 0) + (write ?? 0);
+  return (
+    input !== undefined &&
+    output !== undefined &&
+    cached > 0 &&
+    input >= cached &&
+    total === input + output
+  );
+}
+
 /**
  * Compute additive prompt-cache hit ratio: `cachedRead / (input + cachedRead + cachedWrite)`.
  * Returns `undefined` when neither `cachedRead` nor `cachedWrite` was reported or denominator is 0.
@@ -131,6 +150,8 @@ export function computeAdditiveCacheHitRatio(
   if (cachedRead === undefined && cachedWrite === undefined) {
     return undefined;
   }
+  // An omitted count does not establish zero uncached input.
+  if (input === undefined && (cachedRead ?? 0) > 0) return undefined;
   const r = Math.max(0, cachedRead ?? 0);
   const w = Math.max(0, cachedWrite ?? 0);
   const inp = Math.max(0, input ?? 0);
@@ -153,6 +174,8 @@ export function computeInclusiveCacheHitRatio(
   if (cachedRead === undefined && cachedWrite === undefined) {
     return undefined;
   }
+  // An omitted count does not establish zero uncached input.
+  if (totalInput === undefined && (cachedRead ?? 0) > 0) return undefined;
   const r = Math.max(0, cachedRead ?? 0);
   const w = Math.max(0, cachedWrite ?? 0);
   const tot = Math.max(0, totalInput ?? 0);

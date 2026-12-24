@@ -337,6 +337,37 @@ describe('createCodexSpeedTracker edge cases', () => {
     expect(tracker.record(makeSample('t1', 250, 500), 13_000)).toBeUndefined();
   });
 
+  it('finalizes short turns without including idle time or mixing consecutive turns', () => {
+    const tracker = createCodexSpeedTracker();
+    const poll = (t: number, state: string, output: number) =>
+      tracker.record(
+        { thread: { ...makeSample('t', output, output * 2).thread, agent: { state } } },
+        t,
+      );
+    poll(0, 'thinking', 0);
+    expect(poll(300, 'idle', 60)?.outputTokPerSec).toBe(200);
+    expect(poll(3000, 'idle', 60)?.outputTokPerSec).toBe(200);
+    poll(4000, 'thinking', 60);
+    poll(4300, 'idle', 60);
+    expect(poll(5000, 'idle', 90)).toMatchObject({
+      outputTokPerSec: 100,
+      inputTokPerSec: 200,
+      totalTokPerSec: 300,
+    });
+  });
+
+  it('discards an EMA that expires between the baseline and next burst', () => {
+    const tracker = createCodexSpeedTracker();
+    tracker.record(makeSample('t', 0, 0), 0);
+    tracker.record(makeSample('t', 100, 200), 1000);
+    tracker.record(makeSample('t', 100, 200), 300900);
+    expect(tracker.record(makeSample('t', 120, 230), 301900)).toMatchObject({
+      outputTokPerSec: 20,
+      inputTokPerSec: 30,
+      totalTokPerSec: 50,
+    });
+  });
+
   it('freezes baseline during active agent.state mid-turn dOut=0 polls, handles post-active flush lag, and rejects outlier spikes', () => {
     const tracker = createCodexSpeedTracker({ alpha: 0.4, minDeltaMs: 500 });
     const makeStateful = (id: string, state: string, outTok: number, inTok: number) => ({

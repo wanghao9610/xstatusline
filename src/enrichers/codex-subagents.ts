@@ -427,11 +427,24 @@ export async function enrichCodexSubagentTokens(
       output,
       total: baseTotal + addInput + addOutput,
     };
-    setTokenCacheSemantics(nextTokens, getTokenCacheSemantics(tokens) ?? {});
+    // Descendant rollouts add input/output only. The cache counters still
+    // describe this thread, so retain their original denominator for cache-io.
+    const semantics = getTokenCacheSemantics(tokens);
+    setTokenCacheSemantics(nextTokens, {
+      ...semantics,
+      ...(semantics?.cacheScope === 'session' && tokens.input !== undefined
+        ? { sessionCacheTotalInput: semantics.sessionCacheTotalInput ?? tokens.input }
+        : {}),
+    });
     return { ...status, tokens: nextTokens };
   } catch {
     return status;
   }
+}
+
+export async function resolveThreadRollout(threadId: string, options: CodexSubagentEnrichOptions) {
+  if (!UUID_RE.test(threadId)) return undefined;
+  return findThreadRolloutFile(resolveCodexHome(options), threadId, options.now ?? Date.now());
 }
 
 async function findThreadRolloutFile(
