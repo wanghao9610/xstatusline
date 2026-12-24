@@ -1,3 +1,4 @@
+import { attachSpeedBatches, type SpeedBatch } from '../core/throughput.js';
 import type {
   AdapterParseOptions,
   CompactionDetailsInfo,
@@ -165,7 +166,9 @@ export function parsePiPayload(
     cachedWrite !== undefined
       ? (tokensInput ?? 0) +
         (tokensOutput ?? 0) +
-        (hasSessionCache ? (cachedRead ?? 0) + (cachedWrite ?? 0) : 0)
+        (hasSessionCache || (totalInput === undefined && totalOutput === undefined)
+          ? (cachedRead ?? 0) + (cachedWrite ?? 0)
+          : 0)
       : undefined);
 
   const tokens =
@@ -283,7 +286,11 @@ export function parsePiPayload(
     const outRate =
       tokensOutput !== undefined && tokensOutput > 0 ? round1(tokensOutput / apiSec) : undefined;
     const inRate =
-      tokensInput !== undefined && tokensInput > 0 ? round1(tokensInput / apiSec) : undefined;
+      tokensTotal !== undefined && tokensOutput !== undefined && tokensTotal > tokensOutput
+        ? round1((tokensTotal - tokensOutput) / apiSec)
+        : tokensInput !== undefined && tokensInput > 0
+          ? round1(tokensInput / apiSec)
+          : undefined;
     const totalRate =
       tokensTotal !== undefined && tokensTotal > 0 ? round1(tokensTotal / apiSec) : undefined;
     if (outRate !== undefined || inRate !== undefined || totalRate !== undefined) {
@@ -298,6 +305,27 @@ export function parsePiPayload(
 
   // Session counters & compactions
   const turnCount = asNonNegNumber(sessionRaw?.turn_count);
+  if (speed && nativeOutSpeed && Array.isArray(root.speed_batches)) {
+    const batches: SpeedBatch[] = [];
+    for (const batch of root.speed_batches.slice(-128)) {
+      if (!isRecord(batch)) continue;
+      const input = asNonNegNumber(batch.input),
+        output = asPosNumber(batch.output),
+        ms = asPosNumber(batch.ms);
+      if (input === undefined || !output || !ms) continue;
+      batches.push({
+        input,
+        output,
+        ms,
+        apiMs: asPosNumber(batch.apiMs),
+        wallMs: asPosNumber(batch.wallMs),
+        streamed: batch.streamed === true,
+        firstToken: batch.firstToken === true,
+      });
+    }
+    if (batches.length) attachSpeedBatches(speed, batches);
+  }
+
   const turnDurationMs = asNonNegNumber(sessionRaw?.turn_duration_ms);
   const compactionCount = asNonNegNumber(sessionRaw?.compaction_count);
   const compactionDetailsRaw =

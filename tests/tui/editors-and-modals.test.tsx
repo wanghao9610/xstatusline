@@ -1249,7 +1249,9 @@ describe('Phase 4 TUI Upgrades — GradientPicker, Dim Parens, Global Overrides 
       expect.arrayContaining(['brackets', 'levelColors', 'glyph']),
     );
     expect(fieldKeys('cost-rate')).toContain('basis');
-    expect(fieldKeys('token-speed')).toEqual(expect.arrayContaining(['windowSeconds', 'glyph']));
+    expect(fieldKeys('token-speed')).toEqual(
+      expect.arrayContaining(['windowSeconds', 'glyph', 'measurement', 'showEstimate']),
+    );
     expect(fieldKeys('context-bar')).toEqual(expect.arrayContaining(['style', 'invertFill']));
     expect(fieldKeys('rate-limit-5h')).toEqual(
       expect.arrayContaining(['style', 'invertFill', 'showTimeCursor']),

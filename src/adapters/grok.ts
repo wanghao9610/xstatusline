@@ -386,7 +386,8 @@ export function parseGrokPayload(
   if (apiDurationMs !== undefined && apiDurationMs >= 500) {
     const apiSec = apiDurationMs / 1000;
     const outputTokPerSec = tokensOutput !== undefined ? round2(tokensOutput / apiSec) : undefined;
-    const inputTokPerSec = tokensInput !== undefined ? round2(tokensInput / apiSec) : undefined;
+    const inputTokPerSec =
+      totalInputForTotal !== undefined ? round2(totalInputForTotal / apiSec) : undefined;
     const totalTokPerSec = tokensTotal !== undefined ? round2(tokensTotal / apiSec) : undefined;
     const plausibleOutput =
       outputTokPerSec === undefined || outputTokPerSec <= GROK_MAX_PLAUSIBLE_API_OUTPUT_TPS;

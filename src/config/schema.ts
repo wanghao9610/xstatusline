@@ -221,6 +221,8 @@ export const WidgetConfigSchema = z.looseObject({
   timezone: z.string().optional(),
   locale: z.string().optional(),
   timeFormat: z.enum(['12h', '24h']).optional(),
+  measurement: z.enum(['decode', 'api', 'wall']).optional(),
+  showEstimate: z.boolean().optional(),
   windowSeconds: z.number().int().min(0).max(3600).optional(),
   segments: z.number().int().positive().max(20).optional(),
   length: z.union([z.number().int().positive().max(64), z.literal('full')]).optional(),

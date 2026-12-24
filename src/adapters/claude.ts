@@ -352,7 +352,8 @@ export function parseClaudePayload(
   const cachedWrite = turnCachedWrite;
   const tokensTotal =
     tokensInput !== undefined || tokensOutput !== undefined
-      ? (tokensInput ?? 0) + (tokensOutput ?? 0)
+      ? (rawTotalInput === undefined ? (derivedTurnUsedTokens ?? 0) : (tokensInput ?? 0)) +
+        (tokensOutput ?? 0)
       : undefined;
 
   const tokens =

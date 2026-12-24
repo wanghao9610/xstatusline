@@ -8,6 +8,7 @@ import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { parsePayload } from '../adapters/registry.js';
 import { getContextWindowMeta } from '../adapters/shared.js';
+import { trackApiSpeed } from '../enrichers/api-speed.js';
 import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
 import {
@@ -485,12 +486,13 @@ export async function runPipeline(
     const hasCacheIoSession = resolvedConfig.lines.some((line) =>
       line.some((w) => w.type === 'cache-io' && w.scope === 'session'),
     );
-    const needSessionCacheVolumes = hasCacheIoSession || activeWidgets.has('tokens-cached');
+    const wantsSession = (types: WidgetType[]) =>
+      resolvedConfig.lines.some((line) =>
+        line.some((w) => types.includes(w.type) && w.scope !== 'turn'),
+      );
+    const needSessionCacheVolumes = hasCacheIoSession || wantsSession(['tokens-cached']);
     const needSessionCache = hasCacheRateSession || needSessionCacheVolumes;
-    const needSessionTokens =
-      activeWidgets.has('tokens-input') ||
-      activeWidgets.has('tokens-output') ||
-      activeWidgets.has('tokens-total');
+    const needSessionTokens = wantsSession(['tokens-input', 'tokens-output', 'tokens-total']);
     const needCacheAnchor =
       status.harness.id === 'claude' && (activeWidgets.has('cache-timer') || hasCacheRateWithTtl);
     const needSessionName = activeWidgets.has('session-name') && !status.session.name;
@@ -611,6 +613,10 @@ export async function runPipeline(
         ...(trVal.speed ? { speed: trVal.speed } : {}),
         contextWindow: trVal.contextWindow,
       };
+    }
+
+    if (activeWidgets.has('token-speed') && statusBeforeEnrich.speed === status.speed) {
+      trackApiSpeed(statusBeforeEnrich, now, effectiveCacheDir);
     }
 
     // Match the parent thread's own counters before adding any descendant usage.

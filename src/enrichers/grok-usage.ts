@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { expandHome } from '../config/defaults.js';
 import type { NormalizedStatusContext, QuotaBucket, TokenSpeedInfo } from '../core/types.js';
+import { attachSpeedBatches, type SpeedBatch } from '../core/throughput.js';
 import { readCache, writeCache } from './cache.js';
 
 const execFileAsync = promisify(execFile);
@@ -93,6 +94,8 @@ export interface GrokSpeedEnrichOptions {
 }
 
 interface GrokSpeedCacheEntry {
+  model?: string;
+  batches?: SpeedBatch[];
   v?: number;
   ts: number;
   lastBurstTs?: number;
@@ -945,7 +948,7 @@ function toSpeedInfoFromCache(entry: GrokSpeedCacheEntry): TokenSpeedInfo | unde
   if (!isPlausibleOutputTokPerSec(entry.lastOutputTokPerSec)) {
     return undefined;
   }
-  return {
+  const speed: TokenSpeedInfo = {
     outputTokPerSec: round2(entry.lastOutputTokPerSec),
     ...(entry.lastInputTokPerSec !== undefined && Number.isFinite(entry.lastInputTokPerSec)
       ? { inputTokPerSec: round2(entry.lastInputTokPerSec) }
@@ -955,6 +958,7 @@ function toSpeedInfoFromCache(entry: GrokSpeedCacheEntry): TokenSpeedInfo | unde
       : {}),
     source: 'session-delta',
   };
+  return Array.isArray(entry.batches) ? attachSpeedBatches(speed, entry.batches) : speed;
 }
 
 /**
@@ -991,9 +995,11 @@ export function enrichGrokSpeed(
         ? rawOutput
         : undefined;
     const inputTokens =
-      status.tokens?.input !== undefined && Number.isFinite(status.tokens.input)
-        ? Math.max(0, status.tokens.input)
-        : 0;
+      status.tokens?.total !== undefined && outputTokens !== undefined
+        ? Math.max(0, status.tokens.total - outputTokens)
+        : status.tokens?.input !== undefined && Number.isFinite(status.tokens.input)
+          ? Math.max(0, status.tokens.input)
+          : 0;
 
     const now = options?.now ?? Date.now();
     const alpha = options?.alpha ?? GROK_SPEED_EMA_ALPHA;
@@ -1014,12 +1020,15 @@ export function enrichGrokSpeed(
         ? status.session.apiDurationMs
         : undefined;
 
-    const prev = readCache<GrokSpeedCacheEntry>(
+    const model = status.model?.id ?? status.model?.displayName;
+    const cached = readCache<GrokSpeedCacheEntry>(
       GROK_SPEED_CACHE_NAMESPACE,
       sessionId,
       GROK_SPEED_CACHE_TTL_MS,
       cacheOpts,
     );
+
+    const prev = cached?.model && model && cached.model !== model ? null : cached;
 
     // Record zero-token Turn 1 baseline so the first batch usage flush gets a true turn delta
     // even if `turn.started_at_ms` clears just before `usage.json` commits.
@@ -1031,6 +1040,7 @@ export function enrichGrokSpeed(
             sessionId,
             {
               v: GROK_SPEED_CACHE_VERSION,
+              model,
               ts: turnStartedAtMs ?? now,
               outputTokens: 0,
               inputTokens,
@@ -1060,6 +1070,7 @@ export function enrichGrokSpeed(
             sessionId,
             {
               v: GROK_SPEED_CACHE_VERSION,
+              model,
               ts: isSameTurn ? prev.ts : nextActiveStart,
               outputTokens: 0,
               inputTokens: prev.inputTokens,
@@ -1080,6 +1091,7 @@ export function enrichGrokSpeed(
             sessionId,
             {
               v: GROK_SPEED_CACHE_VERSION,
+              model,
               ts: prev.activeTurnStartedAtMs,
               outputTokens: 0,
               inputTokens: prev.inputTokens,
@@ -1102,6 +1114,7 @@ export function enrichGrokSpeed(
             sessionId,
             {
               v: GROK_SPEED_CACHE_VERSION,
+              model,
               ts: now,
               outputTokens: 0,
               inputTokens,
@@ -1127,6 +1140,7 @@ export function enrichGrokSpeed(
         sessionId,
         {
           v: GROK_SPEED_CACHE_VERSION,
+          model,
           ts: isTurnActive && !initial ? (turnStartedAtMs ?? now) : now,
           outputTokens,
           inputTokens,
@@ -1212,6 +1226,7 @@ export function enrichGrokSpeed(
         }
       }
 
+      const elapsedMs = wallDt;
       // Clip to this batch and merge overlap before subtracting tool time.
       // Never subtract from API time, which already excludes tool execution.
       if (options?.toolIntervals?.length && turnStart !== undefined) {
@@ -1252,6 +1267,7 @@ export function enrichGrokSpeed(
             sessionId,
             {
               v: GROK_SPEED_CACHE_VERSION,
+              model,
               ts: now,
               lastTokenChangeTs: now,
               outputTokens,
@@ -1261,6 +1277,7 @@ export function enrichGrokSpeed(
               ...(priorSpeed
                 ? {
                     lastBurstTs: prev.lastBurstTs,
+                    batches: prev.batches,
                     lastOutputTokPerSec: prev.lastOutputTokPerSec,
                     lastInputTokPerSec: prev.lastInputTokPerSec,
                     lastTotalTokPerSec: prev.lastTotalTokPerSec,
@@ -1291,13 +1308,19 @@ export function enrichGrokSpeed(
             ? alpha * instTotal + (1 - alpha) * prev.lastTotalTokPerSec
             : instTotal;
 
+        const batches: SpeedBatch[] = [
+          ...(hasMeasuredPrev && Array.isArray(prev.batches) ? prev.batches.slice(-127) : []),
+          { input: dIn, output: dOut, ms: dt, wallMs: elapsedMs, apiMs: apiDt },
+        ];
         writeCache<GrokSpeedCacheEntry>(
           GROK_SPEED_CACHE_NAMESPACE,
           sessionId,
           {
             v: GROK_SPEED_CACHE_VERSION,
+            model,
             ts: now,
             lastBurstTs: now,
+            batches,
             lastTokenChangeTs: now,
             outputTokens,
             inputTokens,
@@ -1314,12 +1337,15 @@ export function enrichGrokSpeed(
 
         return {
           ...status,
-          speed: {
-            outputTokPerSec: round2(emaOut),
-            inputTokPerSec: round2(emaIn),
-            totalTokPerSec: round2(emaTotal),
-            source: 'session-delta',
-          },
+          speed: attachSpeedBatches(
+            {
+              outputTokPerSec: round2(emaOut),
+              inputTokPerSec: round2(emaIn),
+              totalTokPerSec: round2(emaTotal),
+              source: 'session-delta',
+            },
+            batches,
+          ),
         };
       }
 
@@ -1330,6 +1356,7 @@ export function enrichGrokSpeed(
           sessionId,
           {
             v: GROK_SPEED_CACHE_VERSION,
+            model,
             ts: now,
             lastTokenChangeTs: now,
             outputTokens,
@@ -1372,6 +1399,7 @@ export function enrichGrokSpeed(
     const preservedSpeedFields = priorSpeed
       ? {
           lastBurstTs: prev.lastBurstTs,
+          batches: prev.batches,
           lastOutputTokPerSec: prev.lastOutputTokPerSec,
           lastInputTokPerSec: prev.lastInputTokPerSec,
           lastTotalTokPerSec: prev.lastTotalTokPerSec,
@@ -1402,6 +1430,7 @@ export function enrichGrokSpeed(
         sessionId,
         {
           v: GROK_SPEED_CACHE_VERSION,
+          model,
           ts: nextTs,
           outputTokens,
           inputTokens: prev.inputTokens,
@@ -1431,6 +1460,7 @@ export function enrichGrokSpeed(
         sessionId,
         {
           v: GROK_SPEED_CACHE_VERSION,
+          model,
           ts: hadTokenChangeInPrevTurn ? prev.ts : prev.activeTurnStartedAtMs,
           outputTokens,
           inputTokens: prev.inputTokens,
@@ -1465,6 +1495,7 @@ export function enrichGrokSpeed(
       sessionId,
       {
         v: GROK_SPEED_CACHE_VERSION,
+        model,
         ts: now,
         outputTokens,
         inputTokens,

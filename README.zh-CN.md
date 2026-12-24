@@ -261,20 +261,24 @@ xsl uninstall all
 | `context-window` | Context Window Size | 模型最大上下文窗口容量（如 `200k`、`1M`；支持环境变量覆盖与 `[1m]` 推断） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `numberFormat`, `rawValue` |
 | `exceeds-200k` | >200k Alert | 上下文超过 200k Token 时的高可见度告警徽标 | 🟢 | 🟢 | ⚫ | ⚫ | 🟢 | `style`: `badge` \| `text`, `rawValue` |
 | `compaction-count` | Compaction Counter | 上下文压缩次数、触发类型与回收 Token 数（Pi 原生，重启或 `/reload` 之前的触发类型计为 `unknown`；Codex 由 MCP 追踪器与 rollout `context_compacted` 提供） | 🔵 | 🔵 | 🔵 | 🔵 | 🟢 | `metric`: `count` \| `auto` \| `manual` \| `unknown` \| `reclaimed`, `showTriggers` (`false`), `showReclaimed` (`false`), `hideWhenZero` (`true`) |
-| `tokens-input` | Input Tokens | 会话输入 Token（Claude Code 2.1+ / AGY 汇总主会话与 subagent transcript，Codex 叠加子线程 rollout，Grok / Pi 原生累计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-output` | Output Tokens | 会话输出 Token（Claude Code / AGY transcript、Codex 子线程 rollout、Grok / Pi 原生累计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-cached` | Cached Tokens | Prompt Cache 读写命中 Token 计数（`💾 12.4k`） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `tokens-total` | Total Tokens | 会话总 Token（输入、输出与缓存合计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `showIcon` (`false`), `hideWhenZero`, `numberFormat`, `rawValue` |
-| `token-speed` | Token Speed | Token 吞吐率（`⚡ 48.2 tok/s`，支持 API 耗时 / Transcript 滚动窗口 / Pi 轮次流式计时 / Codex 会话日志与 MCP 增量） | 🔵 | 🔵 | 🟢 | 🔵 | 🟢 | `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
+| `tokens-input` | Input Tokens | 会话输入 Token（Claude Code 2.1+ / AGY 汇总主会话与 subagent transcript，Codex 叠加子线程 rollout，Grok / Pi 原生累计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `scope`, `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-output` | Output Tokens | 会话输出 Token（Claude Code / AGY transcript、Codex 子线程 rollout、Grok / Pi 原生累计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `scope`, `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-cached` | Cached Tokens | Prompt Cache 读写命中 Token 计数（`💾 12.4k`） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `scope`, `mode`, `showIcon` (`true`), `hideWhenZero`, `numberFormat`, `rawValue` |
+| `tokens-total` | Total Tokens | 会话总 Token（输入、输出与缓存合计） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `scope`, `showIcon` (`false`), `hideWhenZero`, `numberFormat`, `rawValue` |
+| `token-speed` | Token Speed | Token 吞吐率（`⚡ 48.2 tok/s`，支持 API 耗时 / Transcript 滚动窗口 / Pi 轮次流式计时 / Codex 会话日志与 MCP 增量） | 🔵 | 🔵 | 🟢 | 🔵 | 🟢 | `measurement`, `showEstimate`, `mode`: `output` \| `input` \| `total`, `style`: `default` \| `compact`, `precision` (`1`), `windowSeconds` (`0–3600`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-rate` | Cache Hit Rate | 精确按各宿主语义计算的 Prompt Cache 命中率（`🔥 93% (4m)` / `🧊 74%`） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `scope`: `session` \| `turn`, `showTtl` (`true`), `showMisses` (`false`), `showIcon` (`true`), `hideWhenZero`, `numberFormat` |
 | `cache-timer` | Cache Warm/Cold Timer | Prompt Cache 温/冷状态与剩余 TTL（兼容数字及 `"5m"`/`"1h"` 与 Transcript 锚点降级） | 🟢 | ⚫ | ⚫ | ⚫ | 🟢 | `showRecacheCost` (`false`), `showTtl`, `fallbackTtl`, `hideWhenZero` |
 | `cache-io` | Cache Read / Write | Prompt Cache 读/写 Token 量及可选输入占比（`R:60k W:9.2k (71%)`） | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | `mode`: `both` \| `read` \| `write`, `scope`: `turn` \| `session`, `showShare` (`true`), `hideWhenZero` (`true`), `showIcon` (`true`), `numberFormat` |
 | `cache-misses` | Cache Misses | Prompt Cache 未命中比、重建 Token 开销或冷重建估算（Claude Code / Pi） | 🟢 | ⚫ | ⚫ | ⚫ | 🟢 | `mode`: `ratio` \| `tokens` \| `if-cold` \| `summary`, `hideWhenZero` (`false`), `showIcon` |
 | `last-cache-miss` | Last Cache Miss | 最近一次缓存失效的相对时间与原因（`3m ago, tools changed (+2)`） | 🟢 | ⚫ | ⚫ | ⚫ | 🟢 | `showIcon` (`false`), `rawValue` |
 
-Codex 按当前轮次的完整用量批次估算速度，重叠的工具等待时间只扣一次。默认统计最近 30 秒的有效耗时，包含跨越窗口边界的完整批次，可用正数 `windowSeconds` 调整。若本地会话日志末尾 512 KiB 的记录无法与 MCP 累计输出对齐，则回退到 MCP 增量平滑估算。读数仍包含请求延迟。
+**Token 计数。** `tokens-input`、`tokens-output`、`tokens-total` 和 `tokens-cached` 的 `scope` 默认是 `session`，设为 `turn` 可查看宿主上报的最近一次模型调用。输入包含缓存读取和写入，已包含在输入中的缓存或输出中的推理 Token 不会重复相加。`tokens-cached` 的 `mode` 可选 `read`、`write` 或默认的 `both`。缺少最近调用数据时显示 `—`。
 
-Claude Code 优先使用累计 API 耗时。设置了滑动窗口时，仅在窗口内各批次都有明确耗时的情况下覆盖原生速度。Antigravity 根据规划步骤的时长估算，缺少结束时间时不会用下一次用户输入补齐。Grok 优先使用 API 耗时，回退到轮次计时时会扣除日志中能配对的工具执行区间。Pi 使用最近一条助手消息的流式耗时。
+**速度。** `measurement` 默认是 `decode`，优先使用输出流时间，缺少精确时间时采用可用的模型活动区间或 API 吞吐率估算。`showEstimate: true` 会为估算值添加 `~`。`api` 使用请求耗时，`wall` 使用对应的实际经过时间，包含工具等待，也可能包含用户空闲。显式选择的计时方式不可用时显示 `—`。有多批样本时，每个组件独立从最近一批向前累计，默认覆盖 30 秒，完整计入边界批次。`windowSeconds: 0` 使用全部可用样本。
+
+- Codex 在本地 rollout 末尾 512 KiB 中匹配累计用量，优先使用推理或回答开始事件和响应计数时间。仅在首批缺少精确边界且没有已知先行推理时使用本轮 TTFT。缺少匹配记录时回退到 MCP 增量。
+- Claude Code 和 Grok 对同一会话、同一模型的累计 API 时间与用量做差，首次可用时显示会话平均。Antigravity 根据规划步骤计时。Grok 在回退到轮次耗时时扣除可配对的工具等待。
+- Pi 用首末非空内容增量之间的时间估算输出流速度，缺少增量时回退到消息或请求计时。更新后运行 `xsl install pi` 并重载扩展。流式事件可能一次携带多个 Token，读数不能等同于服务端解码速度。
 
 `cache-rate` 统计同一范围内缓存读取 token 占全部输入 token 的比例。已包含缓存的输入总量直接作为分母，分开上报的输入按未缓存输入、缓存读取、缓存写入三项相加。输出不参与计算。比较 `cache-io` 时，选择相同的 `scope` 和 `mode: "read"`。默认 `cache-io` 包含读写两项，且默认范围是单轮，`cache-rate` 默认范围是会话。完整的会话计数可用时优先按 token 计算。单轮数据缺失时不会套用会话命中率。已知读取量但缺少输入分母时，命中率显示 `—`，读取量不附加百分比。
 

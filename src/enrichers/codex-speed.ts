@@ -1,16 +1,11 @@
 import fs from 'node:fs/promises';
 import { asNonNegNumber, isRecord } from '../adapters/shared.js';
+import { attachSpeedBatches, batchSpeed, type SpeedBatch } from '../core/throughput.js';
 import type { TokenSpeedInfo } from '../core/types.js';
 import { resolveThreadRollout } from './codex-subagents.js';
 
 const TAIL_BYTES = 512 * 1024;
 const MAX_AGE_MS = 300_000;
-interface Batch {
-  ms: number;
-  output: number;
-  input: number;
-}
-
 /** Use complete usage intervals only. Concurrent tools occupy one wall-clock interval. */
 function rolloutSpeed(
   text: string,
@@ -22,7 +17,16 @@ function rolloutSpeed(
   let waitingSince = 0;
   let waitMs = 0;
   const pending = new Set<string>();
-  const batches: Batch[] = [];
+  const batches: SpeedBatch[] = [];
+  let turnStart: number | undefined;
+  let responseStart: number | undefined;
+  let responseEnd: number | undefined;
+  let responseOutput: number | undefined;
+  let model: string | undefined;
+  let firstBatch: SpeedBatch | undefined;
+  let firstEnd: number | undefined;
+  let sawReasoning = false;
+  let batchIndex = 0;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let event: unknown;
@@ -37,11 +41,56 @@ function rolloutSpeed(
     const t = Date.parse(event.timestamp);
     if (!Number.isFinite(t)) continue;
     if (event.type === 'event_msg' && p.type === 'task_started') {
-      start = t;
+      start = turnStart = t;
+      firstBatch = responseStart = responseEnd = responseOutput = undefined;
+      batchIndex = 0;
+      sawReasoning = false;
       pending.clear();
       waitMs = 0;
       batches.length = 0;
       continue;
+    }
+    if (
+      event.type === 'event_msg' &&
+      p.type === 'item_completed' &&
+      isRecord(p.item) &&
+      (p.item.type === 'Reasoning' || p.item.type === 'AgentMessage')
+    ) {
+      const began = asNonNegNumber(p.started_at_ms);
+      if (began !== undefined && start !== undefined && began >= start && began <= t) {
+        responseStart = Math.min(responseStart ?? began, began);
+      }
+      if (p.item.type === 'Reasoning' && batchIndex === 0) sawReasoning = true;
+    }
+    if (event.type === 'token_usage_record' && isRecord(p.thread_token_usage)) {
+      if (typeof p.model === 'string') {
+        if (model && model !== p.model) batches.length = 0;
+        model = p.model;
+      }
+      responseOutput = asNonNegNumber(p.thread_token_usage.output_tokens);
+      responseEnd = t;
+    }
+    // A turn TTFT identifies only the first response. It can start after reasoning,
+    // so never subtract it from a timed item or a later response.
+    if (
+      p.type === 'task_complete' &&
+      turnStart !== undefined &&
+      firstBatch &&
+      firstEnd !== undefined &&
+      !sawReasoning &&
+      typeof p.time_to_first_token_ms === 'number' &&
+      p.time_to_first_token_ms > 0
+    ) {
+      const ms = firstEnd - turnStart - p.time_to_first_token_ms;
+      if (
+        ms >= 100 &&
+        ms < firstBatch.ms &&
+        firstBatch.output > 1 &&
+        (firstBatch.output - 1) * 1000 <= 1500 * ms
+      ) {
+        firstBatch.ms = ms;
+        firstBatch.firstToken = true;
+      }
     }
     if (event.type === 'response_item' && typeof p.call_id === 'string') {
       if (p.type === 'function_call' || p.type === 'custom_tool_call') {
@@ -60,12 +109,26 @@ function rolloutSpeed(
     if (!isRecord(total)) continue;
     const output = asNonNegNumber(total.output_tokens);
     if (output === undefined || output === previous) continue;
-    const ms =
-      start === undefined
-        ? 0
-        : t - start - waitMs - (pending.size ? Math.max(0, t - Math.max(start, waitingSince)) : 0);
+    const wallMs = start === undefined ? 0 : t - start;
+    const matchedEnd =
+      responseOutput === output && responseEnd !== undefined && responseEnd <= t
+        ? responseEnd
+        : undefined;
+    // Prefer the response record over a delayed usage flush. Never remove
+    // overlapping tool time from an observed model response interval.
+    const end = matchedEnd ?? t;
+    const activeMs =
+      wallMs -
+      waitMs -
+      (pending.size && start !== undefined ? Math.max(0, t - Math.max(start, waitingSince)) : 0);
+    const timedMs =
+      responseStart !== undefined && (matchedEnd !== undefined || !waitMs)
+        ? end - responseStart
+        : 0;
     const delta = isRecord(last) ? asNonNegNumber(last.output_tokens) : undefined;
     const input = isRecord(last) ? asNonNegNumber(last.input_tokens) : undefined;
+    const timed = timedMs >= 100 && delta !== undefined && delta * 1000 <= 1500 * timedMs;
+    const ms = timed ? timedMs : activeMs;
     if (
       delta &&
       input !== undefined &&
@@ -75,36 +138,31 @@ function rolloutSpeed(
       ms <= MAX_AGE_MS &&
       delta * 1000 <= 1500 * ms
     ) {
-      batches.push({ ms, output: delta, input });
+      const batch = { ms, wallMs, output: delta, input };
+      batches.push(batch);
+      if (
+        batchIndex === 0 &&
+        !timed &&
+        turnStart === start &&
+        (!waitMs || matchedEnd !== undefined)
+      ) {
+        firstBatch = batch;
+        firstEnd = end;
+        if (isRecord(last) && Number(last.reasoning_output_tokens) > 0) sawReasoning = true;
+      }
     } else {
       batches.length = 0;
     }
     start = t;
     previous = output;
+    batchIndex++;
+    responseStart = responseEnd = responseOutput = undefined;
     waitMs = 0;
   }
   if (previous !== expectedOutput || start === undefined) return undefined;
-  // Include the whole batch straddling the window boundary. Never infer per-token timing.
-  let ms = 0,
-    output = 0,
-    input = 0;
-  for (const batch of batches.reverse()) {
-    ms += batch.ms;
-    output += batch.output;
-    input += batch.input;
-    if (ms >= windowSeconds * 1000) break;
-  }
-  if (!ms) return undefined;
-  const rate = (tokens: number) => Math.round((tokens * 100_000) / ms) / 100;
-  return {
-    at: start,
-    speed: {
-      outputTokPerSec: rate(output),
-      inputTokPerSec: rate(input),
-      totalTokPerSec: rate(output + input),
-      source: 'transcript',
-    },
-  };
+  const result = batchSpeed(batches, 'decode', windowSeconds, 'transcript');
+  if (!result) return;
+  return { at: start, speed: attachSpeedBatches(result.speed, batches) };
 }
 
 // Cache only computed rates. Never retain tool arguments or responses between renders.

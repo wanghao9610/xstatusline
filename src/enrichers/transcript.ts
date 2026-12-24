@@ -18,6 +18,8 @@ import type {
   NormalizedStatusContext,
   TokenSpeedInfo,
 } from '../core/types.js';
+import { attachSpeedBatches } from '../core/throughput.js';
+import { trackApiSpeed } from './api-speed.js';
 import { readCache, writeCache } from './cache.js';
 
 export interface TranscriptEnrichOptions {
@@ -2086,6 +2088,7 @@ async function scanSubagentUsage(
 }
 
 interface SpeedSample {
+  wallMs?: number;
   measured?: boolean;
   ts: number;
   deltaIn: number;
@@ -2493,6 +2496,16 @@ export async function enrichTranscript(
       outputTokens: number;
       dedupKey?: string;
     } | null = null;
+    // Model response intervals and elapsed intervals share an end. The
+    // latter include tool execution but restart at each real user prompt.
+    let wallStart: number | undefined;
+    let sampleModel: string | undefined;
+    const addSample = (sample: SpeedSample, end = sample.ts) => {
+      if (wallStart !== undefined && end - wallStart >= sample.activeMs)
+        sample.wallMs = end - wallStart;
+      wallStart = end;
+      speedSamples.push(sample);
+    };
     const speedSamples: SpeedSample[] = [];
     const toolStarts = options?.onToolInterval ? new Map<string, number>() : undefined;
 
@@ -2565,6 +2578,7 @@ export async function enrichTranscript(
 
       if (isUserRecord && !isSidechain && !isApiError && !isSyntheticMetaUser) {
         sessionMetrics.turnCount += 1;
+        wallStart = ts;
       }
 
       const { isExplicit: isExplicitCompaction, compactMeta } = detectExplicitCompaction(
@@ -2653,7 +2667,7 @@ export async function enrichTranscript(
       let deltaIn = 0;
       let deltaOut = 0;
       if (mergedUsage && usage && !isApiError) {
-        const stepIn = mergedUsage.inputTokens ?? 0;
+        const stepIn = computeUsageStepInputTokens(mergedUsage, status.harness.id);
         const stepOut = mergedUsage.outputTokens ?? 0;
 
         // Compute incremental token deltas for keyed streaming chunks so repeated
@@ -2724,7 +2738,7 @@ export async function enrichTranscript(
             activeDurationMs += nextDt;
             measuredInputTokens += totalIn;
             measuredOutputTokens += totalOut;
-            speedSamples.push({
+            addSample({
               ts,
               deltaIn: totalIn,
               deltaOut: totalOut,
@@ -2738,6 +2752,11 @@ export async function enrichTranscript(
       }
 
       if (mergedUsage && usage && !isApiError && !consumedUsageInPending) {
+        const stepModel =
+          asString(parsed.model) ??
+          (isRecord(parsed.message) ? asString(parsed.message.model) : undefined);
+        if (stepModel && sampleModel && stepModel !== sampleModel) speedSamples.length = 0;
+        if (stepModel) sampleModel = stepModel;
         // Active-turn duration measurement for accurate token throughput.
         // - AGY `PLANNER_RESPONSE` records with `step_index` record step START time in `created_at`;
         //   their true generation duration runs forward to the next non-user step (or EOF `mtime`).
@@ -2749,13 +2768,16 @@ export async function enrichTranscript(
           measuredInputTokens += deltaIn;
           measuredOutputTokens += deltaOut;
           if (ts !== undefined) {
-            speedSamples.push({
-              ts,
-              deltaIn,
-              deltaOut,
-              activeMs: explicitDurationMs,
-              measured: true,
-            });
+            addSample(
+              {
+                ts,
+                deltaIn,
+                deltaOut,
+                activeMs: explicitDurationMs,
+                measured: true,
+              },
+              isAgyStepStartRecord ? ts + explicitDurationMs : ts,
+            );
           }
         } else if (isAgyStepStartRecord && ts !== undefined) {
           if (deltaIn > 0 || deltaOut > 0) {
@@ -2785,7 +2807,7 @@ export async function enrichTranscript(
             activeDurationMs += dt;
             measuredInputTokens += deltaIn;
             measuredOutputTokens += deltaOut;
-            speedSamples.push({ ts, deltaIn, deltaOut, activeMs: dt });
+            addSample({ ts, deltaIn, deltaOut, activeMs: dt });
           }
         } else if (ts !== undefined && (prevEventMs === undefined || ts >= prevEventMs)) {
           // Handle same-second USER_INPUT + PLANNER_RESPONSE pairs (or post-pending usage) via next event or file mtime
@@ -2819,12 +2841,15 @@ export async function enrichTranscript(
         activeDurationMs += tailDt;
         measuredInputTokens += pendingZeroDtStep.inputTokens;
         measuredOutputTokens += pendingZeroDtStep.outputTokens;
-        speedSamples.push({
-          ts: pendingZeroDtStep.ts,
-          deltaIn: pendingZeroDtStep.inputTokens,
-          deltaOut: pendingZeroDtStep.outputTokens,
-          activeMs: tailDt,
-        });
+        addSample(
+          {
+            ts: pendingZeroDtStep.ts,
+            deltaIn: pendingZeroDtStep.inputTokens,
+            deltaOut: pendingZeroDtStep.outputTokens,
+            activeMs: tailDt,
+          },
+          stat.mtimeMs,
+        );
       }
     }
 
@@ -3005,7 +3030,7 @@ export async function enrichTranscript(
       transcriptSpanMs > 0
     ) {
       effectiveDurationMs = transcriptSpanMs;
-      speedInputTokens = sumInput;
+      speedInputTokens = mainCacheTotalInput;
       speedOutputTokens = sumOutput;
     } else if (
       allowSpanFallback &&
@@ -3016,7 +3041,7 @@ export async function enrichTranscript(
       const fallbackDt = stat.mtimeMs - firstTimestampMs;
       if (fallbackDt >= MIN_SPEED_DURATION_MS && fallbackDt <= MAX_ACTIVE_TURN_MS) {
         effectiveDurationMs = fallbackDt;
-        speedInputTokens = sumInput;
+        speedInputTokens = mainCacheTotalInput;
         speedOutputTokens = sumOutput;
       }
     }
@@ -3034,8 +3059,8 @@ export async function enrichTranscript(
       const apiSec = claudeApiDurationMs / 1000;
       nextSpeed = {
         outputTokPerSec: round2(sumOutput / apiSec),
-        inputTokPerSec: round2(sumInput / apiSec),
-        totalTokPerSec: round2((sumInput + sumOutput) / apiSec),
+        inputTokPerSec: round2(mainCacheTotalInput / apiSec),
+        totalTokPerSec: round2((mainCacheTotalInput + sumOutput) / apiSec),
         source: 'api-duration',
       };
     }
@@ -3085,6 +3110,36 @@ export async function enrichTranscript(
         totalTokPerSec: round2((speedInputTokens + speedOutputTokens) / elapsedSec),
         source: 'transcript',
       };
+    }
+
+    if (
+      options?.needSpeed &&
+      nextSpeed?.source === 'api-duration' &&
+      !status.speed &&
+      claudeApiDurationMs !== undefined
+    ) {
+      trackApiSpeed(
+        { ...status, speed: nextSpeed, tokens: { input: mainCacheTotalInput, output: sumOutput } },
+        explicitNow ?? Date.now(),
+        options.cacheDir,
+      );
+    }
+
+    if (
+      nextSpeed?.source === 'transcript' &&
+      speedSamples.length &&
+      (isAgy || status.harness.id === 'claude')
+    ) {
+      attachSpeedBatches(
+        nextSpeed,
+        speedSamples.map((sample) => ({
+          ms: sample.activeMs,
+          wallMs: sample.wallMs,
+          apiMs: sample.measured ? sample.activeMs : undefined,
+          input: sample.deltaIn,
+          output: sample.deltaOut,
+        })),
+      );
     }
 
     const nextApiDurationMs =

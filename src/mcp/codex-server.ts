@@ -66,6 +66,7 @@ function isActiveCodexAgentState(state: string): boolean {
 }
 
 interface ThreadSpeedSample {
+  modelId?: string;
   ts: number;
   lastBurstTs?: number;
   outputTokens: number;
@@ -128,24 +129,38 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
       const isActive = isActiveCodexAgentState(agentState);
 
       const usage = thread && isRecord(thread.usage) ? thread.usage : undefined;
-      const total = usage && isRecord(usage.total) ? usage.total : undefined;
-      const outputTokens =
-        typeof total?.output_tokens === 'number' && Number.isFinite(total.output_tokens)
-          ? total.output_tokens
+      const total = isRecord(usage?.total)
+        ? usage.total
+        : isRecord(usage?.total_token_usage)
+          ? usage.total_token_usage
           : undefined;
-      if (outputTokens === undefined || outputTokens < 0) {
-        return undefined;
-      }
+      const outputTokens = total?.output_tokens ?? total?.completion_tokens;
+      if (typeof outputTokens !== 'number' || !Number.isFinite(outputTokens) || outputTokens < 0)
+        return;
+      const rawInput = total?.total_input_tokens ?? total?.input_tokens ?? total?.prompt_tokens;
       const inputTokens =
-        typeof total?.total_input_tokens === 'number' && Number.isFinite(total.total_input_tokens)
-          ? Math.max(0, total.total_input_tokens)
-          : 0;
-
+        typeof rawInput === 'number' && Number.isFinite(rawInput) ? Math.max(0, rawInput) : 0;
       const prev = threads.get(threadId);
-      if (!prev || outputTokens < prev.outputTokens || now < prev.ts) {
-        setThreadSample(threadId, { ts: now, outputTokens, inputTokens, wasActive: isActive });
+      const modelId =
+        isRecord(thread?.model) && typeof thread.model.id === 'string'
+          ? thread.model.id
+          : prev?.modelId;
+      if (
+        !prev ||
+        (prev.modelId && modelId !== prev.modelId) ||
+        outputTokens < prev.outputTokens ||
+        now < prev.ts
+      ) {
+        setThreadSample(threadId, {
+          modelId,
+          ts: now,
+          outputTokens,
+          inputTokens,
+          wasActive: isActive,
+        });
         return undefined;
       }
+      prev.modelId = modelId;
 
       const rawDt = now - prev.ts;
       const dOut = outputTokens - prev.outputTokens;
@@ -191,6 +206,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
           // without poisoning EMA or losing the updated token baseline.
           if (instOut > CODEX_MAX_PLAUSIBLE_OUT_TPS) {
             setThreadSample(threadId, {
+              modelId,
               ts: now,
               outputTokens,
               inputTokens,
@@ -217,6 +233,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
           const emaTotal = smooth(instTotal, prev.emaTotal);
 
           setThreadSample(threadId, {
+            modelId,
             ts: now,
             lastBurstTs: now,
             outputTokens,
@@ -237,7 +254,13 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
 
         if (dt > maxDeltaMs) {
           // Stale gap: reset baseline and drop stale EMA
-          setThreadSample(threadId, { ts: now, outputTokens, inputTokens, wasActive: isActive });
+          setThreadSample(threadId, {
+            modelId,
+            ts: now,
+            outputTokens,
+            inputTokens,
+            wasActive: isActive,
+          });
           return undefined;
         }
 
@@ -262,6 +285,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
       if (isActive) {
         const nextTs = prev.wasActive ? prev.ts : now;
         setThreadSample(threadId, {
+          modelId,
           ts: nextTs,
           outputTokens,
           inputTokens: prev.wasActive ? prev.inputTokens : inputTokens,
@@ -277,6 +301,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
       // in case Codex emits `token_count` immediately after flipping `agent.state` to idle.
       if (prev.wasActive) {
         setThreadSample(threadId, {
+          modelId,
           ts: prev.ts,
           outputTokens,
           inputTokens: prev.inputTokens,
@@ -297,6 +322,7 @@ export function createCodexSpeedTracker(options?: CodexSpeedTrackerOptions): Cod
 
       // Truly idle: advance baseline while keeping recent EMA steady
       setThreadSample(threadId, {
+        modelId,
         ts: now,
         outputTokens,
         inputTokens,

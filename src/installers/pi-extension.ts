@@ -301,6 +301,13 @@ export default function xstatuslineExtension(pi: any) {
   let lastTurnDurationMs: number | undefined;
   let llmCallStartedAt = 0;
   let llmStreamStartedAt = 0;
+  let firstDelta = 0;
+  let lastDelta = 0;
+  let wallStart = 0;
+  const speedBatches: Array<{
+    ms: number; apiMs: number; wallMs: number;
+    input: number; output: number; streamed: boolean; firstToken: boolean;
+  }> = [];
   let totalApiDurationMs = 0;
   let lastSpeed:
     | { output_tok_per_sec?: number; input_tok_per_sec?: number; total_tok_per_sec?: number }
@@ -749,7 +756,7 @@ export default function xstatuslineExtension(pi: any) {
             }
           : {}),
       },
-      ...(lastSpeed ? { speed: lastSpeed } : {}),
+      ...(lastSpeed ? { speed: lastSpeed, speed_batches: speedBatches } : {}),
       agent_state: resolvedAgentState,
       pending_input_count: hasPending ? 1 : 0,
       tool_confirmation_pending: toolConfirmationPending,
@@ -995,6 +1002,8 @@ export default function xstatuslineExtension(pi: any) {
     sessionStartedAt = Date.now();
     totalApiDurationMs = 0;
     lastSpeed = undefined;
+    speedBatches.length = 0;
+    firstDelta = lastDelta = wallStart = 0;
     lastTurnDurationMs = undefined;
     turnStartedAt = 0;
     turnEndedAt = 0;
@@ -1025,6 +1034,7 @@ export default function xstatuslineExtension(pi: any) {
     // An unsettled run is being retried or continued: keep its start time.
     if (turnStartedAt === 0) {
       turnStartedAt = Date.now();
+      wallStart = turnStartedAt;
     }
     turnEndedAt = 0;
     scheduleRender(0);
@@ -1049,6 +1059,7 @@ export default function xstatuslineExtension(pi: any) {
 
   pi.on("turn_start", (_event: any, ctx: any) => {
     activeCtx = ctx;
+    firstDelta = lastDelta = 0;
     llmCallStartedAt = Date.now();
     llmStreamStartedAt = 0;
     scheduleRender(DEBOUNCE_MS);
@@ -1071,6 +1082,7 @@ export default function xstatuslineExtension(pi: any) {
   pi.on("message_start", (event: any, ctx: any) => {
     activeCtx = ctx;
     if (event?.message?.role === "assistant") {
+      firstDelta = lastDelta = 0;
       llmStreamStartedAt = Date.now();
       if (llmCallStartedAt === 0) {
         llmCallStartedAt = llmStreamStartedAt;
@@ -1081,7 +1093,14 @@ export default function xstatuslineExtension(pi: any) {
   // Fires for every streamed delta: only act on state changes.
   pi.on("message_update", (event: any, ctx: any) => {
     const type = event?.assistantMessageEvent?.type;
-    if (typeof type !== "string" || activeToolCount > 0) return;
+    if (typeof type !== "string") return;
+    // Track content even if a tool is running concurrently. Ignore lifecycle events.
+    if (llmCallStartedAt > 0 && /^(text|thinking|toolcall)_delta$/.test(type) &&
+        typeof event.assistantMessageEvent.delta === "string" && event.assistantMessageEvent.delta.length) {
+      lastDelta = Date.now();
+      if (!firstDelta) firstDelta = lastDelta;
+    }
+    if (activeToolCount > 0) return;
     const next =
       type === "thinking_start" || type === "thinking_delta"
         ? "thinking"
@@ -1111,16 +1130,25 @@ export default function xstatuslineExtension(pi: any) {
         if (usage && typeof usage === "object" && requestMs > 0) {
           const rate = (tokens: number, ms: number) => Math.round((tokens / (ms / 1000)) * 10) / 10;
           const out = asNum(usage.output);
-          const inp = asNum(usage.input);
+          const inp = asNum(usage.input) + asNum(usage.cacheRead) + asNum(usage.cacheWrite);
           const tot = asNum(usage.totalTokens) || inp + out;
           // Output is generated while streaming; input is processed before the first token.
-          const outMs = streamMs > 0 ? streamMs : requestMs;
+          const streamed = firstDelta > 0 && lastDelta > firstDelta && out > 1;
+          const outMs = streamed ? lastDelta - firstDelta : streamMs > 0 ? streamMs : requestMs;
+          if (out > 0) {
+            speedBatches.push({
+              input: inp, output: out, ms: outMs, apiMs: requestMs,
+              wallMs: wallStart ? now - wallStart : requestMs, streamed, firstToken: streamed,
+            });
+            if (speedBatches.length > 128) speedBatches.shift();
+          }
           lastSpeed = {
-            ...(out > 0 ? { output_tok_per_sec: rate(out, outMs) } : {}),
+            ...(out > 0 ? { output_tok_per_sec: rate(streamed ? out - 1 : out, outMs) } : {}),
             ...(inp > 0 ? { input_tok_per_sec: rate(inp, requestMs) } : {}),
             ...(tot > 0 ? { total_tok_per_sec: rate(tot, requestMs) } : {}),
           };
         }
+        wallStart = now;
         llmCallStartedAt = 0;
         llmStreamStartedAt = 0;
       }
@@ -1172,6 +1200,11 @@ export default function xstatuslineExtension(pi: any) {
     "session_info_changed",
   ]) {
     pi.on(ev, (_event: any, ctx: any) => {
+      if (ev === "model_select" || ev === "session_tree") {
+        speedBatches.length = 0;
+        lastSpeed = {};
+        wallStart = firstDelta = lastDelta = 0;
+      }
       activeCtx = ctx;
       cachedStats = null;
       scheduleRender(0);

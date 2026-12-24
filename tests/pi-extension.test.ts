@@ -236,6 +236,30 @@ describe('Pi extension runtime', () => {
     });
   });
 
+  it('measures first to last nonempty Pi content deltas and clears history when switching models', async () => {
+    const pi = await startHost();
+    await pi.emit('agent_start');
+    await pi.emit('turn_start');
+    await pi.emit('message_start', { message: { role: 'assistant' } });
+    clock += 100;
+    await pi.emit('message_update', { assistantMessageEvent: { type: 'text_delta', delta: '' } });
+    clock += 400;
+    await pi.emit('message_update', {
+      assistantMessageEvent: { type: 'thinking_delta', delta: 'a' },
+    });
+    clock += 1000;
+    await pi.emit('message_update', { assistantMessageEvent: { type: 'text_delta', delta: 'b' } });
+    clock += 500;
+    await pi.emit('message_end', assistantMessage(100, 300, 100, 101));
+    const payload = await pi.snapshot();
+    expect(payload.speed.output_tok_per_sec).toBe(100);
+    expect(payload.speed_batches).toMatchObject([
+      { ms: 1000, apiMs: 2000, input: 500, streamed: true },
+    ]);
+    await pi.emit('model_select');
+    expect((await pi.snapshot()).speed_batches).toEqual([]);
+  });
+
   it('replaces the previous stream speed on short and unmeasurable assistant calls', async () => {
     const pi = await startHost();
     for (const [ms, tokens, expected] of [

@@ -3028,8 +3028,8 @@ describe('Claude context-scoped totals token speed', () => {
     // 10 turns x 400 out (deduped per message.id) / 40s API time = 100 tok/s, not 400 / 40s = 10
     expect(enriched.speed).toEqual({
       outputTokPerSec: 100,
-      inputTokPerSec: 1.25,
-      totalTokPerSec: 101.25,
+      inputTokPerSec: 12626.25,
+      totalTokPerSec: 12726.25,
       source: 'api-duration',
     });
   });

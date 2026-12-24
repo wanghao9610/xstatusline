@@ -4,6 +4,7 @@ import {
   getTokenCacheSemantics,
 } from '../adapters/shared.js';
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
+import { selectSpeed } from '../core/throughput.js';
 import type { PromptCacheMissCause, WidgetContext, WidgetDefinition } from '../core/types.js';
 import {
   buildWidgetSegment,
@@ -140,6 +141,46 @@ function formatMissCause(cause: PromptCacheMissCause | undefined): string {
   return parts.join(', ');
 }
 
+/** Compute each displayed input and total from counters of the same scope.
+ * Adapter inputs can be uncached while the host total is cache-inclusive. */
+function tokenCounts(ctx: WidgetContext, turn: boolean) {
+  const t = ctx.status.tokens;
+  if (!t) return {};
+  const semantics = getTokenCacheSemantics(t);
+  const input = toNonNeg(turn ? t.turnInput : t.input);
+  const output = toNonNeg(turn ? t.turnOutput : t.output);
+  const read = toNonNeg(turn ? t.turnCachedRead : t.cachedRead);
+  const write = toNonNeg(turn ? t.turnCachedWrite : t.cachedWrite);
+  const total = turn ? undefined : toNonNeg(t.total);
+  const fromTotal =
+    total !== undefined && output !== undefined && total >= output + (input ?? 0)
+      ? total - output
+      : undefined;
+  const cache =
+    !turn && semantics?.cacheScope === 'turn' && semantics.totalsScope === 'session'
+      ? 0
+      : (read ?? 0) + (write ?? 0);
+  const inclusive =
+    (turn ? semantics?.turnInputIncludesCache : semantics?.inputIncludesCache) ??
+    (ctx.status.harness.id === 'codex' ||
+      (ctx.status.harness.id === 'grok' && (input ?? 0) >= cache));
+  const fullInput = inclusive ? Math.max(input ?? 0, cache) : (input ?? 0) + cache;
+  const hasInput = input !== undefined || read !== undefined || write !== undefined;
+  const displayedInput =
+    !turn && semantics
+      ? (fromTotal ??
+        (semantics.cacheScope === 'session' ? semantics.sessionCacheTotalInput : undefined) ??
+        (hasInput ? fullInput : undefined))
+      : turn && hasInput
+        ? fullInput
+        : input;
+  return {
+    input: displayedInput,
+    output,
+    total: total ?? (hasInput || output !== undefined ? fullInput + (output ?? 0) : undefined),
+  };
+}
+
 export const tokensInputWidget: WidgetDefinition = {
   type: 'tokens-input',
   name: 'Input Tokens',
@@ -151,7 +192,7 @@ export const tokensInputWidget: WidgetDefinition = {
   supportsRawValue: true,
   supportsCustomLabel: true,
   render(widgetConfig, ctx) {
-    const rawCount = ctx.status.tokens?.input;
+    const rawCount = tokenCounts(ctx, widgetConfig.scope === 'turn').input;
     const hasCount = rawCount !== undefined && Number.isFinite(rawCount);
     if (!hasCount && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
@@ -161,7 +202,8 @@ export const tokensInputWidget: WidgetDefinition = {
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
-    const formatted = formatTokens(count, widgetConfig, ctx);
+    const formatted =
+      !hasCount && widgetConfig.scope === 'turn' ? '—' : formatTokens(count, widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const text = raw ? formatted : `in ${formatted}`;
     return buildWidgetSegment(widgetConfig, ctx, {
@@ -185,7 +227,7 @@ export const tokensOutputWidget: WidgetDefinition = {
   supportsRawValue: true,
   supportsCustomLabel: true,
   render(widgetConfig, ctx) {
-    const rawCount = ctx.status.tokens?.output;
+    const rawCount = tokenCounts(ctx, widgetConfig.scope === 'turn').output;
     const hasCount = rawCount !== undefined && Number.isFinite(rawCount);
     if (!hasCount && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
@@ -195,7 +237,8 @@ export const tokensOutputWidget: WidgetDefinition = {
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
-    const formatted = formatTokens(count, widgetConfig, ctx);
+    const formatted =
+      !hasCount && widgetConfig.scope === 'turn' ? '—' : formatTokens(count, widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const text = raw ? formatted : `out ${formatted}`;
     return buildWidgetSegment(widgetConfig, ctx, {
@@ -221,9 +264,10 @@ export const tokensCachedWidget: WidgetDefinition = {
   defaultOptions: { showIcon: true },
   render(widgetConfig, ctx) {
     const t = ctx.status.tokens;
-    const read = toNonNeg(t?.cachedRead);
-    const directWrite = toNonNeg(t?.cachedWrite);
-    const nativeCacheWrite = toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
+    const turn = widgetConfig.scope === 'turn';
+    const read = toNonNeg(turn ? t?.turnCachedRead : t?.cachedRead);
+    const directWrite = toNonNeg(turn ? t?.turnCachedWrite : t?.cachedWrite);
+    const nativeCacheWrite = turn ? undefined : toNonNeg(ctx.status.promptCache?.cacheWriteTokens);
     const semantics = getTokenCacheSemantics(t);
     // Avoid mixing turn-scoped `cachedRead` with session-cumulative `promptCache.cacheWriteTokens`.
     const isTurnOnlyCachedRead =
@@ -235,16 +279,24 @@ export const tokensCachedWidget: WidgetDefinition = {
           t?.turnCachedRead !== undefined &&
           read === toNonNeg(t.turnCachedRead)));
     const write = directWrite ?? (isTurnOnlyCachedRead ? undefined : nativeCacheWrite);
-    const hasCached = read !== undefined || write !== undefined;
+    const hasCached =
+      widgetConfig.mode === 'read'
+        ? read !== undefined
+        : widgetConfig.mode === 'write'
+          ? write !== undefined
+          : read !== undefined || write !== undefined;
     if (!hasCached && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
     }
-    const total = hasCached ? (read ?? 0) + (write ?? 0) : 0;
+    const total =
+      (widgetConfig.mode === 'write' ? 0 : (read ?? 0)) +
+      (widgetConfig.mode === 'read' ? 0 : (write ?? 0));
     const isZero = !hasCached || total <= 0;
     if (widgetConfig.hideWhenZero === true && isZero) {
       return null;
     }
-    const formatted = formatTokens(total, widgetConfig, ctx);
+    const formatted =
+      !hasCached && widgetConfig.scope === 'turn' ? '—' : formatTokens(total, widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.cache : '';
     const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
@@ -270,26 +322,7 @@ export const tokensTotalWidget: WidgetDefinition = {
   supportsRawValue: true,
   supportsCustomLabel: true,
   render(widgetConfig, ctx) {
-    const t = ctx.status.tokens;
-    let rawTotal = t?.total;
-    if (rawTotal === undefined && t) {
-      const inp = toNonNeg(t.input);
-      const out = toNonNeg(t.output);
-      const cr = toNonNeg(t.cachedRead);
-      const cw = toNonNeg(t.cachedWrite);
-      if (inp !== undefined || out !== undefined || cr !== undefined || cw !== undefined) {
-        const semantics = getTokenCacheSemantics(t);
-        const cacheSum = (cr ?? 0) + (cw ?? 0);
-        const isInclusive =
-          semantics?.inputIncludesCache ??
-          (ctx.status.harness.id === 'codex' ||
-            (ctx.status.harness.id === 'grok' && inp !== undefined && inp >= cacheSum));
-        rawTotal = isInclusive
-          ? Math.max(inp ?? 0, cacheSum) + (out ?? 0)
-          : (inp ?? 0) + (out ?? 0) + cacheSum;
-      }
-    }
-
+    const rawTotal = tokenCounts(ctx, widgetConfig.scope === 'turn').total;
     const hasTotal = rawTotal !== undefined && Number.isFinite(rawTotal);
     if (!hasTotal && !isHarnessCompatible(this.compat, ctx.status.harness.id)) {
       return null;
@@ -300,7 +333,8 @@ export const tokensTotalWidget: WidgetDefinition = {
       return null;
     }
 
-    const formatted = formatTokens(total, widgetConfig, ctx);
+    const formatted =
+      !hasTotal && widgetConfig.scope === 'turn' ? '—' : formatTokens(total, widgetConfig, ctx);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     const defaultIcon =
       widgetConfig.showIcon === true && ctx.icons.style !== 'text' ? ctx.icons.tokens : '';
@@ -328,7 +362,9 @@ export const tokenSpeedWidget: WidgetDefinition = {
   supportsCustomLabel: true,
   defaultOptions: { mode: 'output', style: 'default', precision: 1, showIcon: true },
   render(widgetConfig, ctx) {
-    const speed = ctx.status.speed;
+    const measurement = widgetConfig.measurement ?? 'decode';
+    const selected = selectSpeed(ctx.status.speed, measurement, widgetConfig.windowSeconds);
+    const speed = selected?.speed;
     const mode = widgetConfig.mode ?? 'output';
     const rawValue = speed
       ? mode === 'input'
@@ -350,16 +386,20 @@ export const tokenSpeedWidget: WidgetDefinition = {
 
     const effectiveValue = hasSpeed ? rawValue : 0;
     const precision = widgetConfig.precision ?? 1;
-    const numStr = hasCustomNumberFormat('speed', widgetConfig, ctx)
-      ? formatMetricNumber(effectiveValue, 'speed', widgetConfig, ctx.config)
-      : effectiveValue.toFixed(precision);
+    const marker = hasSpeed && widgetConfig.showEstimate && selected?.estimated ? '~' : '';
+    const numStr =
+      !hasSpeed && (widgetConfig.measurement || widgetConfig.showEstimate)
+        ? '—'
+        : hasCustomNumberFormat('speed', widgetConfig, ctx)
+          ? formatMetricNumber(effectiveValue, 'speed', widgetConfig, ctx.config)
+          : effectiveValue.toFixed(precision);
     const raw = isEffectiveRawValue(widgetConfig, ctx);
     let text: string;
     if (raw) {
-      text = numStr;
+      text = marker + numStr;
     } else {
       const unit = widgetConfig.style === 'compact' ? 't/s' : 'tok/s';
-      const core = `${numStr} ${unit}`;
+      const core = `${marker}${numStr} ${unit}`;
       const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.speed : '';
       const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
       text = withIcon(glyph, core);

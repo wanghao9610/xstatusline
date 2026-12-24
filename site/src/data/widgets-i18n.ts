@@ -405,7 +405,7 @@ export const WIDGETS_BILINGUAL: Record<WidgetType, WidgetBilingualMeta> = {
     nameZh: '输入 Token',
     descEn: 'Session input tokens, cache-inclusive (in + out = tot), including subagent transcripts/rollouts',
     descZh: '会话输入 Token（含缓存，满足 in + out = tot，包含 subagent 汇总）',
-    keyOptions: 'hideWhenZero, numberFormat, rawValue',
+    keyOptions: 'scope: session | turn, hideWhenZero, numberFormat, rawValue',
     sampleSnippet: { id: 'w-tokens-input', type: 'tokens-input' },
   },
   'tokens-output': {
@@ -415,7 +415,7 @@ export const WIDGETS_BILINGUAL: Record<WidgetType, WidgetBilingualMeta> = {
     nameZh: '输出 Token',
     descEn: 'Session output tokens including subagent transcripts and child-thread rollouts',
     descZh: '会话输出 Token（含 subagent 汇总）',
-    keyOptions: 'hideWhenZero, numberFormat, rawValue',
+    keyOptions: 'scope: session | turn, hideWhenZero, numberFormat, rawValue',
     sampleSnippet: { id: 'w-tokens-output', type: 'tokens-output' },
   },
   'tokens-cached': {
@@ -424,8 +424,8 @@ export const WIDGETS_BILINGUAL: Record<WidgetType, WidgetBilingualMeta> = {
     nameEn: 'Cached Tokens',
     nameZh: '缓存 Token',
     descEn: 'Prompt cache read + write token count (💾 12.4k)',
-    descZh: 'Prompt Cache 读写命中 Token 计数（💾 12.4k）',
-    keyOptions: 'showIcon (true), hideWhenZero, numberFormat, rawValue',
+    descZh: 'Prompt Cache 读写 Token 计数（💾 12.4k）',
+    keyOptions: 'scope: session | turn, mode: read | write | both, showIcon (true), hideWhenZero, numberFormat, rawValue',
     sampleSnippet: { id: 'w-tokens-cached', type: 'tokens-cached', showIcon: true },
   },
   'tokens-total': {
@@ -435,7 +435,7 @@ export const WIDGETS_BILINGUAL: Record<WidgetType, WidgetBilingualMeta> = {
     nameZh: '总 Token',
     descEn: 'Total session tokens (cache-inclusive input + output), subagents included',
     descZh: '会话总 Token（含缓存输入 + 输出），包含 subagent',
-    keyOptions: 'showIcon (false), hideWhenZero, numberFormat, rawValue',
+    keyOptions: 'scope: session | turn, showIcon (false), hideWhenZero, numberFormat, rawValue',
     sampleSnippet: { id: 'w-tokens-total', type: 'tokens-total' },
   },
   'token-speed': {
@@ -443,9 +443,9 @@ export const WIDGETS_BILINGUAL: Record<WidgetType, WidgetBilingualMeta> = {
     category: 'model-context',
     nameEn: 'Token Speed',
     nameZh: 'Token 吞吐率',
-    descEn: 'Token throughput (⚡ 48.2 tok/s) from API duration, rolling transcript window, Pi turn stream timing, or Codex MCP delta',
-    descZh: 'Token 吞吐率（⚡ 48.2 tok/s），支持 API 耗时 / Transcript 滚动窗口 / Pi 单轮流式计时 / Codex MCP 增量',
-    keyOptions: 'mode: output | input | total, style: default | compact, precision (1), windowSeconds (0-3600), showIcon, hideWhenZero, numberFormat',
+    descEn: 'Token throughput (⚡ 48.2 tok/s) from API duration, rolling transcript window, Pi turn stream timing, or Codex rollout timing with MCP fallback',
+    descZh: 'Token 吞吐率（⚡ 48.2 tok/s），支持 API 耗时 / Transcript 滚动窗口 / Pi 流式计时 / Codex 会话日志与 MCP 增量',
+    keyOptions: 'measurement: decode | api | wall, showEstimate, mode: output | input | total, style: default | compact, precision (1), windowSeconds (0-3600), showIcon, hideWhenZero, numberFormat',
     sampleSnippet: { id: 'w-token-speed', type: 'token-speed', mode: 'output', style: 'default' },
   },
   'cache-rate': {

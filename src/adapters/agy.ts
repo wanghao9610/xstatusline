@@ -457,7 +457,8 @@ export function parseAgyPayload(
   const cachedWrite = turnCachedWrite;
   const tokensTotal =
     tokensInput !== undefined || tokensOutput !== undefined
-      ? (tokensInput ?? 0) + (tokensOutput ?? 0)
+      ? (totalInputTokens === undefined ? (derivedTurnUsedTokens ?? 0) : (tokensInput ?? 0)) +
+        (tokensOutput ?? 0)
       : undefined;
 
   const tokens =

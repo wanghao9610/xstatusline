@@ -72,6 +72,7 @@ type BooleanWidgetKey =
   | 'showPace'
   | 'showTtl'
   | 'showMisses'
+  | 'showEstimate'
   | 'showForecast'
   | 'showLimitEta'
   | 'showRoles'
@@ -1178,14 +1179,14 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       key: 'windowSeconds',
       label: 'Rolling Window',
       options: [
-        { value: 0, display: '0 (session)' },
+        { value: 0, display: '0 (all available samples)' },
         { value: 30, display: '30s' },
         { value: 60, display: '60s' },
         { value: 300, display: '300s (5m)' },
         { value: 900, display: '900s (15m)' },
         { value: 3600, display: '3600s (1h)' },
       ],
-      getValue: (w) => w.windowSeconds ?? 0,
+      getValue: (w) => w.windowSeconds ?? 30,
       setValue: (w, val) => ({ ...w, windowSeconds: val as number }),
     });
     fields.push({
@@ -1203,29 +1204,61 @@ export function buildFieldsForWidget(widget: WidgetConfig): FieldDef[] {
       label: 'Hide When Zero',
       defaultValue: false,
     });
-  } else if (widget.type === 'tokens-cached') {
-    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: true });
+    fields.push({
+      kind: 'cycle',
+      key: 'measurement',
+      label: 'Timing',
+      options: [
+        { value: 'decode', display: 'Generation (best available)' },
+        { value: 'api', display: 'API time' },
+        { value: 'wall', display: 'Elapsed time' },
+      ],
+      getValue: (w) => w.measurement ?? 'decode',
+      setValue: (w, val) => ({ ...w, measurement: val as 'decode' | 'api' | 'wall' }),
+    });
+    fields.push({
+      kind: 'boolean',
+      key: 'showEstimate',
+      label: 'Mark Estimated Speed',
+      defaultValue: false,
+    });
+  } else if (
+    ['tokens-input', 'tokens-output', 'tokens-total', 'tokens-cached'].includes(widget.type)
+  ) {
+    if (widget.type === 'tokens-cached' || widget.type === 'tokens-total') {
+      fields.push({
+        kind: 'boolean',
+        key: 'showIcon',
+        label: 'Show Icon',
+        defaultValue: widget.type === 'tokens-cached',
+      });
+    }
     fields.push({
       kind: 'boolean',
       key: 'hideWhenZero',
       label: 'Hide When Zero',
       defaultValue: false,
     });
-  } else if (widget.type === 'tokens-input' || widget.type === 'tokens-output') {
     fields.push({
-      kind: 'boolean',
-      key: 'hideWhenZero',
-      label: 'Hide When Zero',
-      defaultValue: false,
+      kind: 'cycle',
+      key: 'scope',
+      label: 'Token Scope',
+      options: [
+        { value: 'session', display: 'session' },
+        { value: 'turn', display: 'latest call' },
+      ],
+      getValue: (w) => w.scope ?? 'session',
+      setValue: (w, val) => ({ ...w, scope: val as string }),
     });
-  } else if (widget.type === 'tokens-total') {
-    fields.push({ kind: 'boolean', key: 'showIcon', label: 'Show Icon', defaultValue: false });
-    fields.push({
-      kind: 'boolean',
-      key: 'hideWhenZero',
-      label: 'Hide When Zero',
-      defaultValue: false,
-    });
+    if (widget.type === 'tokens-cached')
+      fields.push({
+        kind: 'cycle',
+        key: 'mode',
+        label: 'Cache Tokens',
+        options: ['both', 'read', 'write'].map((value) => ({ value, display: value })),
+        getValue: (w) => w.mode ?? 'both',
+        setValue: (w, val) => ({ ...w, mode: val as string }),
+      });
   } else if (widget.type === 'cache-rate') {
     fields.push({
       kind: 'cycle',
