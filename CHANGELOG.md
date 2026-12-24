@@ -4,6 +4,18 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] - 2026-12-24
+
+### Added
+
+- Choose `decode`, `api` or `wall` timing for `token-speed` in settings or the TUI. Each widget can use its own window. Set `showEstimate: true` to mark estimated generation rates with `~`. An unavailable explicit measurement displays as `—`.
+- Set `scope` to `session` or `turn` on input, output, total and cached token widgets. Cached tokens can show reads, writes or both.
+
+### Fixed
+
+- Codex now uses response timing when available and avoids subtracting first-token latency from earlier reasoning. Claude Code and Grok track API usage deltas. Antigravity separates planner time from elapsed time. Pi tracks nonempty streaming deltas. Run `xsl install pi` and reload the extension to enable the new Pi timing data.
+- Input and total token widgets account for cache reads and writes once, including when the host reports only the latest call.
+
 ## [0.8.2] - 2026-12-24
 
 ### Fixed
