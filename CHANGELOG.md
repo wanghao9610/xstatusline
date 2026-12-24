@@ -4,6 +4,14 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] - 2026-12-24
+
+### Fixed
+
+- **Codex token speed** now uses matching rollout batches from the current turn, counts overlapping tool waits once, and falls back to MCP deltas. The default window covers 30 seconds of active time. Short turns and stale speed samples no longer distort the next measurement.
+- **Claude Code, Antigravity, Grok and Pi token speed** now handle timing gaps more accurately. Claude preserves measured API timing, Antigravity excludes idle gaps before user input, Grok accounts for paired tool waits and delayed usage updates, and Pi clears stale rates on unmeasurable calls. Reload the managed Pi extension after updating it with `xsl install pi`.
+- **Prompt cache hit rates** now distinguish session totals from individual calls and avoid double-counting cached input. Pi uses cumulative counts for session rates, and Codex keeps the parent cache denominator when adding subagent tokens. Missing turn rates no longer inherit session rates. Positive rates below 0.5% display as `<1%` with default formatting.
+
 ## [0.8.1] - 2026-12-22
 
 ### Fixed
