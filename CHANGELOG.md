@@ -4,6 +4,13 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-24
+
+### Fixed
+
+- Codex now returns the previous status line when a refresh takes longer than 150 ms and lets the render finish in the background. The first render retains its 700 ms budget.
+- Queued Codex status line reads now count time spent waiting toward their timeout, reducing delays when polls overlap.
+
 ## [0.8.3] - 2026-12-24
 
 ### Added
