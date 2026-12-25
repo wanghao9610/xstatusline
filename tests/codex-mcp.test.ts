@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createCodexMcpRenderFn } from '../src/commands/mcp-cmd.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { runPipeline } from '../src/core/pipeline.js';
@@ -180,6 +180,73 @@ describe('Codex MCP Server robustness (src/mcp/codex-server.ts)', () => {
     expect(responses).toHaveLength(1);
     expect(responses[0]?.id).toBe('req-42');
     expect(responses[0]?.error?.code).toBe(-32601);
+  });
+
+  it('serves a warm frame promptly, then publishes the late refresh', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const handler = createCodexMcpHandler(async () => {
+        if (++calls === 1) return 'first';
+        if (calls === 2) {
+          await new Promise((resolve) => setTimeout(resolve, 450));
+          return 'updated';
+        }
+        throw new Error('probe failed');
+      });
+      const read = (id: number) =>
+        handler({
+          jsonrpc: '2.0',
+          id,
+          method: 'resources/read',
+          params: {
+            uri: CODEX_RESOURCE_URI,
+            _meta: { [CODEX_STATE_META_KEY]: { thread: { id: 'A' } } },
+          },
+        });
+      await read(1);
+      const response = vi.fn();
+      void read(2).then(response);
+      await vi.advanceTimersByTimeAsync(160);
+      expect(response).toHaveBeenCalledTimes(1);
+      expect(response.mock.calls[0][0].result.contents[0].text).toBe('"first"');
+      await vi.advanceTimersByTimeAsync(300);
+      expect((await read(3))?.result).toMatchObject({ contents: [{ text: '"updated"' }] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts queue time against the read timeout', async () => {
+    vi.useFakeTimers();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies: number[] = [];
+    output.on('data', (chunk: Buffer) => replies.push(JSON.parse(chunk.toString()).id));
+    const server = startCodexMcpServer(
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return 'tree';
+      },
+      { input, output, renderTimeoutMs: 500 },
+    );
+    try {
+      for (const id of [1, 2]) {
+        input.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'resources/read',
+            id,
+            params: { uri: CODEX_RESOURCE_URI },
+          }) + '\n',
+        );
+      }
+      await vi.advanceTimersByTimeAsync(510);
+      expect(replies).toEqual([1, 2]);
+    } finally {
+      server.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('rejects oversized JSON-RPC lines cleanly and serializes/coalesces overlapping resources/read polls', async () => {

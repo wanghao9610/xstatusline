@@ -14,6 +14,7 @@ export const MAX_JSONRPC_LINE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_SERVER_NAME = 'xstatusline';
 const DEFAULT_SERVER_VERSION = APP_VERSION;
 const DEFAULT_RENDER_TIMEOUT_MS = 700;
+const WARM_RENDER_TIMEOUT_MS = 150;
 const MAX_SAFE_RENDER_TIMEOUT_MS = 750;
 const DEFAULT_EMA_ALPHA = 0.4;
 const MIN_SPEED_DELTA_MS = 500;
@@ -1011,7 +1012,7 @@ function createCodexMcpHandlerInternal(
   renderFn: CodexRenderFn,
   options?: CodexMcpHandlerOptions,
   onGoodTree?: (tree: CodexUiTree) => void,
-): (message: unknown) => Promise<JsonRpcResponse | null> {
+): (message: unknown, receivedAt?: number) => Promise<JsonRpcResponse | null> {
   const serverName = options?.name ?? DEFAULT_SERVER_NAME;
   const serverVersion = options?.version ?? DEFAULT_SERVER_VERSION;
   const renderTimeoutMs = Math.min(
@@ -1020,10 +1021,14 @@ function createCodexMcpHandlerInternal(
   );
 
   let lastGoodTree: CodexUiTree = null;
+  let lastGoodThread: unknown;
   let latestReadSeq = 0;
   let lastGoodSeq = 0;
 
-  return async (message: unknown): Promise<JsonRpcResponse | null> => {
+  return async (
+    message: unknown,
+    receivedAt = performance.now(),
+  ): Promise<JsonRpcResponse | null> => {
     if (!isRecord(message)) {
       return {
         jsonrpc: '2.0',
@@ -1179,6 +1184,8 @@ function createCodexMcpHandlerInternal(
 
       const meta = isRecord(params._meta) ? params._meta : undefined;
       const rawState = meta?.[CODEX_STATE_META_KEY];
+      const threadId =
+        isRecord(rawState) && isRecord(rawState.thread) ? rawState.thread.id : undefined;
       const readSeq = ++latestReadSeq;
 
       const commitGoodTree = (value: CodexUiTree | undefined): CodexUiTree => {
@@ -1186,6 +1193,7 @@ function createCodexMcpHandlerInternal(
         // Only update `lastGoodTree` if no newer poll has already committed a fresher tree.
         if (readSeq >= lastGoodSeq) {
           lastGoodTree = nextTree;
+          lastGoodThread = threadId;
           lastGoodSeq = readSeq;
           onGoodTree?.(nextTree);
         }
@@ -1199,8 +1207,15 @@ function createCodexMcpHandlerInternal(
         // Avoid unhandled rejection if the timeout fires before `renderPromise` rejects.
         renderPromise.catch(() => {});
 
+        // Keep the cold-start budget for width discovery. Once warm, serve the previous
+        // frame promptly and let slow probes refresh it for the next poll.
+        const warm = lastGoodTree !== null && threadId === lastGoodThread;
+        const budget =
+          warm && options?.renderTimeoutMs === undefined ? WARM_RENDER_TIMEOUT_MS : renderTimeoutMs;
+        // Serialized reads share their deadline with time already spent in the queue.
+        const remainingMs = Math.max(0, budget - (performance.now() - receivedAt));
         const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
-          timer = setTimeout(() => resolve({ timedOut: true }), renderTimeoutMs);
+          timer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
           timer.unref?.();
         });
 
@@ -1212,7 +1227,7 @@ function createCodexMcpHandlerInternal(
         if (!result.timedOut) {
           uiTree = commitGoodTree(result.value);
         } else {
-          // Attach a post-timeout continuation so a 700-999ms render still updates
+          // Attach a post-timeout continuation so a slow render still updates
           // `lastGoodTree` (guarded by `readSeq >= lastGoodSeq`) and `lastGoodReadText`
           // when it finishes, preventing permanently blank/frozen footers.
           void renderPromise.then(
@@ -1299,6 +1314,7 @@ export function startCodexMcpServer(
   let closedSettled = false;
   let activeReadRunning = false;
   let pendingRead: {
+    receivedAt: number;
     parsed: unknown;
     requestId: string | number | null;
     isNotification: boolean;
@@ -1332,6 +1348,7 @@ export function startCodexMcpServer(
   };
 
   const runSerializedReads = (initial: {
+    receivedAt: number;
     parsed: unknown;
     requestId: string | number | null;
     isNotification: boolean;
@@ -1341,7 +1358,7 @@ export function startCodexMcpServer(
       let current: typeof initial | null = initial;
       while (current !== null && !stopped) {
         try {
-          const response = await handler(current.parsed);
+          const response = await handler(current.parsed, current.receivedAt);
           if (response !== null) {
             writeResponse(response);
           }
@@ -1390,7 +1407,7 @@ export function startCodexMcpServer(
         : null;
 
     if (isRecord(parsed) && parsed.method === 'resources/read') {
-      const entry = { parsed, requestId, isNotification };
+      const entry = { parsed, requestId, isNotification, receivedAt: performance.now() };
       if (activeReadRunning) {
         if (pendingRead !== null && !pendingRead.isNotification) {
           writeResponse({
