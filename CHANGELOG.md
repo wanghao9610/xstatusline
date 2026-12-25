@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Codex now returns the previous status line when a refresh takes longer than 150 ms and lets the render finish in the background. The first render retains its 700 ms budget.
 - Queued Codex status line reads now count time spent waiting toward their timeout, reducing delays when polls overlap.
+- Five-hour and weekly usage indicators now accept confirmed decreases within a reset window while filtering stale readings from other sessions.
 
 ## [0.8.3] - 2026-12-24
 
