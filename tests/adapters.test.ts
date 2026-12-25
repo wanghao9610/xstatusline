@@ -3746,6 +3746,185 @@ describe('Enrichers (cache, git, transcript)', () => {
     expect(nextWindow.quotas?.fiveHour?.usedPercent).toBe(10);
   });
 
+  it('accepts same-window lower usedPercent after same-session increase, confirmation dwell, or guard window expiry without thrashing disk or extending TTL', async () => {
+    const cacheDir = createTempDir('xsl-startup-banked-drop-');
+    const now = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const fiveHourResetsAt = now + 4 * 3_600_000;
+    const weeklyResetsAt = now + 5 * 86_400_000;
+
+    const makeStatus = (
+      sessionId: string | undefined,
+      fiveHourPct: number,
+      weeklyPct?: number,
+      resetsAt: number = fiveHourResetsAt,
+    ) =>
+      parsePayload(
+        {
+          ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+          cwd: '/repo',
+          model: { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+          rate_limits: {
+            five_hour: {
+              used_percentage: fiveHourPct,
+              resets_at: Math.floor(resetsAt / 1000),
+            },
+            ...(weeklyPct !== undefined
+              ? {
+                  seven_day: {
+                    used_percentage: weeklyPct,
+                    resets_at: Math.floor(weeklyResetsAt / 1000),
+                  },
+                }
+              : {}),
+          },
+        },
+        { harness: 'claude', now },
+      );
+
+    const readCacheRaw = () => {
+      const file = fs.readdirSync(cacheDir).find((f) => f.endsWith('.json'))!;
+      return fs.readFileSync(path.join(cacheDir, file), 'utf8');
+    };
+
+    // 1. Seed 85% fiveHour / 40% weekly from active session B
+    await enrichStartupCache(makeStatus('session-b', 85, 40), { cacheDir, now });
+
+    // 2. Banked reset / plan expansion accrues 3% in session B (same resetsAt):
+    //    first lower reading is held as pending; tiny float jitter (+0.02%) does NOT rewrite disk or extend fiveHourUpdatedAt.
+    const firstDrop = await enrichStartupCache(makeStatus('session-b', 3, 40), {
+      cacheDir,
+      now: now + 5_000,
+    });
+    expect(firstDrop.quotas?.fiveHour?.usedPercent).toBe(85);
+    const afterFirstDropRaw = readCacheRaw();
+    const afterFirstDropParsed = JSON.parse(afterFirstDropRaw);
+    expect(afterFirstDropParsed.value.quotas.fiveHourUpdatedAt).toBe(now);
+    expect(afterFirstDropParsed.value.quotas.fiveHourPendingDrop).toBeDefined();
+    expect(afterFirstDropParsed.value.quotas.weeklyPendingDrop).toBeUndefined();
+
+    const jitterTick = await enrichStartupCache(makeStatus('session-b', 3.02, 40), {
+      cacheDir,
+      now: now + 10_000,
+    });
+    expect(jitterTick.quotas?.fiveHour?.usedPercent).toBe(85);
+    expect(readCacheRaw()).toBe(afterFirstDropRaw);
+
+    // 3. Same session reports strictly increasing lower usage (4% > 3% + 0.05) -> accepted immediately & pending cleared!
+    const increasingDrop = await enrichStartupCache(makeStatus('session-b', 4, 40), {
+      cacheDir,
+      now: now + 15_000,
+    });
+    expect(increasingDrop.quotas?.fiveHour?.usedPercent).toBe(4);
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop).toBeUndefined();
+
+    // 4. Two DIFFERENT idle sessions (A: 15%, C: 25%) below cached 55% do NOT prematurely trigger the increase rule,
+    //    nor rewrite disk on alternating/repeated ticks; active B re-reporting 55% clears pending.
+    await enrichStartupCache(makeStatus('session-b', 55, 40), { cacheDir, now: now + 20_000 });
+    expect(
+      (await enrichStartupCache(makeStatus('idle-a', 15, 40), { cacheDir, now: now + 25_000 }))
+        .quotas?.fiveHour?.usedPercent,
+    ).toBe(55);
+    const afterIdleARaw = readCacheRaw();
+    expect(
+      (await enrichStartupCache(makeStatus('idle-c', 25, 40), { cacheDir, now: now + 30_000 }))
+        .quotas?.fiveHour?.usedPercent,
+    ).toBe(55);
+    expect(readCacheRaw()).toBe(afterIdleARaw);
+    // Active B confirming 55% clears pending drop
+    await enrichStartupCache(makeStatus('session-b', 55, 40), { cacheDir, now: now + 35_000 });
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop).toBeUndefined();
+
+    // 5. Sustained constant lower reading (2%) is accepted after confirmation dwell (2m), independent from weekly
+    expect(
+      (await enrichStartupCache(makeStatus('session-a', 2, 40), { cacheDir, now: now + 40_000 }))
+        .quotas?.fiveHour?.usedPercent,
+    ).toBe(55);
+    expect(
+      (await enrichStartupCache(makeStatus('session-a', 2, 40), { cacheDir, now: now + 159_999 }))
+        .quotas?.fiveHour?.usedPercent,
+    ).toBe(55);
+    const confirmedConstant = await enrichStartupCache(makeStatus('session-a', 2, 40), {
+      cacheDir,
+      now: now + 160_000,
+    });
+    expect(confirmedConstant.quotas?.fiveHour?.usedPercent).toBe(2);
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop).toBeUndefined();
+
+    // 6. Guard window expiry (3m): a single lower reading after 3m of no higher value is accepted immediately
+    await enrichStartupCache(makeStatus('session-b', 80, 40), { cacheDir, now: now + 200_000 });
+    const afterGuardWindow = await enrichStartupCache(makeStatus('session-c', 6, 40), {
+      cacheDir,
+      now: now + 200_000 + 3 * 60_000,
+    });
+    expect(afterGuardWindow.quotas?.fiveHour?.usedPercent).toBe(6);
+
+    // 7. Custom shorter ttlMs clamps guard window, and weekly pending drops stay independent of fiveHour
+    await enrichStartupCache(makeStatus('session-b', 70, 40), {
+      cacheDir,
+      now: now + 400_000,
+      ttlMs: 120_000,
+    });
+    const afterShortTtlGuard = await enrichStartupCache(makeStatus('session-c', 5, 40), {
+      cacheDir,
+      now: now + 460_000,
+      ttlMs: 60_000,
+    });
+    expect(afterShortTtlGuard.quotas?.fiveHour?.usedPercent).toBe(5);
+
+    // Independent weekly pending drop: fiveHour rises while weekly drops -> fiveHour accepted, weekly held
+    await enrichStartupCache(makeStatus('session-b', 20, 60), { cacheDir, now: now + 500_000 });
+    const mixedUpdate = await enrichStartupCache(makeStatus('session-a', 25, 10), {
+      cacheDir,
+      now: now + 505_000,
+    });
+    expect(mixedUpdate.quotas?.fiveHour?.usedPercent).toBe(25);
+    expect(mixedUpdate.quotas?.weekly?.usedPercent).toBe(60);
+    const mixedParsed = JSON.parse(readCacheRaw()).value.quotas;
+    expect(mixedParsed.fiveHourPendingDrop).toBeUndefined();
+    expect(mixedParsed.weeklyPendingDrop).toBeDefined();
+
+    // Missing resetsAt bypasses guard immediately even inside the guard window
+    const noResetStatus = parsePayload(
+      {
+        session_id: 'session-a',
+        cwd: '/repo',
+        model: { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+        rate_limits: {
+          five_hour: { used_percentage: 2 },
+        },
+      },
+      { harness: 'claude', now: now + 510_000 },
+    );
+    const noResetResult = await enrichStartupCache(noResetStatus, {
+      cacheDir,
+      now: now + 510_000,
+    });
+    expect(noResetResult.quotas?.fiveHour?.usedPercent).toBe(2);
+
+    // Clock skew backward (future firstSeenAt on disk) is ignored and replaced cleanly
+    await enrichStartupCache(makeStatus('session-b', 80, 40), { cacheDir, now: now + 600_000 });
+    const cacheFile = path.join(
+      cacheDir,
+      fs.readdirSync(cacheDir).find((f) => f.endsWith('.json'))!,
+    );
+    const skewed = JSON.parse(readCacheRaw());
+    skewed.value.quotas.fiveHourPendingDrop = {
+      usedPercent: 3,
+      resetsAtMs: fiveHourResetsAt,
+      firstSeenAt: now + 900_000, // in the future
+      sessionHash: 'deadbeef',
+    };
+    fs.writeFileSync(cacheFile, JSON.stringify(skewed), 'utf8');
+    const afterSkew = await enrichStartupCache(makeStatus('session-a', 4, 40), {
+      cacheDir,
+      now: now + 605_000,
+    });
+    expect(afterSkew.quotas?.fiveHour?.usedPercent).toBe(80);
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop.firstSeenAt).toBe(
+      now + 605_000,
+    );
+  });
+
   it('keeps quotas.fiveHour undefined on weekly-only subscriptions across Claude, Codex, and AGY without cross-entry bleed', () => {
     const now = Date.UTC(2026, 11, 21, 12, 0, 0);
     const weeklyResetSec = Math.floor((now + 4 * 86_400_000) / 1000);

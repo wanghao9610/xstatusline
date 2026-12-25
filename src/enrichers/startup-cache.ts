@@ -12,6 +12,9 @@ const STARTUP_CACHE_NAMESPACE = 'startup';
 const DEFAULT_STARTUP_CACHE_TTL_MS = 900_000; // 15 minutes
 const MIN_HEARTBEAT_REWRITE_MS = 60_000;
 const SAME_RESET_WINDOW_JITTER_MS = 2 * 60 * 1_000; // ±2 minutes
+const SAME_WINDOW_REGRESSION_GUARD_MS = 3 * 60 * 1_000; // 3 minutes
+const LOWER_DROP_CONFIRM_MS = 2 * 60 * 1_000; // 2 minutes
+const PENDING_DROP_EPSILON = 0.05;
 const MAX_CACHED_MODELS = 10;
 const MAX_QUOTA_SCOPES = 8;
 const ELIGIBLE_HARNESSES = new Set(['claude', 'agy', 'codex']);
@@ -27,6 +30,16 @@ export interface StartupCacheOptions {
   ttlMs?: number;
 }
 
+interface PendingQuotaDrop {
+  usedPercent: number;
+  /** Reset timestamp (epoch ms) of the pending lower reading. */
+  resetsAtMs: number;
+  /** Epoch ms when this lower-value sequence was first observed (never extended while waiting). */
+  firstSeenAt: number;
+  /** Optional hashed session ID that initiated the lower-value sequence. */
+  sessionHash?: string;
+}
+
 interface CachedQuotaPair {
   fiveHour?: QuotaBucket;
   weekly?: QuotaBucket;
@@ -34,6 +47,10 @@ interface CachedQuotaPair {
   fiveHourUpdatedAt?: number;
   /** Epoch ms when `weekly` was last observed live (prevents Turn-0/cross-scope writes extending TTL). */
   weeklyUpdatedAt?: number;
+  /** Tracks a recent same-window lower `fiveHour` reading to distinguish real drops from stale panes. */
+  fiveHourPendingDrop?: PendingQuotaDrop;
+  /** Tracks a recent same-window lower `weekly` reading to distinguish real drops from stale panes. */
+  weeklyPendingDrop?: PendingQuotaDrop;
 }
 
 interface StartupCacheRecord {
@@ -44,11 +61,17 @@ interface StartupCacheRecord {
   maxTokensByModel?: Record<string, number>;
 }
 
+function hashIdentifier(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 8);
+}
+
 function getQuotaScopeKey(status: NormalizedStatusContext): string {
   const email = status.harness.accountEmail?.trim().toLowerCase();
-  const acctSuffix = email
-    ? `:${crypto.createHash('sha256').update(email).digest('hex').slice(0, 8)}`
-    : '';
+  const acctSuffix = email ? `:${hashIdentifier(email)}` : '';
   if (status.harness.id === 'agy') {
     const family =
       detectModelFamily([status.model?.id, status.model?.displayName].filter(Boolean).join(' ')) ??
@@ -74,6 +97,10 @@ function stampPairFallbackTimestamps(
     ...(pair.weekly ? { weekly: pair.weekly } : {}),
     ...(fiveHourUpdatedAt !== undefined ? { fiveHourUpdatedAt } : {}),
     ...(weeklyUpdatedAt !== undefined ? { weeklyUpdatedAt } : {}),
+    ...(pair.fiveHour && pair.fiveHourPendingDrop
+      ? { fiveHourPendingDrop: pair.fiveHourPendingDrop }
+      : {}),
+    ...(pair.weekly && pair.weeklyPendingDrop ? { weeklyPendingDrop: pair.weeklyPendingDrop } : {}),
   };
 }
 
@@ -84,6 +111,10 @@ function stripPairTimestamps(pair: CachedQuotaPair | undefined): CachedQuotaPair
   return {
     ...(pair.fiveHour ? { fiveHour: pair.fiveHour } : {}),
     ...(pair.weekly ? { weekly: pair.weekly } : {}),
+    ...(pair.fiveHour && pair.fiveHourPendingDrop
+      ? { fiveHourPendingDrop: pair.fiveHourPendingDrop }
+      : {}),
+    ...(pair.weekly && pair.weeklyPendingDrop ? { weeklyPendingDrop: pair.weeklyPendingDrop } : {}),
   };
 }
 
@@ -172,40 +203,124 @@ function parseResetsAtMs(resetsAt: number | string | undefined): number | undefi
   return undefined;
 }
 
-function isSameResetWindow(a: QuotaBucket, b: QuotaBucket): boolean {
-  const aMs = parseResetsAtMs(a.resetsAt);
-  const bMs = parseResetsAtMs(b.resetsAt);
-  if (aMs === undefined || bMs === undefined) {
-    return false;
-  }
-  return Math.abs(aMs - bMs) <= SAME_RESET_WINDOW_JITTER_MS;
+function isValidPendingQuotaDrop(
+  pending: PendingQuotaDrop | undefined,
+  now: number,
+): pending is PendingQuotaDrop {
+  return (
+    pending !== undefined &&
+    typeof pending === 'object' &&
+    pending !== null &&
+    Number.isFinite(pending.usedPercent) &&
+    pending.usedPercent > 0 &&
+    Number.isFinite(pending.resetsAtMs) &&
+    pending.resetsAtMs > 0 &&
+    Number.isFinite(pending.firstSeenAt) &&
+    pending.firstSeenAt <= now &&
+    (pending.sessionHash === undefined || typeof pending.sessionHash === 'string')
+  );
 }
 
 /**
  * Prevent an idle session holding stale in-memory quota utilization from downgrading a fresher
  * higher `usedPercent` written by an active sibling session within the same `resetsAt` window
- * (±2m jitter). Still allows new `resetsAt` windows and explicit `usedPercent === 0` drops
- * (e.g. banked-reset / quota top-up).
+ * (±2m jitter). Allows real lower readings (e.g. banked reset / quota compensation / plan
+ * expansion with small non-zero usage accrued) without locking for the full 15-minute TTL:
+ * - Immediate bypass for new `resetsAt` windows, missing/invalid `resetsAt`, or `usedPercent <= 0`.
+ * - Immediate bypass once the cached higher value is older than `SAME_WINDOW_REGRESSION_GUARD_MS`.
+ * - Immediate confirmation when the same session reports strictly increasing usage above the
+ *   pending lower baseline (beyond float/rounding jitter).
+ * - Confirmation after `LOWER_DROP_CONFIRM_MS` of sustained lower readings.
  */
 function shouldPreferCachedQuota(
   live: QuotaBucket | undefined,
   cached: QuotaBucket | undefined,
   cachedUpdatedAt: number | undefined,
+  prevPending: PendingQuotaDrop | undefined,
+  sessionHash: string | undefined,
   now: number,
-): boolean {
+  ttlMs: number,
+): { preferCached: boolean; nextPending?: PendingQuotaDrop } {
   if (!live || !cached) {
-    return false;
+    return { preferCached: false };
   }
   if (!Number.isFinite(live.usedPercent) || !Number.isFinite(cached.usedPercent)) {
-    return false;
+    return { preferCached: false };
   }
   if (cachedUpdatedAt === undefined || !Number.isFinite(cachedUpdatedAt) || cachedUpdatedAt > now) {
-    return false;
+    return { preferCached: false };
   }
   if (live.usedPercent <= 0) {
-    return false;
+    return { preferCached: false };
   }
-  return isSameResetWindow(live, cached) && cached.usedPercent > live.usedPercent;
+  const liveResetsAtMs = parseResetsAtMs(live.resetsAt);
+  const cachedResetsAtMs = parseResetsAtMs(cached.resetsAt);
+  if (
+    liveResetsAtMs === undefined ||
+    cachedResetsAtMs === undefined ||
+    Math.abs(liveResetsAtMs - cachedResetsAtMs) > SAME_RESET_WINDOW_JITTER_MS
+  ) {
+    return { preferCached: false };
+  }
+  if (cached.usedPercent <= live.usedPercent) {
+    return { preferCached: false };
+  }
+
+  const guardWindowMs = Math.min(SAME_WINDOW_REGRESSION_GUARD_MS, ttlMs);
+  if (now - cachedUpdatedAt >= guardWindowMs) {
+    return { preferCached: false };
+  }
+
+  const confirmWindowMs = Math.min(LOWER_DROP_CONFIRM_MS, guardWindowMs);
+  const activePending =
+    isValidPendingQuotaDrop(prevPending, now) &&
+    Math.abs(prevPending.resetsAtMs - liveResetsAtMs) <= SAME_RESET_WINDOW_JITTER_MS &&
+    now - prevPending.firstSeenAt < guardWindowMs
+      ? prevPending
+      : undefined;
+
+  if (!activePending) {
+    return {
+      preferCached: true,
+      nextPending: {
+        usedPercent: live.usedPercent,
+        resetsAtMs: liveResetsAtMs,
+        firstSeenAt: now,
+        ...(sessionHash !== undefined ? { sessionHash } : {}),
+      },
+    };
+  }
+
+  if (
+    sessionHash !== undefined &&
+    activePending.sessionHash === sessionHash &&
+    live.usedPercent > activePending.usedPercent + PENDING_DROP_EPSILON
+  ) {
+    return { preferCached: false };
+  }
+
+  if (now - activePending.firstSeenAt >= confirmWindowMs) {
+    return { preferCached: false };
+  }
+
+  if (
+    sessionHash !== undefined &&
+    activePending.sessionHash === sessionHash &&
+    live.usedPercent < activePending.usedPercent - PENDING_DROP_EPSILON
+  ) {
+    return {
+      preferCached: true,
+      nextPending: {
+        ...activePending,
+        usedPercent: live.usedPercent,
+      },
+    };
+  }
+
+  return {
+    preferCached: true,
+    nextPending: activePending,
+  };
 }
 
 function isBucketStillValid(
@@ -434,18 +549,42 @@ export async function enrichStartupCache(
     const liveFiveHour = status.quotas?.fiveHour;
     const liveWeekly = status.quotas?.weekly;
     const hasLiveRollingQuota = liveFiveHour !== undefined || liveWeekly !== undefined;
-    const preferCachedFiveHour = shouldPreferCachedQuota(
+    const sessionHash = hashIdentifier(status.session.id);
+    const prevFiveHourPendingDrop = validCachedFiveHour
+      ? scopedCachedQuotas?.fiveHourPendingDrop
+      : undefined;
+    const prevWeeklyPendingDrop = validCachedWeekly
+      ? scopedCachedQuotas?.weeklyPendingDrop
+      : undefined;
+    const fiveHourDecision = shouldPreferCachedQuota(
       liveFiveHour,
       validCachedFiveHour,
       prevFiveHourUpdatedAt,
+      prevFiveHourPendingDrop,
+      sessionHash,
       now,
+      ttlMs,
     );
-    const preferCachedWeekly = shouldPreferCachedQuota(
+    const weeklyDecision = shouldPreferCachedQuota(
       liveWeekly,
       validCachedWeekly,
       prevWeeklyUpdatedAt,
+      prevWeeklyPendingDrop,
+      sessionHash,
       now,
+      ttlMs,
     );
+    const preferCachedFiveHour = fiveHourDecision.preferCached;
+    const preferCachedWeekly = weeklyDecision.preferCached;
+    const nextFiveHourPendingDrop = hasLiveRollingQuota
+      ? fiveHourDecision.nextPending
+      : prevFiveHourPendingDrop;
+    const nextWeeklyPendingDrop = hasLiveRollingQuota
+      ? weeklyDecision.nextPending
+      : prevWeeklyPendingDrop;
+    const pendingDropChanged =
+      !deepEqual(scopedCachedQuotas?.fiveHourPendingDrop, nextFiveHourPendingDrop) ||
+      !deepEqual(scopedCachedQuotas?.weeklyPendingDrop, nextWeeklyPendingDrop);
     const effectiveLiveFiveHour = preferCachedFiveHour ? undefined : liveFiveHour;
     const effectiveLiveWeekly = preferCachedWeekly ? undefined : liveWeekly;
     const dropsCachedQuota =
@@ -459,14 +598,16 @@ export async function enrichStartupCache(
         ? status.contextWindow.maxTokens
         : undefined;
 
-    // 1. Persist any fresh live quotas or model maxTokens (skipping redundant rewrites when
-    //    structurally identical and recently written to avoid disk thrashing on 1Hz MCP polls).
-    //    When a live rolling quota snapshot omits a sibling bucket (e.g. weekly-only subscriptions
-    //    without a 5h limit), evict that stale sibling bucket from the scope cache instead of keeping it.
+    // 1. Persist any fresh live quotas, pending drop state, or model maxTokens (skipping redundant
+    //    rewrites when structurally identical and recently written to avoid disk thrashing on 1Hz
+    //    MCP polls). When a live rolling quota snapshot omits a sibling bucket (e.g. weekly-only
+    //    subscriptions without a 5h limit), evict that stale sibling bucket from the scope cache
+    //    instead of keeping it.
     if (
       effectiveLiveFiveHour ||
       effectiveLiveWeekly ||
       dropsCachedQuota ||
+      pendingDropChanged ||
       (liveMaxTokens !== undefined && modelKey)
     ) {
       const mergedFiveHour = hasLiveRollingQuota
@@ -496,6 +637,12 @@ export async function enrichStartupCache(
                 : {}),
               ...(nextWeeklyUpdatedAt !== undefined
                 ? { weeklyUpdatedAt: nextWeeklyUpdatedAt }
+                : {}),
+              ...(mergedFiveHour && nextFiveHourPendingDrop
+                ? { fiveHourPendingDrop: nextFiveHourPendingDrop }
+                : {}),
+              ...(mergedWeekly && nextWeeklyPendingDrop
+                ? { weeklyPendingDrop: nextWeeklyPendingDrop }
                 : {}),
             }
           : undefined;
