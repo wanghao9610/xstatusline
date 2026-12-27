@@ -8,6 +8,13 @@ import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { parsePayload } from '../adapters/registry.js';
 import { getContextWindowMeta } from '../adapters/shared.js';
+import {
+  applyAgyOrchestratorEffort,
+  isAgyOrchestratorModel,
+  readAgyOrchestratorSettingsAsync,
+  resolveSettingsRoleEfforts,
+  type ResolvedSettingsRoleEfforts,
+} from '../enrichers/agy-orchestrator.js';
 import { trackApiSpeed } from '../enrichers/api-speed.js';
 import { getDefaultCacheDir } from '../enrichers/cache.js';
 import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
@@ -688,6 +695,18 @@ export async function runPipeline(
     const needCacheAnchor =
       status.harness.id === 'claude' && (activeWidgets.has('cache-timer') || hasCacheRateWithTtl);
     const needSessionName = activeWidgets.has('session-name') && !status.session.name;
+    const needEffortDisplay =
+      activeWidgets.has('effort') ||
+      activeWidgets.has('thinking') ||
+      resolvedConfig.lines.some((line) =>
+        line.some((w) => w.type === 'model' && w.showReasoning !== false),
+      );
+    const needAgyOrchestratorEffort =
+      status.harness.id === 'agy' &&
+      needEffortDisplay &&
+      !status.session.effort &&
+      !status.model?.reasoningEffort &&
+      isAgyOrchestratorModel(status.model?.id, status.model?.displayName);
     const fallbackCacheTtlSeconds = resolveFallbackCacheTtlSeconds(resolvedConfig);
     const needGrokUsage =
       status.harness.id === 'grok' &&
@@ -722,8 +741,27 @@ export async function runPipeline(
       }
     }
 
+    let agyOrchestratorSettingsRoles: ResolvedSettingsRoleEfforts | undefined;
+    if (needAgyOrchestratorEffort) {
+      const agySettingsOutcome = await raceWithDeadline(
+        readAgyOrchestratorSettingsAsync(options?.env ? { env: options.env } : undefined),
+        softDeadlineMs,
+        null,
+      );
+      agyOrchestratorSettingsRoles = resolveSettingsRoleEfforts(
+        agySettingsOutcome.value,
+        status.model?.id,
+        status.model?.displayName,
+      );
+    }
+    const needAgyOrchestratorModels = Boolean(
+      agyOrchestratorSettingsRoles &&
+      (!agyOrchestratorSettingsRoles.plannerEffort || !agyOrchestratorSettingsRoles.executorEffort),
+    );
+
     const statusBeforeEnrich = status;
     const grokTools: [number, number][] = [];
+    const agyPlannerModels: string[] = [];
     const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
       await Promise.allSettled([
         needVcs
@@ -762,6 +800,12 @@ export async function runPipeline(
             needSessionTokens,
             needCacheAnchor,
             needSessionName,
+            ...(needAgyOrchestratorModels
+              ? {
+                  needAgyOrchestratorModels: true,
+                  onAgyPlannerModel: (model: string) => agyPlannerModels.push(model),
+                }
+              : {}),
             ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
             ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
             ...(options?.env ? { env: options.env } : {}),
@@ -829,6 +873,10 @@ export async function runPipeline(
         ...(trVal.speed ? { speed: trVal.speed } : {}),
         contextWindow: trVal.contextWindow,
       };
+    }
+
+    if (agyOrchestratorSettingsRoles) {
+      status = applyAgyOrchestratorEffort(status, agyOrchestratorSettingsRoles, agyPlannerModels);
     }
 
     if (activeWidgets.has('token-speed') && statusBeforeEnrich.speed === status.speed) {

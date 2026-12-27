@@ -54,19 +54,38 @@ const DEFAULT_EFFORT_LEVEL_COLORS: Record<string, string> = {
   max: 'danger',
 };
 
-function wrapEffortBrackets(value: string, brackets: WidgetConfig['brackets']): string {
+function getEffortBracketPair(brackets: WidgetConfig['brackets']): [string, string] {
   switch (brackets) {
     case '()':
-      return `(${value})`;
+      return ['(', ')'];
     case '[]':
-      return `[${value}]`;
+      return ['[', ']'];
     case '{}':
-      return `{${value}}`;
+      return ['{', '}'];
     case '<>':
-      return `<${value}>`;
+      return ['<', '>'];
     default:
-      return value;
+      return ['', ''];
   }
+}
+
+function wrapEffortBrackets(value: string, brackets: WidgetConfig['brackets']): string {
+  const [open, close] = getEffortBracketPair(brackets);
+  return open || close ? `${open}${value}${close}` : value;
+}
+
+function splitDualEffort(effort: string): [string, string] | null {
+  if (!effort.includes('/')) {
+    return null;
+  }
+  const parts = effort
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length !== 2) {
+    return null;
+  }
+  return [parts[0]!, parts[1]!];
 }
 
 function resolveEffortColor(effort: string, levelColors: WidgetConfig['levelColors']): string {
@@ -911,9 +930,61 @@ export const effortWidget: WidgetDefinition = {
       return null;
     }
     const raw = isEffectiveRawValue(widgetConfig, ctx);
-    const wrapped = wrapEffortBrackets(effort, widgetConfig.brackets);
     const defaultIcon = widgetConfig.showIcon !== false ? ctx.icons.effort : '';
     const glyph = resolveWidgetGlyph(widgetConfig, defaultIcon);
+    const dualParts = splitDualEffort(effort);
+
+    if (dualParts) {
+      const [plannerEffort, executorEffort] = dualParts;
+      const plannerFg = resolveEffortColor(plannerEffort, widgetConfig.levelColors);
+      const executorFg = resolveEffortColor(executorEffort, widgetConfig.levelColors);
+      const effectiveColorLevel = Math.min(
+        colorLevelToNumber(ctx.config.colorLevel),
+        ctx.status.terminal.colorLevel,
+      ) as 0 | 1 | 2 | 3;
+      const useDualLevelColors =
+        Boolean(widgetConfig.levelColors) &&
+        !widgetConfig.fg &&
+        !ctx.config.globalFg &&
+        effectiveColorLevel > 0;
+
+      if (useDualLevelColors) {
+        const plannerCode = ansiColorCode(plannerFg, false, effectiveColorLevel, ctx.theme);
+        const executorCode = ansiColorCode(executorFg, false, effectiveColorLevel, ctx.theme);
+        const sepCode = ansiColorCode('muted', false, effectiveColorLevel, ctx.theme);
+        if (plannerCode || executorCode) {
+          const coloredCore = `${plannerCode}${plannerEffort}${sepCode}/${executorCode}${executorEffort}`;
+          let text: string;
+          if (raw) {
+            text = coloredCore;
+          } else {
+            const [openB, closeB] = getEffortBracketPair(widgetConfig.brackets);
+            const wrapped =
+              openB || closeB ? `${sepCode}${openB}${coloredCore}${sepCode}${closeB}` : coloredCore;
+            text = withIcon(glyph, wrapped);
+          }
+
+          return buildWidgetSegment(widgetConfig, ctx, {
+            text,
+            runsColored: true,
+            defaultPriority: this.defaultPriority,
+            defaultFg: plannerFg,
+            meta: { codexColor: 'status-mode', effort },
+          });
+        }
+      }
+
+      const wrapped = wrapEffortBrackets(effort, widgetConfig.brackets);
+      const text = raw ? effort : withIcon(glyph, wrapped);
+      return buildWidgetSegment(widgetConfig, ctx, {
+        text,
+        defaultPriority: this.defaultPriority,
+        defaultFg: plannerFg,
+        meta: { codexColor: 'status-mode', effort },
+      });
+    }
+
+    const wrapped = wrapEffortBrackets(effort, widgetConfig.brackets);
     const text = raw ? effort : withIcon(glyph, wrapped);
     const defaultFg = resolveEffortColor(effort, widgetConfig.levelColors);
 

@@ -55,6 +55,10 @@ export interface TranscriptEnrichOptions {
   needCacheAnchor?: boolean;
   /** Force reading transcript for session title records (`custom-title`/`ai-title`/`agent-name`/`summary`) when `session.name` is unset. */
   needSessionName?: boolean;
+  /** Force reading AGY transcript head+tail to collect `PLANNER_RESPONSE` model IDs for Orchestrator effort inference. */
+  needAgyOrchestratorModels?: boolean;
+  /** Callback invoked chronologically for each non-sidechain AGY `PLANNER_RESPONSE` record with a `model` string. */
+  onAgyPlannerModel?: (model: string) => void;
   /** Fallback prompt-cache TTL in seconds (default `300`, e.g. `3600` for 1h). */
   fallbackCacheTtlSeconds?: number;
   /** Deterministic reference timestamp (epoch ms) for rolling speed window and cache anchor checks. */
@@ -2355,6 +2359,8 @@ function needsTranscriptEnrichment(
     status.promptCache?.expiresAt === undefined &&
     status.promptCache?.warm === undefined;
   const wantSessionName = Boolean(options?.needSessionName) && !status.session.name;
+  const wantAgyOrchestratorModels =
+    Boolean(options?.needAgyOrchestratorModels) && status.harness.id === 'agy';
 
   return (
     missingDuration ||
@@ -2368,6 +2374,7 @@ function needsTranscriptEnrichment(
     wantSessionCache ||
     wantCacheAnchor ||
     wantSessionName ||
+    wantAgyOrchestratorModels ||
     wantsSessionTokenTotals(status, options)
   );
 }
@@ -2433,16 +2440,33 @@ export async function enrichTranscript(
       const headBuf = Buffer.allocUnsafe(headLen);
       const { bytesRead } = await handle.read(headBuf, 0, headLen, 0);
       const headLines = headBuf.subarray(0, bytesRead).toString('utf8').split('\n');
+      const collectHeadAgyModels =
+        status.harness.id === 'agy' && Boolean(options?.onAgyPlannerModel);
       for (const line of headLines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
         try {
           const parsed = JSON.parse(trimmed);
           if (isRecord(parsed)) {
-            const ts = extractTimestampMs(parsed);
-            if (ts !== undefined) {
-              firstTimestampMs = ts;
-              break;
+            if (firstTimestampMs === undefined) {
+              const ts = extractTimestampMs(parsed);
+              if (ts !== undefined) {
+                firstTimestampMs = ts;
+                if (!collectHeadAgyModels) {
+                  break;
+                }
+              }
+            }
+            if (
+              collectHeadAgyModels &&
+              !isSidechainRecord(parsed) &&
+              !isApiErrorRecord(parsed) &&
+              (asString(parsed.type) ?? '').toUpperCase() === 'PLANNER_RESPONSE'
+            ) {
+              const stepModel = asString(parsed.model);
+              if (stepModel) {
+                options!.onAgyPlannerModel!(stepModel);
+              }
             }
           }
         } catch {
@@ -2552,6 +2576,19 @@ export async function enrichTranscript(
       const rawSubtype = (asString(parsed.subtype) ?? '').toLowerCase();
       const msgRole = extractMessageRole(parsed);
       const isNonTimingMeta = NON_TIMING_META_TYPES.has(rawType);
+
+      if (
+        isAgy &&
+        options?.onAgyPlannerModel &&
+        !isSidechain &&
+        !isApiError &&
+        rawType === 'PLANNER_RESPONSE'
+      ) {
+        const stepModel = asString(parsed.model);
+        if (stepModel) {
+          options.onAgyPlannerModel(stepModel);
+        }
+      }
 
       if (!isSidechain) {
         applyTranscriptTitleRecord(parsed, rawType, tailTitles);
