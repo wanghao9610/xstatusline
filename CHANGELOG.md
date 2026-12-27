@@ -4,6 +4,13 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] - 2026-12-27
+
+### Fixed
+
+- **AGY Orchestrator Thinking Effort Display**: Inferred Planner and Executor reasoning effort for Antigravity CLI Orchestrator sessions when the host statusline payload omits `model.effort`, using a per-role 3-tier fallback (`~/.gemini/antigravity-cli/settings.json` `orchestrator.planner`/`executor` with planner family conflict detection → active `transcript.jsonl` `PLANNER_RESPONSE` model suffixes via head-peek and tail scan, filtering helper models such as `flash-lite` and handling same-model different-effort handoffs → official AGY default `high`). Equal roles collapse to a single value (e.g. `high`), while distinct roles render as `planner/executor` (e.g. `xhigh/medium`) across `effort`, `model`, and `thinking` widgets while keeping native `model.effort` highest priority and leaving non-Orchestrator models untouched.
+- **Dual-Role `effort` Widget Level Coloring**: Styled slash-delimited dual-role effort values (`xhigh/medium`) with independent per-level semantic colors and muted separators/brackets under `levelColors` without mid-segment SGR resets, preserving Powerline backgrounds and degrading cleanly under `NO_COLOR`, explicit `fg`, and plain-text output.
+
 ## [0.9.2] - 2026-12-27
 
 ### Fixed
