@@ -4,6 +4,14 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-27
+
+### Fixed
+
+- **Multi-Session Quota Preservation Across Stale Sibling Omissions**: Startup quota caching now preserves and hydrates valid cached 5-hour/weekly windows when an idle sibling session omits a window alongside a stale or unchanged sibling bucket (preventing multi-session Claude Code, Codex, and AGY panes from wiping `5h` to `5h --` and breaking Turn-0 hydration or regression protection). Explicit window disablement (`disabled: true` / `enabled: false`), new sibling reset windows, higher or confirmed-lower sibling usage, and omissions sustained past the confirmation/guard window still evict immediately.
+- **Expired Live Quota Window Guard**: Prevented already-expired live quota windows (`resetsAt <= now`) from overwriting unexpired cached windows (`resetsAt > now`).
+- **Claude & AGY Quota Parsing Alignment**: Added `remaining_percentage` fallback and ISO-8601 `resets_at` parsing for Claude `rate_limits` windows, and aligned AGY `enabled: false` and active-family disablement metadata handling with Claude and Codex.
+
 ## [0.9.0] - 2026-12-27
 
 ### Fixed
