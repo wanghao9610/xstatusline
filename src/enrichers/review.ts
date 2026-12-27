@@ -9,7 +9,7 @@ import type {
   PullRequestInfo,
 } from '../core/types.js';
 import { getDefaultCacheDir, readCache, readCacheEntry, writeCache } from './cache.js';
-import { resolveWorkspaceCwd } from './git.js';
+import { resolveWorkspaceCwdAsync } from './git.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -63,6 +63,8 @@ export interface ReviewEnrichOptions {
   needCiChecks?: boolean;
   /** Injectable command executor for unit tests. */
   execCommand?: ReviewCommandExecutor;
+  /** Optional observer invoked when `softTimeoutMs` expires during workspace or CLI lookup. */
+  onSoftTimeout?: () => void;
 }
 
 interface CachedReviewLookup {
@@ -859,7 +861,48 @@ export async function enrichReview(
       return status;
     }
 
-    const cwd = resolveWorkspaceCwd(status.workspace);
+    const startMs = performance.now();
+    const softTimeoutMs =
+      typeof options?.softTimeoutMs === 'number' &&
+      Number.isFinite(options.softTimeoutMs) &&
+      options.softTimeoutMs >= 0
+        ? Math.floor(options.softTimeoutMs)
+        : undefined;
+    const deadlineMs = softTimeoutMs !== undefined ? startMs + softTimeoutMs : undefined;
+
+    let cwd: string | undefined;
+    if (deadlineMs !== undefined && softTimeoutMs !== undefined && softTimeoutMs > 0) {
+      const remainingMs = Math.floor(deadlineMs - performance.now());
+      if (remainingMs <= 0) {
+        options?.onSoftTimeout?.();
+        return status;
+      }
+      const cwdPromise = resolveWorkspaceCwdAsync(status.workspace);
+      cwdPromise.catch(() => {});
+      let cwdTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
+          cwdTimer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
+          cwdTimer.unref?.();
+        });
+        const cwdOutcome = await Promise.race([
+          cwdPromise.then((value) => ({ timedOut: false as const, value })),
+          timeoutOutcome,
+        ]);
+        if (cwdOutcome.timedOut) {
+          options?.onSoftTimeout?.();
+          return status;
+        }
+        cwd = cwdOutcome.value;
+      } finally {
+        if (cwdTimer !== undefined) {
+          clearTimeout(cwdTimer);
+        }
+      }
+    } else {
+      cwd = await resolveWorkspaceCwdAsync(status.workspace);
+    }
+
     const rawHost = status.vcs?.remoteHost;
     const branch = status.vcs?.branch;
     if (!cwd || !rawHost || !branch) {
@@ -931,13 +974,6 @@ export async function enrichReview(
       now: options?.now,
     };
 
-    const softTimeoutMs =
-      typeof options?.softTimeoutMs === 'number' &&
-      Number.isFinite(options.softTimeoutMs) &&
-      options.softTimeoutMs >= 0
-        ? Math.floor(options.softTimeoutMs)
-        : undefined;
-
     if (softTimeoutMs === undefined) {
       const pr = await executeReviewLookup(lookupParams);
       return applyResolvedPr(status, existingPr, pr);
@@ -974,11 +1010,12 @@ export async function enrichReview(
       }
     }
 
-    if (softTimeoutMs > 0) {
+    const remainingMs = deadlineMs !== undefined ? Math.floor(deadlineMs - performance.now()) : 0;
+    if (remainingMs > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
-          timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
+          timer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
           timer.unref?.();
         });
         const outcome = await Promise.race([
@@ -995,6 +1032,7 @@ export async function enrichReview(
       }
     }
 
+    options?.onSoftTimeout?.();
     const stalePr = positiveTtlMs > 0 ? readStalePositiveReviewCache(cacheKey, options) : null;
     return applyResolvedPr(status, existingPr, stalePr);
   } catch {

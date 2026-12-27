@@ -371,6 +371,18 @@ describe('resolveCommandSpec & ownership detection', () => {
     expect(localCustomBin.command).toBe('/usr/local/bin/xsl');
     expect(localCustomBin.args).toEqual(['--harness', 'claude']);
     expect(localCustomBin.shellCommand).toBe('/usr/local/bin/xsl --harness claude');
+
+    // On POSIX, local node-script commands for agy/claude/grok prefix `exec `; win32 and codex do not
+    for (const h of ['agy', 'claude', 'grok'] as const) {
+      const posixLocal = resolveCommandSpec('local', h, '/tmp/my dir/cli.js', 'darwin');
+      expect(posixLocal.shellCommand.startsWith('exec ')).toBe(true);
+      expect(isXStatuslineCommand(posixLocal.shellCommand)).toBe(true);
+
+      const winLocal = resolveCommandSpec('local', h, '/tmp/my dir/cli.js', 'win32');
+      expect(winLocal.shellCommand.startsWith('exec ')).toBe(false);
+    }
+    const codexPosixLocal = resolveCommandSpec('local', 'codex', '/tmp/my dir/cli.js', 'darwin');
+    expect(codexPosixLocal.shellCommand.startsWith('exec ')).toBe(false);
   });
 
   it('accurately distinguishes xstatusline/xsl commands from custom hooks', () => {

@@ -1571,4 +1571,287 @@ describe('Git & JJ Resilience End-to-End Verification Suite', () => {
       jjWriteSpy.mockRestore();
     }
   });
+
+  it('Scenario 8: stays within soft budget on hung fs.promises.stat/readFile, avoids .jj parent walks for pure git/off, preserves colocated .jj precedence, and supports disabling slow-repo self-heal', async () => {
+    const cacheDir = createTempDir('xsl-scen8-cache-');
+    const hungPath = path.join(createTempDir('xsl-scen8-hung-'), 'workspace');
+    fs.mkdirSync(hungPath, { recursive: true });
+    const realStat = fs.promises.stat.bind(fs.promises);
+    const realReadFile = fs.promises.readFile.bind(fs.promises);
+
+    // 8a. Hung fs.promises.stat on workspace path during VCS enrichment:
+    //     returns AGY payload VCS fallback within budget, sets hasAbandonedChildren, and calls onForceExitNeeded.
+    const statHangSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (target, opts) => {
+      if (String(target).startsWith(hungPath)) {
+        return new Promise<never>(() => {});
+      }
+      return realStat(target, opts as Parameters<typeof realStat>[1]);
+    });
+    try {
+      const agyPayload = {
+        product: 'Antigravity',
+        cwd: hungPath,
+        workspace: { current_dir: hungPath },
+        vcs: { type: 'git', branch: 'feat/beegfs', dirty: true },
+        terminal_width: 140,
+      };
+      const t0 = performance.now();
+      const pipeRes = await runPipeline(agyPayload, {
+        harness: 'agy',
+        config: makeGitTestConfig(),
+        cacheDir,
+        gitSoftTimeoutMs: 60,
+        renderSoftTimeoutMs: 60,
+        gitExecutionMode: 'oneshot',
+      });
+      expect(performance.now() - t0).toBeLessThan(800);
+      expect(pipeRes.hasAbandonedChildren).toBe(true);
+      expect(pipeRes.status.vcs?.branch).toBe('feat/beegfs');
+      expect(pipeRes.plain).toContain('feat/beegfs');
+
+      let forceExitCalled = false;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      let renderedOut = '';
+      stdout.on('data', (chunk: Buffer | string) => {
+        renderedOut += chunk.toString();
+      });
+      stdin.end(JSON.stringify(agyPayload));
+
+      const t1 = performance.now();
+      const exitCode = await runRenderCommand({
+        harness: 'agy',
+        format: 'plain',
+        config: makeGitTestConfig(),
+        cacheDir,
+        gitSoftTimeoutMs: 60,
+        renderSoftTimeoutMs: 60,
+        stdin,
+        stdout,
+        onForceExitNeeded: () => {
+          forceExitCalled = true;
+        },
+      });
+      expect(exitCode).toBe(0);
+      expect(performance.now() - t1).toBeLessThan(800);
+      expect(forceExitCalled).toBe(true);
+      expect(renderedOut).toContain('feat/beegfs');
+    } finally {
+      statHangSpy.mockRestore();
+    }
+
+    // 8b. Hung fs.promises.readFile on .git/HEAD returns within soft budget with hasAbandonedChildren: true
+    const repoDir = initGitRepo('main');
+    const headPath = path.join(repoDir, '.git', 'HEAD');
+    const readHangSpy = vi
+      .spyOn(fs.promises, 'readFile')
+      .mockImplementation(async (target, opts) => {
+        if (String(target) === headPath) {
+          return new Promise<never>(() => {});
+        }
+        return realReadFile(target, opts as Parameters<typeof realReadFile>[1]);
+      });
+    try {
+      const t0 = performance.now();
+      const headHangRes = await runPipeline(
+        {
+          product: 'Antigravity',
+          cwd: repoDir,
+          vcs: { type: 'git', branch: 'feat/head-hang' },
+          terminal_width: 140,
+        },
+        {
+          harness: 'agy',
+          config: makeGitTestConfig(),
+          cacheDir,
+          gitSoftTimeoutMs: 60,
+          renderSoftTimeoutMs: 60,
+          gitExecutionMode: 'oneshot',
+        },
+      );
+      expect(performance.now() - t0).toBeLessThan(800);
+      expect(headHangRes.hasAbandonedChildren).toBe(true);
+      expect(headHangRes.status.vcs?.branch).toBe('feat/head-hang');
+    } finally {
+      readHangSpy.mockRestore();
+    }
+
+    // 8c. Hung fs.promises.stat with positive cost.total_usd and NO VCS widgets (enrichProjectCostAsync path)
+    const noVcsConfig = makeGitTestConfig({
+      lines: [[{ id: 'c1', type: 'session-cost' }]],
+    });
+    const costStatHangSpy = vi
+      .spyOn(fs.promises, 'stat')
+      .mockImplementation(async (target, opts) => {
+        if (String(target).startsWith(hungPath)) {
+          return new Promise<never>(() => {});
+        }
+        return realStat(target, opts as Parameters<typeof realStat>[1]);
+      });
+    try {
+      let forceExitCalled = false;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      stdin.end(
+        JSON.stringify({
+          product: 'Antigravity',
+          session_id: 'agy-cost-hang',
+          cwd: hungPath,
+          cost: { total_usd: 1.25 },
+          terminal_width: 140,
+        }),
+      );
+      const t0 = performance.now();
+      const code = await runRenderCommand({
+        harness: 'agy',
+        format: 'plain',
+        config: noVcsConfig,
+        cacheDir,
+        renderSoftTimeoutMs: 60,
+        stdin,
+        stdout,
+        onForceExitNeeded: () => {
+          forceExitCalled = true;
+        },
+      });
+      expect(code).toBe(0);
+      expect(performance.now() - t0).toBeLessThan(800);
+      expect(forceExitCalled).toBe(true);
+    } finally {
+      costStatHangSpy.mockRestore();
+    }
+
+    // 8d. Pure Git nested repo avoids sync workspace stats and never stats .jj above repo root
+    const nestedRoot = createTempDir('xsl-scen8-pure-git-');
+    const parentA = path.join(nestedRoot, 'a');
+    const parentB = path.join(parentA, 'b');
+    const nestedRepo = path.join(parentB, 'repo');
+    const nestedSub = path.join(nestedRepo, 'sub');
+    fs.mkdirSync(nestedSub, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: nestedRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], {
+      cwd: nestedRepo,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: nestedRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(nestedRepo, 'file.txt'), 'hi\n', 'utf8');
+    execFileSync('git', ['add', 'file.txt'], { cwd: nestedRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: nestedRepo, stdio: 'ignore' });
+
+    const syncWorkspaceStats: string[] = [];
+    const asyncJjParentStats: string[] = [];
+    const origStatSync = fs.statSync.bind(fs);
+    const statSyncSpy = vi.spyOn(fs, 'statSync').mockImplementation((target, opts) => {
+      const s = String(target);
+      if (s.startsWith(nestedRoot) && (s.endsWith('.jj') || s.endsWith('.git'))) {
+        syncWorkspaceStats.push(s);
+      }
+      return origStatSync(target, opts as Parameters<typeof origStatSync>[1]);
+    });
+    const asyncStatSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (target, opts) => {
+      const s = String(target);
+      if (s.endsWith(path.sep + '.jj') && (s.startsWith(parentA) || s.startsWith(nestedRoot))) {
+        if (!s.startsWith(nestedRepo)) {
+          asyncJjParentStats.push(s);
+        }
+      }
+      return realStat(target, opts as Parameters<typeof realStat>[1]);
+    });
+    try {
+      const gitRes = await runPipeline(
+        { workspace: { current_dir: nestedSub } },
+        { harness: 'claude', config: makeGitTestConfig(), cacheDir },
+      );
+      expect(gitRes.status.vcs?.branch).toBe('main');
+      expect(syncWorkspaceStats).toHaveLength(0);
+      expect(asyncJjParentStats).toHaveLength(0);
+
+      // 8e. XSTATUSLINE_GIT_MODE=off performs zero .jj or .git stats (sync or async)
+      const offStats: string[] = [];
+      asyncStatSpy.mockImplementation(async (target, opts) => {
+        const s = String(target);
+        if (s.startsWith(nestedRoot) && (s.endsWith('.jj') || s.endsWith('.git'))) {
+          offStats.push(s);
+        }
+        return realStat(target, opts as Parameters<typeof realStat>[1]);
+      });
+      await runPipeline(
+        { workspace: { current_dir: nestedSub } },
+        {
+          harness: 'claude',
+          config: makeGitTestConfig(),
+          cacheDir,
+          env: { ...process.env, XSTATUSLINE_GIT_MODE: 'off' },
+        },
+      );
+      expect(syncWorkspaceStats).toHaveLength(0);
+      expect(offStats).toHaveLength(0);
+    } finally {
+      statSyncSpy.mockRestore();
+      asyncStatSpy.mockRestore();
+    }
+
+    // 8f. Colocated .jj + .git repository still gives .jj precedence over .git
+    const colocatedDir = createTempDir('xsl-scen8-colocated-');
+    fs.mkdirSync(path.join(colocatedDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(colocatedDir, '.jj', 'repo', 'op_heads', 'heads'), { recursive: true });
+    const detected = await import('../src/enrichers/git.js').then((m) =>
+      m.detectVcsLocationAsync(colocatedDir),
+    );
+    expect(detected?.type).toBe('jj');
+
+    // 8g. Slow-repo self-heal interval is 60 minutes and XSTATUSLINE_GIT_SELF_HEAL_UNTRACKED=off disables retries
+    expect(SELF_HEAL_UNTRACKED_INTERVAL_MS).toBe(60 * 60_000);
+    const noHealCacheDir = createTempDir('xsl-scen8-noheal-');
+    const tHeal = 1_800_100_000_000;
+    const seenStatusArgs: string[][] = [];
+    const statusRunner: GitCommandRunner = async (args) => {
+      if (args.includes('status')) {
+        seenStatusArgs.push([...args]);
+        if (args.includes('--untracked-files=normal')) {
+          throw Object.assign(new Error('timeout'), {
+            killed: true,
+            timedOut: true,
+            code: 'ETIMEDOUT',
+          });
+        }
+        return '# branch.oid 1234567890abcdef1234567890abcdef12345678\n# branch.head main\n';
+      }
+      return '';
+    };
+    await probeGitStatus(repoDir, {
+      cacheDir: noHealCacheDir,
+      cacheTtlSeconds: 0,
+      now: tHeal,
+      requirements: {
+        head: true,
+        status: true,
+        diffStat: false,
+        remotes: false,
+        untracked: 'auto',
+      },
+      execGit: statusRunner,
+    });
+    // Advance past 60m and >= 2 fast -uno successes with self-heal disabled
+    seenStatusArgs.length = 0;
+    for (let i = 1; i <= 3; i += 1) {
+      bumpFileMtime(path.join(repoDir, '.git', 'index'), 5);
+      await probeGitStatus(repoDir, {
+        cacheDir: noHealCacheDir,
+        cacheTtlSeconds: 0,
+        now: tHeal + i * (SELF_HEAL_UNTRACKED_INTERVAL_MS + 60_000),
+        env: { ...process.env, XSTATUSLINE_GIT_SELF_HEAL_UNTRACKED: 'off' },
+        requirements: {
+          head: true,
+          status: true,
+          diffStat: false,
+          remotes: false,
+          untracked: 'auto',
+        },
+        execGit: statusRunner,
+      });
+    }
+    expect(seenStatusArgs.length).toBeGreaterThanOrEqual(2);
+    expect(seenStatusArgs.every((args) => args.includes('--untracked-files=no'))).toBe(true);
+  });
 });

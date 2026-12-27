@@ -661,10 +661,15 @@ export function parseAgyPayload(
         : undefined;
     const env = options?.env ?? process.env;
     const inTmux = Boolean(env.TMUX?.trim() && env.TMUX_PANE?.trim());
-    const rawTmuxWidth = inTmux
-      ? options?.probeTmuxPane
-        ? options.probeTmuxPane()
-        : probeTmuxPaneWidth(env)
+    // Skip synchronous tmux probing whenever AGY already provides a valid non-80 terminal_width.
+    // Only probe tmux when width is missing or equals the stale pre-SIGWINCH default of 80.
+    const needsTmuxProbe = inTmux && (flooredPayload === undefined || flooredPayload === 80);
+    const rawTmuxWidth = needsTmuxProbe
+      ? options?.preProbedTmuxWidth !== undefined
+        ? (options.preProbedTmuxWidth ?? undefined)
+        : options?.probeTmuxPane
+          ? options.probeTmuxPane()
+          : probeTmuxPaneWidth(env)
       : undefined;
     const tmuxWidth =
       typeof rawTmuxWidth === 'number' &&
@@ -675,9 +680,10 @@ export function parseAgyPayload(
         : undefined;
 
     // Tmux width disambiguation:
-    // 1. Missing payload width -> probe tmux pane or live TTY.
-    // 2. Stale pre-SIGWINCH `80` (when pane != 80) or stale pre-unzoom oversize (> pane) -> trust tmux pane.
-    // 3. Otherwise use payload `terminal_width`, then apply symmetric horizontal inset (2 cols left + 2 cols right).
+    // 1. Missing payload width -> use tmux pane width or live TTY fallback.
+    // 2. Stale pre-SIGWINCH `80` (when pane != 80) -> trust tmux pane width.
+    // 3. Otherwise use payload `terminal_width` directly without forking tmux, then apply
+    //    symmetric horizontal inset (2 cols left + 2 cols right).
     let rawWidth: number;
     if (flooredPayload === undefined) {
       rawWidth =
@@ -687,10 +693,7 @@ export function parseAgyPayload(
           : options?.env !== undefined && options.env !== process.env
             ? getTerminalWidth(120, env, { probeTty: false })
             : getTerminalWidth(120, process.env, { probeTty: true, skipTmuxProbe: inTmux }));
-    } else if (
-      tmuxWidth !== undefined &&
-      ((flooredPayload === 80 && tmuxWidth !== 80) || flooredPayload > tmuxWidth)
-    ) {
+    } else if (flooredPayload === 80 && tmuxWidth !== undefined && tmuxWidth !== 80) {
       rawWidth = tmuxWidth;
     } else {
       rawWidth = flooredPayload;

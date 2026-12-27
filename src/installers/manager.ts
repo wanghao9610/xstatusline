@@ -232,6 +232,7 @@ export function resolveCommandSpec(
   mode: HarnessCommandMode,
   harnessId: PrimaryHarnessId,
   localBinPath?: string,
+  platform: NodeJS.Platform = process.platform,
 ): CommandSpec {
   const harnessArgs =
     harnessId === 'codex' ? ['mcp', '--harness', 'codex'] : ['--harness', harnessId];
@@ -268,7 +269,15 @@ export function resolveCommandSpec(
     }
   }
 
-  const shellCommand = [command, ...args].map((arg) => shellQuote(arg)).join(' ');
+  const baseShellCommand = [command, ...args].map((arg) => shellQuote(arg, platform)).join(' ');
+  // On POSIX, prefix local node-script statusline commands with `exec` so the host shell replaces
+  // itself directly with node (avoids leaving orphan node processes on host SIGKILL).
+  const useExecPrefix =
+    platform !== 'win32' &&
+    mode === 'local' &&
+    command === process.execPath &&
+    (harnessId === 'agy' || harnessId === 'claude' || harnessId === 'grok');
+  const shellCommand = useExecPrefix ? `exec ${baseShellCommand}` : baseShellCommand;
   return { command, args, shellCommand };
 }
 

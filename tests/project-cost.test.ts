@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import type { StatuslineConfig, WidgetConfig } from '../src/config/schema.js';
 import { runPipeline } from '../src/core/pipeline.js';
@@ -14,8 +14,10 @@ import type {
 import {
   PROJECT_COST_SUBDIR,
   enrichProjectCost,
+  enrichProjectCostAsync,
   getProjectCostFilePath,
   resolveProjectRoot,
+  resolveProjectRootAsync,
 } from '../src/enrichers/project-cost.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
 import { resolveDefaultWidgetThemeColor } from '../src/tui/components/ColorMenu.js';
@@ -869,5 +871,78 @@ describe('runPipeline project-cost end-to-end', () => {
     );
     expect(r4.plain).toContain('💼 $2.80 (4)');
     expect(r4.plain).toContain('H: 💼 $0.30 (1)');
+  });
+
+  it('reuses status.workspace.repoRoot from enrichVcs without walking parent directories and still unifies linked git worktrees', async () => {
+    const root = createTempDir('xsl-pipe-proj-reuse-');
+    const mainRepo = path.join(root, 'main-app');
+    const subDir = path.join(mainRepo, 'src', 'deep');
+    const wtDir = path.join(root, 'main-app-wt');
+    const wtSubDir = path.join(wtDir, 'pkg');
+    const wtGitDir = path.join(mainRepo, '.git', 'worktrees', 'main-app-wt');
+    const cacheDir = createTempDir('xsl-pipe-proj-reuse-cache-');
+
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(wtSubDir, { recursive: true });
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n', 'utf8');
+    fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+
+    const expectedMain = fs.realpathSync(mainRepo);
+    const realAsyncStat = fs.promises.stat.bind(fs.promises);
+    const statCalls: string[] = [];
+    const statSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (target, opts) => {
+      statCalls.push(String(target));
+      return realAsyncStat(target, opts as Parameters<typeof realAsyncStat>[1]);
+    });
+    try {
+      const reused = await resolveProjectRootAsync(
+        { cwd: subDir, projectDir: subDir },
+        { knownVcsRoot: { repoRoot: expectedMain, vcsType: 'git', isWorktree: false } },
+      );
+      expect(reused).toBe(expectedMain);
+      // Zero workspace FS stats when non-worktree git repoRoot is reused
+      expect(statCalls).toHaveLength(0);
+
+      // Linked git worktree resolves to main repo root via commondir without upward walk
+      const wtRoot = await resolveProjectRootAsync(
+        { cwd: wtSubDir },
+        { knownVcsRoot: { repoRoot: fs.realpathSync(wtDir), vcsType: 'git', isWorktree: true } },
+      );
+      expect(wtRoot).toBe(expectedMain);
+    } finally {
+      statSpy.mockRestore();
+    }
+
+    // End-to-end: enrichProjectCostAsync unifies main repo + worktree sessions
+    const now = 1_796_200_000_000;
+    await enrichProjectCostAsync(
+      makeStatus({
+        harnessId: 'claude',
+        session: { id: 'reuse-main' },
+        cost: { totalUsd: 1.5 },
+        workspace: { cwd: subDir },
+      }),
+      {
+        cacheDir,
+        now,
+        knownVcsRoot: { repoRoot: expectedMain, vcsType: 'git', isWorktree: false },
+      },
+    );
+    const wtCost = await enrichProjectCostAsync(
+      makeStatus({
+        harnessId: 'agy',
+        session: { id: 'reuse-wt' },
+        cost: { totalUsd: 0.75 },
+        workspace: { cwd: wtSubDir },
+      }),
+      {
+        cacheDir,
+        now: now + 1000,
+        knownVcsRoot: { repoRoot: fs.realpathSync(wtDir), vcsType: 'git', isWorktree: true },
+      },
+    );
+    expect(wtCost.cost?.project?.totalUsd).toBe(2.25);
+    expect(wtCost.cost?.project?.sessionCount).toBe(2);
   });
 });

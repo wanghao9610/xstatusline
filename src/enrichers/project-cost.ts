@@ -21,6 +21,12 @@ const DEFAULT_MAX_SESSIONS_PER_PROJECT = 2000;
 const COST_CHANGE_EPSILON = 1e-9;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+export interface KnownVcsRootHint {
+  repoRoot: string;
+  vcsType?: 'git' | 'jj' | 'hg';
+  isWorktree?: boolean;
+}
+
 export interface ProjectCostEnrichOptions {
   /** Optional isolated cache directory (primarily for tests). */
   cacheDir?: string;
@@ -35,6 +41,8 @@ export interface ProjectCostEnrichOptions {
   hydrate?: boolean;
   /** Override per-project active session cap before archival rollup (primarily for tests). */
   maxSessions?: number;
+  /** Optional VCS repository root hint already resolved by `enrichVcs`. */
+  knownVcsRoot?: KnownVcsRootHint;
 }
 
 interface ProjectCostSessionEntry {
@@ -261,6 +269,218 @@ export function getProjectCostFilePath(
       : getDefaultCacheDir(options?.env ?? process.env);
   const canonical = canonicalizePath(projectRoot);
   return path.join(baseDir, PROJECT_COST_SUBDIR, `project-${hashCacheKey(canonical)}.json`);
+}
+
+function getProjectCostFilePathForCanonical(
+  canonicalProjectRoot: string,
+  options?: Pick<ProjectCostEnrichOptions, 'cacheDir' | 'env'>,
+): string {
+  const baseDir =
+    options?.cacheDir && options.cacheDir.trim().length > 0
+      ? path.resolve(options.cacheDir.trim())
+      : getDefaultCacheDir(options?.env ?? process.env);
+  return path.join(
+    baseDir,
+    PROJECT_COST_SUBDIR,
+    `project-${hashCacheKey(canonicalProjectRoot)}.json`,
+  );
+}
+
+function isSameOrSubpath(child: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function canonicalizePathAsync(rawPath: string): Promise<string> {
+  const resolved = path.resolve(rawPath);
+  try {
+    return stripTrailingSeparators(await fs.promises.realpath(resolved));
+  } catch {
+    return stripTrailingSeparators(resolved);
+  }
+}
+
+async function isDirectoryAsync(target: string): Promise<boolean> {
+  try {
+    return (await fs.promises.stat(target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function readPointerFileAsync(filePath: string): Promise<string | null> {
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_GITDIR_FILE_BYTES) {
+      return null;
+    }
+    return (await fs.promises.readFile(filePath, 'utf8')).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCommonGitDirAsync(gitDir: string): Promise<string | null> {
+  const relCommon = await readPointerFileAsync(path.join(gitDir, 'commondir'));
+  if (!relCommon) {
+    return null;
+  }
+  return path.isAbsolute(relCommon) ? path.normalize(relCommon) : path.resolve(gitDir, relCommon);
+}
+
+async function readGitDirPointerAsync(dir: string): Promise<string | null> {
+  const match = /^gitdir:\s*(.+)$/im.exec(
+    (await readPointerFileAsync(path.join(dir, '.git'))) ?? '',
+  );
+  const target = match?.[1]?.trim();
+  if (!target) {
+    return null;
+  }
+  const gitDir = path.resolve(dir, target);
+  return (await isDirectoryAsync(gitDir)) ? gitDir : null;
+}
+
+async function gitProjectRootAtAsync(dir: string): Promise<string | null> {
+  if (await isDirectoryAsync(path.join(dir, '.git'))) {
+    return dir;
+  }
+  const gitDir = await readGitDirPointerAsync(dir);
+  if (!gitDir) {
+    return null;
+  }
+  const commonDir = await resolveCommonGitDirAsync(gitDir);
+  if (!commonDir || !(await isDirectoryAsync(commonDir))) {
+    return dir;
+  }
+  const parent = path.dirname(commonDir);
+  if (path.basename(commonDir) === '.git') {
+    return parent;
+  }
+  const parentGitDir = await readGitDirPointerAsync(parent);
+  if (!parentGitDir) {
+    return commonDir;
+  }
+  const [canonicalParentGitDir, canonicalCommonDir] = await Promise.all([
+    canonicalizePathAsync(parentGitDir),
+    canonicalizePathAsync(commonDir),
+  ]);
+  return canonicalParentGitDir === canonicalCommonDir ? parent : commonDir;
+}
+
+async function jjProjectRootAtAsync(dir: string): Promise<string | null> {
+  const dotJj = path.join(dir, '.jj');
+  if (!(await isDirectoryAsync(dotJj))) {
+    return null;
+  }
+  const pointer = await readPointerFileAsync(path.join(dotJj, 'repo'));
+  if (pointer) {
+    const repoDir = path.resolve(dotJj, pointer);
+    const mainDotJj = path.dirname(repoDir);
+    if (path.basename(mainDotJj) === '.jj' && (await isDirectoryAsync(repoDir))) {
+      return path.dirname(mainDotJj);
+    }
+  }
+  return dir;
+}
+
+async function findVcsProjectRootAsync(startDir: string): Promise<string | null> {
+  let current = startDir;
+  for (let depth = 0; depth < MAX_WALK_UP_DEPTH; depth += 1) {
+    const [jjRoot, gitRoot] = await Promise.all([
+      jjProjectRootAtAsync(current),
+      gitProjectRootAtAsync(current),
+    ]);
+    const root = jjRoot && jjRoot !== current ? jjRoot : (gitRoot ?? jjRoot);
+    if (root) {
+      return root;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return null;
+}
+
+/**
+ * Async variant of `resolveProjectRoot` that uses `fs.promises.*` and reuses an already
+ * resolved `knownVcsRoot` hint from `enrichVcs` whenever safe to avoid redundant directory walks.
+ */
+export async function resolveProjectRootAsync(
+  workspace: {
+    cwd?: string;
+    projectDir?: string;
+    repoRoot?: string;
+  },
+  options?: { knownVcsRoot?: KnownVcsRootHint },
+): Promise<string | null> {
+  const hint = options?.knownVcsRoot;
+  const hintRepoRoot = typeof hint?.repoRoot === 'string' ? hint.repoRoot.trim() : '';
+  const projectDir = typeof workspace.projectDir === 'string' ? workspace.projectDir.trim() : '';
+  const cwd = typeof workspace.cwd === 'string' ? workspace.cwd.trim() : '';
+
+  if (hintRepoRoot) {
+    const resolvedHint = path.resolve(hintRepoRoot);
+    let canReuse =
+      !projectDir ||
+      path.resolve(projectDir) === resolvedHint ||
+      (cwd.length > 0 &&
+        isSameOrSubpath(cwd, projectDir) &&
+        isSameOrSubpath(projectDir, resolvedHint));
+
+    // Handle macOS /var <-> /private/var or symlinked workspace prefixes without walking parents.
+    if (!canReuse && projectDir) {
+      const [realProjectDir, realCwd, realHint] = await Promise.all([
+        canonicalizePathAsync(projectDir),
+        cwd.length > 0 ? canonicalizePathAsync(cwd) : Promise.resolve(''),
+        canonicalizePathAsync(resolvedHint),
+      ]);
+      canReuse =
+        realProjectDir === realHint ||
+        (realCwd.length > 0 &&
+          isSameOrSubpath(realCwd, realProjectDir) &&
+          isSameOrSubpath(realProjectDir, realHint));
+    }
+
+    if (canReuse) {
+      if (hint?.vcsType === 'git' && !hint.isWorktree) {
+        return stripTrailingSeparators(resolvedHint);
+      }
+      if (hint?.vcsType === 'git') {
+        const root = await gitProjectRootAtAsync(hintRepoRoot);
+        return canonicalizePathAsync(root ?? hintRepoRoot);
+      }
+      if (hint?.vcsType === 'jj') {
+        const root = await jjProjectRootAtAsync(hintRepoRoot);
+        return canonicalizePathAsync(root ?? hintRepoRoot);
+      }
+    }
+  }
+
+  const candidates = [workspace.projectDir, workspace.cwd, workspace.repoRoot]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter((v) => v.length > 0);
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (!(await isDirectoryAsync(resolved))) {
+      continue;
+    }
+
+    const directRoot = await findVcsProjectRootAsync(resolved);
+    if (directRoot) {
+      return canonicalizePathAsync(directRoot);
+    }
+    const canonical = await canonicalizePathAsync(resolved);
+    const realRoot = canonical !== resolved ? await findVcsProjectRootAsync(canonical) : null;
+    return canonicalizePathAsync(realRoot ?? resolved);
+  }
+
+  return canonicalizePathAsync(candidates[0]!);
 }
 
 function resolveSessionKey(status: NormalizedStatusContext): string | undefined {
@@ -944,6 +1164,308 @@ function updateLedgerFile(
  * - Never overwrites a ledger it cannot read; a corrupt one is kept as `<file>.corrupt-<time>`.
  * - Never throws.
  */
+async function scanPiSessionFileAsync(
+  filePath: string,
+  fallbackId: string,
+  projectRoot: string,
+): Promise<{ sessionId: string; costUsd: number; estimated: boolean } | null> {
+  try {
+    const raw = await fs.promises.readFile(filePath, 'utf8');
+    let sessionId = fallbackId;
+    let createdAt = Number.NaN;
+    let total = 0;
+    let estimated = false;
+
+    const addUsage = (usage: unknown): void => {
+      if (!isRecord(usage)) {
+        return;
+      }
+      const cost = isRecord(usage.cost) ? usage.cost : undefined;
+      if (cost && typeof cost.total === 'number' && Number.isFinite(cost.total) && cost.total > 0) {
+        total += cost.total;
+        if (cost.totalFromProvider !== true) {
+          estimated = true;
+        }
+      }
+    };
+
+    const lines = raw.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (!line) {
+        continue;
+      }
+      if (i > 0 && !line.includes('"cost"')) {
+        continue;
+      }
+      let entry: unknown;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRecord(entry)) {
+        continue;
+      }
+      if (i === 0 && entry.type === 'session' && typeof entry.id === 'string' && entry.id.trim()) {
+        sessionId = entry.id.trim();
+        createdAt = Date.parse(String(entry.timestamp));
+        if (
+          typeof entry.cwd === 'string' &&
+          (await resolveProjectRootAsync({ cwd: entry.cwd })) !== projectRoot
+        ) {
+          return { sessionId, costUsd: 0, estimated: false };
+        }
+        continue;
+      }
+      if (Date.parse(String(entry.timestamp)) <= createdAt) {
+        continue;
+      }
+      if (
+        entry.type === 'usage' ||
+        ((entry.type === 'compaction' || entry.type === 'branch_summary') && entry.usage)
+      ) {
+        addUsage(entry.usage);
+      } else if (entry.type === 'message' && isRecord(entry.message)) {
+        const role = entry.message.role;
+        if (role === 'assistant' || role === 'toolResult') {
+          addUsage(entry.message.usage);
+        }
+      }
+    }
+
+    return { sessionId, costUsd: round6(total), estimated };
+  } catch {
+    return null;
+  }
+}
+
+async function scanPiSessionFilesAsync(
+  knownFiles: ProjectCostLedger['piFiles'],
+  projectRoot: string,
+  status: NormalizedStatusContext,
+  env?: NodeJS.ProcessEnv,
+): Promise<Map<string, PiSessionFileCacheEntry>> {
+  const found = new Map<string, PiSessionFileCacheEntry>();
+  const piSessionsRoot = path.join(resolvePiAgentDir(env), 'sessions');
+  const candidateDirs = new Set<string>();
+  candidateDirs.add(encodePiSessionDirName(projectRoot));
+
+  const rawCwd = status.workspace.cwd?.trim();
+  if (rawCwd) {
+    const resolvedCwd = stripTrailingSeparators(path.resolve(rawCwd));
+    candidateDirs.add(encodePiSessionDirName(resolvedCwd));
+    if (resolvedCwd !== projectRoot) {
+      candidateDirs.add(encodePiSessionDirName(await canonicalizePathAsync(rawCwd)));
+    }
+  }
+
+  const transcriptPath = status.session.transcriptPath?.trim();
+  if (status.harness.id === 'pi' && transcriptPath) {
+    const transcriptParent = path.dirname(path.resolve(transcriptPath));
+    if (path.dirname(transcriptParent) === piSessionsRoot) {
+      candidateDirs.add(path.basename(transcriptParent));
+    }
+  }
+
+  const activeFile =
+    status.harness.id === 'pi' && transcriptPath ? path.resolve(transcriptPath) : undefined;
+  const startedAt = performance.now();
+  for (const dirName of candidateDirs) {
+    const sessionDir = path.join(piSessionsRoot, dirName);
+    let names: string[];
+    try {
+      names = (await fs.promises.readdir(sessionDir)).filter((name) => name.endsWith('.jsonl'));
+    } catch {
+      continue;
+    }
+
+    for (const name of names) {
+      const fileKey = `${dirName}/${name}`;
+      const filePath = path.join(sessionDir, name);
+      if (filePath === activeFile) {
+        continue;
+      }
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.lstat(filePath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PI_SESSION_FILE_BYTES) {
+        continue;
+      }
+      const known =
+        knownFiles && Object.prototype.hasOwnProperty.call(knownFiles, fileKey)
+          ? knownFiles[fileKey]
+          : undefined;
+      if (known && known.size === stat.size && known.mtimeMs === stat.mtimeMs) {
+        continue;
+      }
+      if (found.size > 0 && performance.now() - startedAt > PI_SCAN_BUDGET_MS) {
+        return found;
+      }
+      const scanned = await scanPiSessionFileAsync(
+        filePath,
+        name.slice(0, -'.jsonl'.length),
+        projectRoot,
+      );
+      if (scanned) {
+        found.set(fileKey, {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          sessionId: scanned.sessionId,
+          costUsd: scanned.costUsd,
+          ...(scanned.estimated ? { estimated: true } : {}),
+        });
+      }
+    }
+  }
+  return found;
+}
+
+async function withLedgerLockAsync(
+  options: ProjectCostEnrichOptions | undefined,
+  update: () => void,
+): Promise<boolean> {
+  const deadline = performance.now() + LEDGER_LOCK_WAIT_MS;
+  for (;;) {
+    const lock = acquireProcLock(PROJECT_COST_SUBDIR, 'ledger', {
+      ...(options?.cacheDir?.trim() ? { cacheDir: path.resolve(options.cacheDir.trim()) } : {}),
+      ...(options?.env ? { env: options.env } : {}),
+    });
+    if (lock.status !== 'busy') {
+      try {
+        update();
+      } finally {
+        releaseProcLock(lock.status === 'acquired' ? lock.handle : null);
+      }
+      return true;
+    }
+    if (performance.now() >= deadline) {
+      return false;
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, LEDGER_LOCK_RETRY_MS);
+      timer.unref?.();
+    });
+  }
+}
+
+/**
+ * Async variant of `enrichProjectCost` that uses `fs.promises.*` for workspace root resolution
+ * and Pi transcript scans, reuses `options.knownVcsRoot` when available, and yields asynchronously
+ * while waiting on the cross-process ledger lock. Never throws.
+ */
+export async function enrichProjectCostAsync(
+  status: NormalizedStatusContext,
+  options?: ProjectCostEnrichOptions,
+): Promise<NormalizedStatusContext> {
+  try {
+    const hydrate = options?.hydrate !== false;
+    const rawUsd = status.cost?.totalUsd;
+    const liveUsd =
+      typeof rawUsd === 'number' && Number.isFinite(rawUsd)
+        ? round6(Math.max(0, rawUsd - (status.cost?.inheritedUsd ?? 0)))
+        : 0;
+    const liveEstimated = status.cost?.estimated === true;
+    const sessionKey = resolveSessionKey(status);
+
+    // When only recording quietly (widget not active) and there is nothing to record, skip all I/O.
+    if (!hydrate && (liveUsd <= 0 || !sessionKey)) {
+      return status;
+    }
+
+    const projectRoot = await resolveProjectRootAsync(status.workspace, {
+      knownVcsRoot: options?.knownVcsRoot,
+    });
+    if (!projectRoot) {
+      return status;
+    }
+
+    const now = options?.now ?? Date.now();
+    const maxSessions = Math.max(
+      1,
+      Math.floor(options?.maxSessions ?? DEFAULT_MAX_SESSIONS_PER_PROJECT),
+    );
+    const filePath = getProjectCostFilePathForCanonical(projectRoot, options);
+    const sample: CostSample = {
+      harness: status.harness.id,
+      costUsd: liveUsd,
+      estimated: liveEstimated,
+      updatedAt: now,
+    };
+
+    let { ledger } = readLedger(filePath);
+    const piFiles = hydrate
+      ? await scanPiSessionFilesAsync(ledger.piFiles, projectRoot, status, options?.env)
+      : new Map<string, PiSessionFileCacheEntry>();
+    const known = sessionKey ? getSession(ledger, sessionKey) : undefined;
+    const home =
+      sessionKey && liveUsd > 0
+        ? known
+          ? known.home
+          : findSessionHome(filePath, sessionKey)
+        : undefined;
+
+    const updateProject = (target: ProjectCostLedger): boolean => {
+      let changed = recordPiFiles(target, piFiles);
+      if (sessionKey && liveUsd > 0) {
+        if (!home) {
+          changed = recordSession(target, sessionKey, sample) || changed;
+        } else if (!getSession(target, sessionKey)) {
+          target.sessions[sessionKey] = {
+            harness: sample.harness,
+            costUsd: 0,
+            updatedAt: now,
+            home,
+          };
+          changed = true;
+        }
+      }
+      return compactLedgerIfNeeded(target, maxSessions) || changed;
+    };
+    const updateHome = (target: ProjectCostLedger): boolean =>
+      sessionKey !== undefined && recordSession(target, sessionKey, sample);
+
+    const homePath = home ? path.join(path.dirname(filePath), home) : undefined;
+    const projectChanged = updateProject(ledger);
+    const homeChanged = homePath !== undefined && updateHome(readLedger(homePath).ledger);
+    if (projectChanged || homeChanged) {
+      await withLedgerLockAsync(options, () => {
+        if (projectChanged) {
+          ledger = updateLedgerFile(filePath, updateProject);
+        }
+        if (homePath && homeChanged) {
+          updateLedgerFile(homePath, updateHome);
+        }
+      });
+    }
+
+    if (!hydrate) {
+      return status;
+    }
+
+    const ephemeralSession =
+      !sessionKey && liveUsd > 0 ? { costUsd: liveUsd, estimated: liveEstimated } : undefined;
+    const summary = summarizeLedger(ledger, status.harness.id, ephemeralSession);
+
+    if (!status.cost && summary.totalUsd <= 0 && summary.sessionCount === 0) {
+      return status;
+    }
+
+    return {
+      ...status,
+      cost: {
+        ...(status.cost ?? {}),
+        project: summary,
+      },
+    };
+  } catch {
+    return status;
+  }
+}
+
 export function enrichProjectCost(
   status: NormalizedStatusContext,
   options?: ProjectCostEnrichOptions,

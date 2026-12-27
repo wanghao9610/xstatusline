@@ -343,6 +343,11 @@ export interface AdapterParseOptions {
   now?: number;
   /** Optional environment override for deterministic color/width resolution in tests. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Optional pre-probed async tmux pane width (`undefined` = not pre-probed,
+   * `null` = pre-probed and unavailable/timed out, `number` = pane column count).
+   */
+  preProbedTmuxWidth?: number | null;
 }
 
 export interface HarnessAdapter {
@@ -479,4 +484,10 @@ export interface RenderPipelineOptions {
   gitExecutionMode?: GitExecutionMode;
   /** Whether `custom-command` widgets may execute shell commands (defaults to `true`). */
   allowCustomCommands?: boolean;
+  /**
+   * Optional overall soft timeout budget (ms) covering workspace I/O and all async enrichers
+   * in the hot render path. When any enricher exceeds this deadline, the pipeline returns
+   * degraded output and sets `hasAbandonedChildren = true` so the CLI can exit immediately.
+   */
+  renderSoftTimeoutMs?: number;
 }

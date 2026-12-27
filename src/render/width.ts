@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import tty from 'node:tty';
 import stringWidth from 'string-width';
 import stripAnsi from 'strip-ansi';
+import { readCache, writeCache } from '../enrichers/cache.js';
+import { boundedExecFile } from '../utils/bounded-spawn.js';
 
 /**
  * Matches ANSI escape sequences:
@@ -296,18 +298,47 @@ export function parseTmuxPaneWidthOutput(output: string): number | undefined {
   return cols;
 }
 
+export interface TmuxWidthCacheOptions {
+  ttlSeconds?: number;
+  cacheDir?: string;
+  now?: number;
+}
+
+const TMUX_WIDTH_CACHE_NAMESPACE = 'tmux-width';
+const TMUX_PROBE_MAX_BUFFER_BYTES = 4096;
+
+function resolveTmuxCacheTtlMs(cache?: TmuxWidthCacheOptions): number {
+  const secs = cache?.ttlSeconds;
+  if (typeof secs === 'number' && Number.isFinite(secs) && secs > 0) {
+    return Math.max(1, Math.round(secs * 1000));
+  }
+  return 0;
+}
+
 /**
  * Probe the active tmux pane width when running inside tmux (`TMUX` and `TMUX_PANE` env vars).
- * Fast (250ms timeout), testable via optional `execFn`, and never throws.
+ * Fast (250ms timeout), testable via optional `execFn`, optionally TTL-cached, and never throws.
  */
 export function probeTmuxPaneWidth(
   env: NodeJS.ProcessEnv = process.env,
   execFn?: (paneId: string) => string | undefined,
+  cache?: TmuxWidthCacheOptions,
 ): number | undefined {
   const tmuxEnv = env.TMUX?.trim();
   const paneId = env.TMUX_PANE?.trim();
   if (!tmuxEnv || !paneId || !SAFE_TMUX_PANE_REGEX.test(paneId)) {
     return undefined;
+  }
+  const cacheTtlMs = !execFn ? resolveTmuxCacheTtlMs(cache) : 0;
+  const cacheKey = `${tmuxEnv}::${paneId}`;
+  if (cacheTtlMs > 0) {
+    const cached = readCache<number>(TMUX_WIDTH_CACHE_NAMESPACE, cacheKey, cacheTtlMs, {
+      cacheDir: cache?.cacheDir,
+      now: cache?.now,
+    });
+    if (typeof cached === 'number' && Number.isFinite(cached) && cached > 0 && cached <= 10000) {
+      return Math.floor(cached);
+    }
   }
   try {
     const execEnv =
@@ -325,7 +356,78 @@ export function probeTmuxPaneWidth(
     if (!out) {
       return undefined;
     }
-    return parseTmuxPaneWidthOutput(out);
+    const cols = parseTmuxPaneWidthOutput(out);
+    if (cols !== undefined && cacheTtlMs > 0) {
+      writeCache(TMUX_WIDTH_CACHE_NAMESPACE, cacheKey, cols, cacheTtlMs, {
+        cacheDir: cache?.cacheDir,
+        now: cache?.now,
+      });
+    }
+    return cols;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Async variant of `probeTmuxPaneWidth` using `boundedExecFile` and optional TTL cache
+ * keyed by `TMUX` socket + `TMUX_PANE`. Never throws.
+ */
+export async function probeTmuxPaneWidthAsync(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    timeoutMs?: number;
+    execFn?: (paneId: string) => Promise<string | undefined>;
+    cache?: TmuxWidthCacheOptions;
+  },
+): Promise<number | undefined> {
+  const tmuxEnv = env.TMUX?.trim();
+  const paneId = env.TMUX_PANE?.trim();
+  if (!tmuxEnv || !paneId || !SAFE_TMUX_PANE_REGEX.test(paneId)) {
+    return undefined;
+  }
+  const cacheTtlMs = !options?.execFn ? resolveTmuxCacheTtlMs(options?.cache) : 0;
+  const cacheKey = `${tmuxEnv}::${paneId}`;
+  if (cacheTtlMs > 0) {
+    const cached = readCache<number>(TMUX_WIDTH_CACHE_NAMESPACE, cacheKey, cacheTtlMs, {
+      cacheDir: options?.cache?.cacheDir,
+      now: options?.cache?.now,
+    });
+    if (typeof cached === 'number' && Number.isFinite(cached) && cached > 0 && cached <= 10000) {
+      return Math.floor(cached);
+    }
+  }
+  try {
+    const execEnv =
+      env === process.env || env.PATH !== undefined
+        ? env
+        : { ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}), ...env };
+    const timeoutMs =
+      typeof options?.timeoutMs === 'number' &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+        ? Math.max(1, Math.floor(options.timeoutMs))
+        : TTY_PROBE_TIMEOUT_MS;
+    const out = options?.execFn
+      ? await options.execFn(paneId)
+      : (
+          await boundedExecFile('tmux', ['display-message', '-p', '-t', paneId, '#{pane_width}'], {
+            env: execEnv,
+            timeoutMs,
+            maxBufferBytes: TMUX_PROBE_MAX_BUFFER_BYTES,
+          })
+        ).stdout;
+    if (!out) {
+      return undefined;
+    }
+    const cols = parseTmuxPaneWidthOutput(out);
+    if (cols !== undefined && cacheTtlMs > 0) {
+      writeCache(TMUX_WIDTH_CACHE_NAMESPACE, cacheKey, cols, cacheTtlMs, {
+        cacheDir: options?.cache?.cacheDir,
+        now: options?.cache?.now,
+      });
+    }
+    return cols;
   } catch {
     return undefined;
   }

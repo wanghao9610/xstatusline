@@ -1,7 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGY_CHROME_MARGIN,
   AGY_HORIZONTAL_INSET,
@@ -16,6 +17,7 @@ import {
 } from '../src/adapters/claude.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
+import { runPipeline } from '../src/core/pipeline.js';
 import type { NormalizedStatusContext, WidgetContext } from '../src/core/types.js';
 import { enrichStartupCache, peekStartupCacheQuotas } from '../src/enrichers/startup-cache.js';
 import { getIconSet, getTheme } from '../src/render/themes.js';
@@ -23,6 +25,7 @@ import {
   parseTmuxPaneWidthOutput,
   probeLiveTerminalWidth,
   probeTmuxPaneWidth,
+  probeTmuxPaneWidthAsync,
 } from '../src/render/width.js';
 import { contextLengthWidget } from '../src/widgets/context.js';
 
@@ -169,13 +172,51 @@ describe('AGY chrome margin & tmux width guard (src/adapters/agy.ts)', () => {
     expect(stale80.terminal.width).toBe(180);
     expect(stale80.terminal.insetLeft).toBe(2);
 
-    // 4. Tmux pre-unzoom stale-oversize bug: payload sends 184 while split tmux pane is 92 -> trusts 92 - 4 = 88
-    const staleOversize = parseAgyPayload(
+    // 4. Valid non-80 payload terminal_width skips tmux probing completely (avoids sync fork per frame)
+    let tmuxProbeCalls = 0;
+    const nonStalePayload = parseAgyPayload(
       { cwd: '/repo', terminal_width: 184 },
-      { env: tmuxEnv, probeTmuxPane: () => 92 },
+      {
+        env: tmuxEnv,
+        probeTmuxPane: () => {
+          tmuxProbeCalls += 1;
+          return 92;
+        },
+      },
     );
-    expect(staleOversize.terminal.width).toBe(88);
-    expect(staleOversize.terminal.insetLeft).toBe(2);
+    expect(tmuxProbeCalls).toBe(0);
+    expect(nonStalePayload.terminal.width).toBe(180);
+    expect(nonStalePayload.terminal.insetLeft).toBe(2);
+
+    const payload160 = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 160 },
+      {
+        env: tmuxEnv,
+        probeTmuxPane: () => {
+          tmuxProbeCalls += 1;
+          return 120;
+        },
+      },
+    );
+    expect(tmuxProbeCalls).toBe(0);
+    expect(payload160.terminal.width).toBe(156);
+    expect(payload160.terminal.insetLeft).toBe(2);
+
+    // 4b. Pre-probed async tmux width is honored for stale 80 without calling sync probeTmuxPane
+    const preProbed80 = parseAgyPayload(
+      { cwd: '/repo', terminal_width: 80 },
+      {
+        env: tmuxEnv,
+        preProbedTmuxWidth: 168,
+        probeTmuxPane: () => {
+          tmuxProbeCalls += 1;
+          return 90;
+        },
+      },
+    );
+    expect(tmuxProbeCalls).toBe(0);
+    expect(preProbed80.terminal.width).toBe(164);
+    expect(preProbed80.terminal.insetLeft).toBe(2);
 
     // 5. Tmux narrower viewport payload: payload (132 or 138) < tmux pane (140) -> reserves 4 cols symmetrically
     const preTrimmedInTmux = parseAgyPayload(
@@ -221,6 +262,102 @@ describe('AGY chrome margin & tmux width guard (src/adapters/agy.ts)', () => {
     const narrow40 = parseAgyPayload({ cwd: '/repo', terminal_width: 40 }, { env: {} });
     expect(narrow40.terminal.width).toBe(40);
     expect(narrow40.terminal.insetLeft).toBeUndefined();
+  });
+
+  it('supports async tmux pane width probing with TTL cache and avoids sync tmux calls in runPipeline for AGY', async () => {
+    const cacheDir = makeTempCacheDir();
+    const tmuxEnv = { TMUX: '/tmp/tmux-test/sock,1,0', TMUX_PANE: '%42' };
+
+    const width = await probeTmuxPaneWidthAsync(tmuxEnv, {
+      execFn: async (paneId) => (paneId === '%42' ? '158\n' : undefined),
+    });
+    expect(width).toBe(158);
+
+    // Put a fake `tmux` on PATH that writes a call log so we can verify caching and skipping
+    const fakeBin = makeTempCacheDir();
+    const logPath = path.join(fakeBin, 'tmux-calls.log');
+    if (process.platform !== 'win32') {
+      const tmuxScript = path.join(fakeBin, 'tmux');
+      fs.writeFileSync(tmuxScript, `#!/bin/sh\necho "$*" >> "${logPath}"\necho "166"\n`, {
+        encoding: 'utf8',
+        mode: 0o755,
+      });
+      fs.chmodSync(tmuxScript, 0o755);
+      // Pre-warm macOS EndpointSecurity/syspolicyd exec cache so first-exec doesn't exceed 250ms timeout.
+      spawnSync(tmuxScript, [], { stdio: 'ignore' });
+      fs.writeFileSync(logPath, '', 'utf8');
+
+      const envWithFakeTmux: NodeJS.ProcessEnv = {
+        ...tmuxEnv,
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ''}`,
+      };
+
+      // First async probe populates TTL cache; second probe hits cache without spawning tmux
+      const first = await probeTmuxPaneWidthAsync(envWithFakeTmux, {
+        cache: { ttlSeconds: 60, cacheDir, now: 1_000_000 },
+      });
+      const second = await probeTmuxPaneWidthAsync(envWithFakeTmux, {
+        cache: { ttlSeconds: 60, cacheDir, now: 1_010_000 },
+      });
+      expect(first).toBe(166);
+      expect(second).toBe(166);
+      const callsAfterCache = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+      expect(callsAfterCache).toHaveLength(1);
+
+      // In runPipeline, valid non-80 terminal_width (160) never invokes tmux at all
+      const res160 = await runPipeline(
+        { product: 'Antigravity', cwd: '/repo', terminal_width: 160 },
+        {
+          harness: 'agy',
+          config: { ...createDefaultConfig(), cache: { terminalWidthTtlSeconds: 60 } },
+          skipEnrichers: true,
+          cacheDir,
+          env: envWithFakeTmux,
+          now: 1_020_000,
+        },
+      );
+      expect(res160.status.terminal.width).toBe(156);
+      const callsAfter160 = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+      expect(callsAfter160).toHaveLength(1);
+
+      // In runPipeline with terminal_width: 80, uses async tmux probe + TTL cache (still only 1 spawn!)
+      const res80 = await runPipeline(
+        { product: 'Antigravity', cwd: '/repo', terminal_width: 80 },
+        {
+          harness: 'agy',
+          config: { ...createDefaultConfig(), cache: { terminalWidthTtlSeconds: 60 } },
+          skipEnrichers: true,
+          cacheDir,
+          env: envWithFakeTmux,
+          now: 1_020_000,
+        },
+      );
+      expect(res80.status.terminal.width).toBe(162);
+      const callsAfter80 = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean);
+      expect(callsAfter80).toHaveLength(1);
+
+      // Uncached stale 80 probe still uses async tmux path (never throws, updates width)
+      const spy = vi.spyOn(fs.promises, 'stat');
+      const uncached80 = await runPipeline(
+        { product: 'Antigravity', cwd: '/repo', terminal_width: 80 },
+        {
+          harness: 'agy',
+          config: createDefaultConfig(),
+          skipEnrichers: true,
+          cacheDir,
+          env: envWithFakeTmux,
+          now: 1_030_000,
+        },
+      );
+      spy.mockRestore();
+      expect(uncached80.status.terminal.width).toBe(162);
+      const callsAfterUncached = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+      expect(callsAfterUncached).toHaveLength(2);
+    }
   });
 });
 

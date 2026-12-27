@@ -26,7 +26,12 @@ export interface RenderCommandOptions {
   now?: number;
   /** Soft timeout (ms) for one-shot git probing (defaults to `DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS`). */
   gitSoftTimeoutMs?: number;
-  /** Callback invoked when abandoned child processes require immediate CLI process exit. */
+  /**
+   * Overall soft timeout (ms) covering workspace I/O and all async enrichers during render
+   * (defaults to `gitSoftTimeoutMs ?? DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS`).
+   */
+  renderSoftTimeoutMs?: number;
+  /** Callback invoked when abandoned child processes or async I/O require immediate CLI process exit. */
   onForceExitNeeded?: () => void;
 }
 
@@ -125,6 +130,11 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       }
     }
 
+    const gitSoftTimeoutMs =
+      options.gitSoftTimeoutMs ?? options.renderSoftTimeoutMs ?? DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS;
+    const renderSoftTimeoutMs =
+      options.renderSoftTimeoutMs ?? options.gitSoftTimeoutMs ?? DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS;
+
     const result = await runPipeline(parsed, {
       harness: options.harness,
       config,
@@ -134,7 +144,8 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       ...(options.env ? { env: options.env } : {}),
       configWarnings,
       skipEnrichers: options.skipEnrichers,
-      gitSoftTimeoutMs: options.gitSoftTimeoutMs ?? DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS,
+      gitSoftTimeoutMs,
+      renderSoftTimeoutMs,
       gitExecutionMode: 'oneshot',
       now: options.now,
     });
@@ -162,7 +173,11 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
     // Opt-in automatic update scheduling: runs strictly AFTER stdout output, only when
     // `update.mode === 'auto'`, throttled to once per checkIntervalHours via private cache.
     // The updater (and its network stack) is loaded only when auto-update is enabled.
-    if (!options.skipEnrichers && result.config.update?.mode === 'auto') {
+    if (
+      !options.skipEnrichers &&
+      !result.hasAbandonedChildren &&
+      result.config.update?.mode === 'auto'
+    ) {
       const { maybeScheduleBackgroundUpdate } = await import('../update/updater.js');
       maybeScheduleBackgroundUpdate({
         updateSettings: result.config.update,

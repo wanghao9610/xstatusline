@@ -9,7 +9,7 @@ import {
   type ProcLockHandle,
 } from '../utils/proc-lock.js';
 import { type CacheEntry, getDefaultCacheDir, readCacheEntry, writeCache } from './cache.js';
-import { resolveWorkspaceCwd, shouldPreferProbedVcs } from './git.js';
+import { resolveWorkspaceCwdAsync, shouldPreferProbedVcs } from './git.js';
 
 export interface JjCommandResult {
   ok: boolean;
@@ -61,6 +61,12 @@ export interface JjEnrichOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable command executor for deterministic unit tests. */
   execCommand?: JjCommandExecutor;
+  /** Optional pre-resolved workspace directory to avoid redundant `resolveWorkspaceCwdAsync` stats. */
+  resolvedCwd?: string;
+  /** Optional pre-resolved `.jj` root directory (`null` means known absent). */
+  detectedRoot?: string | null;
+  /** Optional observer invoked when `softTimeoutMs` expires during discovery or subprocess probing. */
+  onSoftTimeout?: () => void;
 }
 
 export interface JjProbeResult {
@@ -154,6 +160,14 @@ function statMtimeMs(filePath: string): number | null {
   }
 }
 
+async function statMtimeMsAsync(filePath: string): Promise<number | null> {
+  try {
+    return (await fs.promises.stat(filePath)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function resolveJjRepoDir(jjRoot: string): string | null {
   const repoPath = path.join(jjRoot, '.jj', 'repo');
   try {
@@ -179,6 +193,31 @@ function resolveJjRepoDir(jjRoot: string): string | null {
   return null;
 }
 
+async function resolveJjRepoDirAsync(jjRoot: string): Promise<string | null> {
+  const repoPath = path.join(jjRoot, '.jj', 'repo');
+  try {
+    const stat = await fs.promises.stat(repoPath);
+    if (stat.isDirectory()) {
+      return repoPath;
+    }
+    if (stat.isFile() && stat.size > 0 && stat.size <= MAX_JJ_REPO_POINTER_BYTES) {
+      const rawTarget = (await fs.promises.readFile(repoPath, 'utf8')).trim();
+      if (!rawTarget || rawTarget.includes('\0')) {
+        return null;
+      }
+      const resolved = path.isAbsolute(rawTarget)
+        ? path.normalize(rawTarget)
+        : path.resolve(path.join(jjRoot, '.jj'), rawTarget);
+      if ((await fs.promises.stat(resolved)).isDirectory()) {
+        return resolved;
+      }
+    }
+  } catch {
+    // ignore missing or unreadable `.jj/repo`
+  }
+  return null;
+}
+
 /**
  * Snapshot `.jj/repo/op_heads/heads` (handling both primary and secondary JJ workspaces)
  * and `.jj/working_copy/checkout` mtimes for zero-subprocess early cache invalidation.
@@ -192,6 +231,30 @@ export function readJjMtimeFingerprint(jjRoot: string | null): JjMtimeFingerprin
     jjRoot,
     opHeadsMtimeMs: jjRepoDir ? statMtimeMs(path.join(jjRepoDir, 'op_heads', 'heads')) : null,
     checkoutMtimeMs: statMtimeMs(path.join(jjRoot, '.jj', 'working_copy', 'checkout')),
+  };
+}
+
+/**
+ * Async variant of `readJjMtimeFingerprint` using `fs.promises.*` so stalled
+ * network/FUSE filesystems cannot block the Node.js event loop.
+ */
+export async function readJjMtimeFingerprintAsync(
+  jjRoot: string | null,
+): Promise<JjMtimeFingerprint | null> {
+  if (!jjRoot) {
+    return null;
+  }
+  const [jjRepoDir, checkoutMtimeMs] = await Promise.all([
+    resolveJjRepoDirAsync(jjRoot),
+    statMtimeMsAsync(path.join(jjRoot, '.jj', 'working_copy', 'checkout')),
+  ]);
+  const opHeadsMtimeMs = jjRepoDir
+    ? await statMtimeMsAsync(path.join(jjRepoDir, 'op_heads', 'heads'))
+    : null;
+  return {
+    jjRoot,
+    opHeadsMtimeMs,
+    checkoutMtimeMs,
   };
 }
 
@@ -233,6 +296,39 @@ export function detectJjRoot(cwd: string): string | null {
     const dotJj = path.join(current, '.jj');
     try {
       const stat = fs.statSync(dotJj);
+      if (stat.isDirectory()) {
+        return current;
+      }
+    } catch {
+      // keep walking upward
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return null;
+}
+
+/**
+ * Async variant of `detectJjRoot` using `fs.promises.stat` so stalled
+ * network/FUSE filesystems cannot block the Node.js event loop.
+ */
+export async function detectJjRootAsync(cwd: string): Promise<string | null> {
+  if (!cwd || typeof cwd !== 'string') {
+    return null;
+  }
+  const trimmed = cwd.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let current = path.resolve(trimmed);
+  for (let depth = 0; depth < MAX_WALK_UP_DEPTH; depth += 1) {
+    const dotJj = path.join(current, '.jj');
+    try {
+      const stat = await fs.promises.stat(dotJj);
       if (stat.isDirectory()) {
         return current;
       }
@@ -771,7 +867,9 @@ async function executeJjProbe(
         const cooldownMs = Math.max(cacheTtlMs, backoffMs);
         const stalePositive = extractStalePositiveJjEntry(prevEntry, currentFingerprint, writeNow);
 
-        if (jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))) {
+        if (
+          jjFingerprintsMatch(currentFingerprint, await readJjMtimeFingerprintAsync(detectedRoot))
+        ) {
           writeCache<CachedJjProbe>(
             'jj',
             cacheKey,
@@ -839,7 +937,7 @@ async function executeJjProbe(
 
     if (
       cacheTtlMs > 0 &&
-      jjFingerprintsMatch(currentFingerprint, readJjMtimeFingerprint(detectedRoot))
+      jjFingerprintsMatch(currentFingerprint, await readJjMtimeFingerprintAsync(detectedRoot))
     ) {
       if (degraded) {
         const prevEntry = readJjCacheEntry(cacheKey, cacheTtlMs, options, writeNow);
@@ -894,6 +992,56 @@ async function executeJjProbe(
   }
 }
 
+async function raceJjWithDeadline<T>(
+  work: Promise<T>,
+  deadlineMs: number | undefined,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  if (deadlineMs === undefined) {
+    return { timedOut: false, value: await work };
+  }
+  const remainingMs = Math.floor(deadlineMs - performance.now());
+  if (remainingMs <= 0) {
+    work.catch(() => {});
+    return { timedOut: true };
+  }
+  work.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), remainingMs);
+      timer.unref?.();
+    });
+    return await Promise.race([
+      work.then((value) => ({ timedOut: false as const, value })),
+      timeoutOutcome,
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function readStalePositiveJjCacheLocal(
+  cacheKey: string,
+  cacheTtlMs: number,
+  options?: JjEnrichOptions,
+): JjProbeResult | null {
+  if (cacheTtlMs <= 0) {
+    return null;
+  }
+  const now = options?.now ?? Date.now();
+  const entry = readJjCacheEntry(cacheKey, cacheTtlMs, options, now);
+  if (!entry?.value.ok || !entry.value.data) {
+    return null;
+  }
+  const positiveFetchedAt = entry.value.positiveFetchedAt ?? entry.createdAt;
+  if (now - positiveFetchedAt > STALE_JJ_FALLBACK_MAX_AGE_MS) {
+    return null;
+  }
+  return entry.value.data;
+}
+
 async function probeJjStatusInternal(
   cwd: string,
   options?: JjEnrichOptions & { detectedRoot?: string | null },
@@ -902,12 +1050,38 @@ async function probeJjStatusInternal(
     return { result: null, degraded: false };
   }
 
+  const probeStartMs = performance.now();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cacheTtlMs = resolveJjCacheTtlMs(options);
   const cacheKey = path.resolve(cwd);
-  const detectedRoot =
-    options?.detectedRoot !== undefined ? options.detectedRoot : detectJjRoot(cwd);
-  const currentFingerprint = readJjMtimeFingerprint(detectedRoot);
+  const softTimeoutMs =
+    typeof options?.softTimeoutMs === 'number' &&
+    Number.isFinite(options.softTimeoutMs) &&
+    options.softTimeoutMs >= 0
+      ? Math.floor(options.softTimeoutMs)
+      : undefined;
+  const probeDeadlineMs = softTimeoutMs !== undefined ? probeStartMs + softTimeoutMs : undefined;
+
+  const discoveryPromise = (async () => {
+    const detectedRoot =
+      options?.detectedRoot !== undefined ? options.detectedRoot : await detectJjRootAsync(cwd);
+    const currentFingerprint = await readJjMtimeFingerprintAsync(detectedRoot);
+    return { detectedRoot, currentFingerprint };
+  })();
+
+  const discoveryOutcome = await raceJjWithDeadline(
+    discoveryPromise,
+    softTimeoutMs !== undefined && softTimeoutMs > 0 ? probeDeadlineMs : undefined,
+  );
+  if (discoveryOutcome.timedOut) {
+    options?.onSoftTimeout?.();
+    return {
+      result: readStalePositiveJjCacheLocal(cacheKey, cacheTtlMs, options),
+      degraded: true,
+    };
+  }
+
+  const { detectedRoot, currentFingerprint } = discoveryOutcome.value;
   const now = options?.now ?? Date.now();
 
   const initialCacheHit = evaluateJjDiskCache(
@@ -920,13 +1094,6 @@ async function probeJjStatusInternal(
   if (initialCacheHit !== null) {
     return initialCacheHit;
   }
-
-  const softTimeoutMs =
-    typeof options?.softTimeoutMs === 'number' &&
-    Number.isFinite(options.softTimeoutMs) &&
-    options.softTimeoutMs >= 0
-      ? Math.floor(options.softTimeoutMs)
-      : undefined;
 
   if (softTimeoutMs === undefined) {
     return executeJjProbe(
@@ -987,27 +1154,16 @@ async function probeJjStatusInternal(
     }
   }
 
-  if (softTimeoutMs > 0) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const timeoutOutcome = new Promise<{ timedOut: true }>((resolve) => {
-        timer = setTimeout(() => resolve({ timedOut: true }), softTimeoutMs);
-        timer.unref?.();
-      });
-      const outcome = await Promise.race([
-        probePromise.then((value) => ({ timedOut: false as const, value })),
-        timeoutOutcome,
-      ]);
-      if (!outcome.timedOut) {
-        return outcome.value;
-      }
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+  const remainingMs =
+    probeDeadlineMs !== undefined ? Math.floor(probeDeadlineMs - performance.now()) : 0;
+  if (remainingMs > 0) {
+    const raced = await raceJjWithDeadline(probePromise, probeDeadlineMs);
+    if (!raced.timedOut) {
+      return raced.value;
     }
   }
 
+  options?.onSoftTimeout?.();
   return {
     result:
       cacheTtlMs > 0
@@ -1044,19 +1200,59 @@ export async function enrichJj(
   options?: JjEnrichOptions,
 ): Promise<NormalizedStatusContext> {
   try {
-    const cwd = resolveWorkspaceCwd(status.workspace);
+    const startMs = performance.now();
+    const softTimeoutMs =
+      typeof options?.softTimeoutMs === 'number' &&
+      Number.isFinite(options.softTimeoutMs) &&
+      options.softTimeoutMs >= 0
+        ? Math.floor(options.softTimeoutMs)
+        : undefined;
+    const deadlineMs = softTimeoutMs !== undefined ? startMs + softTimeoutMs : undefined;
+
+    let cwd: string | undefined;
+    const discoveryDeadlineMs =
+      softTimeoutMs !== undefined && softTimeoutMs > 0 ? deadlineMs : undefined;
+    if (options?.resolvedCwd !== undefined) {
+      cwd = options.resolvedCwd.trim() || undefined;
+    } else {
+      const cwdOutcome = await raceJjWithDeadline(
+        resolveWorkspaceCwdAsync(status.workspace),
+        discoveryDeadlineMs,
+      );
+      if (cwdOutcome.timedOut) {
+        options?.onSoftTimeout?.();
+        return status;
+      }
+      cwd = cwdOutcome.value;
+    }
     if (!cwd) {
       return status;
     }
 
-    const detectedRoot = detectJjRoot(cwd);
+    let detectedRoot: string | null;
+    if (options?.detectedRoot !== undefined) {
+      detectedRoot = options.detectedRoot;
+    } else {
+      const rootOutcome = await raceJjWithDeadline(detectJjRootAsync(cwd), discoveryDeadlineMs);
+      if (rootOutcome.timedOut) {
+        options?.onSoftTimeout?.();
+        return status;
+      }
+      detectedRoot = rootOutcome.value;
+    }
+
     if (status.vcs?.type !== 'jj' && !detectedRoot) {
       return status;
     }
 
+    const remainingSoftTimeoutMs =
+      deadlineMs !== undefined
+        ? Math.max(0, Math.floor(deadlineMs - performance.now()))
+        : undefined;
     const { result: probed, degraded } = await probeJjStatusInternal(cwd, {
       ...options,
       detectedRoot,
+      ...(remainingSoftTimeoutMs !== undefined ? { softTimeoutMs: remainingSoftTimeoutMs } : {}),
     });
     if (!probed) {
       return status;
