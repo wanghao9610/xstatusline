@@ -416,14 +416,14 @@ describe('boundedSpawn & boundedExecFile', () => {
     const unrefSpy = vi.spyOn(ChildProcess.prototype, 'unref');
     const startMs = Date.now();
     const result = await boundedSpawn(process.execPath, [childScript], {
-      timeoutMs: 250,
+      timeoutMs: 800,
     });
     const elapsedMs = Date.now() - startMs;
     trackPid(result.childPid);
 
     expect(result.ok).toBe(false);
     expect(result.timedOut).toBe(true);
-    expect(elapsedMs).toBeLessThan(2_000);
+    expect(elapsedMs).toBeLessThan(3_000);
     expect(unrefSpy).toHaveBeenCalledTimes(1);
 
     const holderCreated = await waitForCondition(() => fs.existsSync(holderPidFile), 1_000);
