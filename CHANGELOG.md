@@ -4,6 +4,19 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-27
+
+### Fixed
+
+- **Non-Blocking Workspace I/O & Soft Render Budget**: Moved workspace filesystem discovery and `.git`/`.jj` metadata reads in VCS, project-cost, and review enrichers to async `fs.promises`, bounded all hot-path enrichers under a shared soft render timeout (`renderSoftTimeoutMs`), and triggered immediate CLI exit (`flushStdoutAndExit`) when any slow enricher is abandoned so network filesystem stalls (BeeGFS FUSE, NFS) no longer hang until the host's 5 s SIGKILL timeout.
+- **Reduced Workspace Traversal**: Combined upward `.jj` and `.git` detection so pure Git repos stop immediately without probing parent directories for `.jj`, skipped VCS discovery completely when `XSTATUSLINE_GIT_MODE=off`, reused single-pass `.git` inspection across fallback paths without repeating `.git` stats on timeout, and reused resolved `repoRoot` in `project-cost` without re-walking the directory tree.
+- **AGY Tmux Width Probing**: Skipped synchronous `tmux` subprocess calls in AGY whenever the payload already reports a valid non-80 `terminal_width`, and added async, TTL-cached (`cache.terminalWidthTtlSeconds`) tmux pane width probing for missing or stale `80`-column frames.
+
+### Changed
+
+- **Slow-Repo Untracked Retry Interval**: Extended `SELF_HEAL_UNTRACKED_INTERVAL_MS` from 10 minutes to 60 minutes, retained `slowRepo` cache state across the interval, and added `XSTATUSLINE_GIT_SELF_HEAL_UNTRACKED=off` to disable automatic `--untracked-files=normal` retries on slow repositories.
+- **POSIX Local Install Command**: Local installs (`--mode local`) for `agy`, `claude`, and `grok` on POSIX now prefix the shell command with `exec` so the host shell replaces itself directly with Node instead of leaving orphan processes on `SIGKILL`.
+
 ## [0.8.4] - 2026-12-24
 
 ### Fixed
