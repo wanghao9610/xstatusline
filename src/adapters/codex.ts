@@ -18,6 +18,7 @@ import {
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
+  setQuotaWindowMeta,
   setTokenCacheSemantics,
   unixSecToEpochMs,
 } from './shared.js';
@@ -65,11 +66,15 @@ interface ParsedRateLimitWindow {
   windowMinutes?: number;
 }
 
+function isExplicitlyDisabledQuotaWindow(raw: unknown): boolean {
+  return isRecord(raw) && (raw.disabled === true || raw.enabled === false);
+}
+
 function parseCodexRateLimitWindow(
   raw: unknown,
   fallbackLabel: string,
 ): ParsedRateLimitWindow | undefined {
-  if (!isRecord(raw) || raw.disabled === true || raw.enabled === false) {
+  if (!isRecord(raw) || isExplicitlyDisabledQuotaWindow(raw)) {
     return undefined;
   }
   const usedPercent = asNumber(raw.used_percent);
@@ -466,6 +471,8 @@ export function parseCodexPayload(
   // plans. Entries without any parseable window never claim (or wipe) the headline quotas.
   let fiveHour: QuotaBucket | undefined;
   let weekly: QuotaBucket | undefined;
+  let bestFiveHourDisabled = false;
+  let bestWeeklyDisabled = false;
   let bestEntryScore = -1;
   const extra: Record<string, QuotaBucket> = {};
   const modelQuotas: Record<string, QuotaBucket> = {};
@@ -501,6 +508,8 @@ export function parseCodexPayload(
 
       let entryFiveHour: QuotaBucket | undefined;
       let entryWeekly: QuotaBucket | undefined;
+      let entryFiveHourDisabled = false;
+      let entryWeeklyDisabled = false;
 
       if (primary) {
         const primaryKey = `${limitId}:primary`;
@@ -509,6 +518,15 @@ export function parseCodexPayload(
           entryWeekly = primary.bucket;
         } else {
           entryFiveHour = primary.bucket;
+        }
+      } else if (isExplicitlyDisabledQuotaWindow(entry.primary_limit)) {
+        const pm = asNumber(
+          isRecord(entry.primary_limit) ? entry.primary_limit.window_minutes : undefined,
+        );
+        if (pm !== undefined && pm > 1440) {
+          entryWeeklyDisabled = true;
+        } else {
+          entryFiveHourDisabled = true;
         }
       }
 
@@ -521,12 +539,30 @@ export function parseCodexPayload(
         } else {
           entryWeekly ??= secondary.bucket;
         }
+      } else if (isExplicitlyDisabledQuotaWindow(entry.secondary_limit)) {
+        const sm = asNumber(
+          isRecord(entry.secondary_limit) ? entry.secondary_limit.window_minutes : undefined,
+        );
+        if (sm !== undefined && sm <= 1440) {
+          entryFiveHourDisabled = true;
+        } else {
+          entryWeeklyDisabled = true;
+        }
+      }
+
+      if (entryFiveHour !== undefined) {
+        entryFiveHourDisabled = false;
+      }
+      if (entryWeekly !== undefined) {
+        entryWeeklyDisabled = false;
       }
 
       const hasWindows = entryFiveHour !== undefined || entryWeekly !== undefined;
       if (hasWindows && entryScore > bestEntryScore) {
         fiveHour = entryFiveHour;
         weekly = entryWeekly;
+        bestFiveHourDisabled = entryFiveHourDisabled;
+        bestWeeklyDisabled = entryWeeklyDisabled;
         bestEntryScore = entryScore;
       }
     }
@@ -544,6 +580,12 @@ export function parseCodexPayload(
           ...(credits ? { credits } : {}),
         }
       : undefined;
+  if (quotas && (bestFiveHourDisabled || bestWeeklyDisabled)) {
+    setQuotaWindowMeta(quotas, {
+      ...(bestFiveHourDisabled ? { fiveHourDisabled: true } : {}),
+      ...(bestWeeklyDisabled ? { weeklyDisabled: true } : {}),
+    });
+  }
 
   // Approval policy -> cycleMode; Permissions -> sandbox
   const approvalPolicy = asString(approvalRaw?.policy);

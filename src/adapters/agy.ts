@@ -24,6 +24,7 @@ import {
   isRecord,
   parseContextWindowOverride,
   resolveColorLevel,
+  setQuotaWindowMeta,
   setTokenCacheSemantics,
   totalIncludesCache,
   type ModelFamily,
@@ -143,24 +144,28 @@ interface ParsedAgyQuotaEntry {
   resetInSeconds?: number;
 }
 
-function parseAgyQuotaEntry(
-  key: string,
-  raw: unknown,
+function isExplicitlyDisabledAgyQuota(raw: unknown): boolean {
+  return isRecord(raw) && (raw.disabled === true || raw.enabled === false);
+}
+
+function isAgyQuotaFamilyEligible(
+  family: ModelFamily | undefined,
+  isThirdParty: boolean,
+  activeFamily: ModelFamily | undefined,
+): boolean {
+  if (!activeFamily) {
+    return true;
+  }
+  return (
+    family === activeFamily ||
+    (family === undefined && !(activeFamily === 'gemini' && isThirdParty))
+  );
+}
+
+function parseAgyResetTiming(
+  raw: Record<string, unknown>,
   now: number,
-): ParsedAgyQuotaEntry | undefined {
-  if (!isRecord(raw) || raw.disabled === true) {
-    return undefined;
-  }
-
-  const remainingFraction = asNumber(raw.remaining_fraction);
-  const rawRemainingAmount = asNumber(raw.remaining_amount);
-  const remainingAmount =
-    rawRemainingAmount !== undefined ? Math.max(0, rawRemainingAmount) : undefined;
-
-  if (remainingFraction === undefined && remainingAmount === undefined) {
-    return undefined;
-  }
-
+): { resetsAt: number | string | undefined; resetInSeconds: number | undefined } {
   let resetsAt: number | string | undefined;
   let resetInSeconds = asNumber(raw.reset_in_seconds);
 
@@ -182,6 +187,52 @@ function parseAgyQuotaEntry(
   } else if (resetInSeconds !== undefined && resetInSeconds >= 0) {
     resetsAt = now + Math.round(resetInSeconds * 1000);
   }
+
+  return { resetsAt, resetInSeconds };
+}
+
+function classifyDisabledAgyQuotaWindow(
+  key: string,
+  raw: Record<string, unknown>,
+  now: number,
+): { kind: QuotaBucketKind; family?: ModelFamily; isThirdParty: boolean } {
+  const family = detectModelFamily(key);
+  const isThirdParty = family === undefined && THIRD_PARTY_KEY_PATTERN.test(key);
+  const { resetInSeconds } = parseAgyResetTiming(raw, now);
+
+  let kind: QuotaBucketKind = 'other';
+  if (CREDITS_KEY_PATTERN.test(key)) {
+    kind = 'credits';
+  } else if (SESSION_KEY_PATTERN.test(key)) {
+    kind = 'session';
+  } else if (WEEKLY_KEY_PATTERN.test(key)) {
+    kind = 'weekly';
+  } else if (resetInSeconds !== undefined) {
+    kind = resetInSeconds <= SIX_HOURS_SECONDS ? 'session' : 'weekly';
+  }
+
+  return { kind, family, isThirdParty };
+}
+
+function parseAgyQuotaEntry(
+  key: string,
+  raw: unknown,
+  now: number,
+): ParsedAgyQuotaEntry | undefined {
+  if (!isRecord(raw) || isExplicitlyDisabledAgyQuota(raw)) {
+    return undefined;
+  }
+
+  const remainingFraction = asNumber(raw.remaining_fraction);
+  const rawRemainingAmount = asNumber(raw.remaining_amount);
+  const remainingAmount =
+    rawRemainingAmount !== undefined ? Math.max(0, rawRemainingAmount) : undefined;
+
+  if (remainingFraction === undefined && remainingAmount === undefined) {
+    return undefined;
+  }
+
+  const { resetsAt, resetInSeconds } = parseAgyResetTiming(raw, now);
 
   const family = detectModelFamily(key);
   const isThirdParty = family === undefined && THIRD_PARTY_KEY_PATTERN.test(key);
@@ -266,10 +317,8 @@ function pickBestAgyQuota(
 ): ParsedAgyQuotaEntry | undefined {
   const eligible =
     activeFamily && options?.restrictToFamily === true
-      ? entries.filter(
-          (entry) =>
-            entry.family === activeFamily ||
-            (entry.family === undefined && !(activeFamily === 'gemini' && entry.isThirdParty)),
+      ? entries.filter((entry) =>
+          isAgyQuotaFamilyEligible(entry.family, entry.isThirdParty === true, activeFamily),
         )
       : entries;
   if (eligible.length === 0) {
@@ -515,10 +564,23 @@ export function parseAgyPayload(
   const weeklyCandidates: ParsedAgyQuotaEntry[] = [];
   const otherCandidates: ParsedAgyQuotaEntry[] = [];
   const creditCandidates: ParsedAgyQuotaEntry[] = [];
+  let fiveHourDisabled = false;
+  let weeklyDisabled = false;
 
   if (quotaRaw) {
     for (const [key, entryRaw] of Object.entries(quotaRaw)) {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
+      if (isRecord(entryRaw) && isExplicitlyDisabledAgyQuota(entryRaw)) {
+        const disabled = classifyDisabledAgyQuotaWindow(key, entryRaw, now);
+        if (isAgyQuotaFamilyEligible(disabled.family, disabled.isThirdParty, activeFamily)) {
+          if (disabled.kind === 'session') {
+            fiveHourDisabled = true;
+          } else if (disabled.kind === 'weekly') {
+            weeklyDisabled = true;
+          }
+        }
         continue;
       }
       const parsed = parseAgyQuotaEntry(key, entryRaw, now);
@@ -588,6 +650,14 @@ export function parseAgyPayload(
           ...(credits ? { credits } : {}),
         }
       : undefined;
+  const markFiveHourDisabled = !fiveHour && fiveHourDisabled;
+  const markWeeklyDisabled = !weekly && weeklyDisabled;
+  if (quotas && (markFiveHourDisabled || markWeeklyDisabled)) {
+    setQuotaWindowMeta(quotas, {
+      ...(markFiveHourDisabled ? { fiveHourDisabled: true } : {}),
+      ...(markWeeklyDisabled ? { weeklyDisabled: true } : {}),
+    });
+  }
 
   // Agents / subagents / tasks / artifacts
   const agentRaw = isRecord(root.agent) ? root.agent : undefined;

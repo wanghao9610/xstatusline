@@ -1088,4 +1088,319 @@ describe('Startup telemetry cache enricher (src/enrichers/startup-cache.ts)', ()
     expect(nextTurn0.quotas?.fiveHour).toBeUndefined();
     expect(nextTurn0.quotas?.weekly?.usedPercent).toBe(18);
   });
+
+  it('preserves fiveHour across stale/idle Claude sibling omissions, lower active readings, and Turn-0 without weakening explicit eviction', async () => {
+    const cacheDir = makeTempCacheDir();
+    const fiveHourResetSec = Math.floor((NOW + 4 * 3_600_000) / 1_000);
+    const weeklyResetSec = Math.floor((NOW + 4 * 86_400_000) / 1_000);
+
+    const makeClaudeStatus = (
+      sessionId: string | undefined,
+      rateLimits: Record<string, unknown> | undefined,
+    ) =>
+      parseClaudePayload(
+        {
+          ...(sessionId !== undefined ? { session_id: sessionId } : {}),
+          cwd: '/repo',
+          model: { id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6' },
+          ...(rateLimits !== undefined ? { rate_limits: rateLimits } : {}),
+        },
+        { env: {}, now: NOW },
+      );
+
+    const readCacheRaw = () => {
+      const file = fs.readdirSync(cacheDir).find((f) => f.endsWith('.json'))!;
+      return fs.readFileSync(path.join(cacheDir, file), 'utf8');
+    };
+
+    // 1. Active session B reports live 5h 5% and 7d 46%
+    const activeB = await enrichStartupCache(
+      makeClaudeStatus('session-b', {
+        five_hour: { used_percentage: 5, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW },
+    );
+    expect(activeB.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(activeB.quotas?.weekly?.usedPercent).toBe(46);
+
+    // 2. Idle session C omits five_hour and reports stale lower 7d 36% in the same weekly window
+    const idleC = await enrichStartupCache(
+      makeClaudeStatus('session-c', {
+        seven_day: { used_percentage: 36, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 2_000 },
+    );
+    expect(idleC.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(idleC.quotas?.weekly?.usedPercent).toBe(46);
+    const afterIdleC = JSON.parse(readCacheRaw()).value.quotas;
+    expect(afterIdleC.fiveHour?.usedPercent).toBe(5);
+    expect(afterIdleC.fiveHourUpdatedAt).toBe(NOW);
+    expect(afterIdleC.fiveHourPendingOmission).toBeUndefined();
+    expect(afterIdleC.weeklyPendingDrop?.usedPercent).toBe(36);
+
+    // 3. Stale active session A reports lower 5h 3% and 7d 46% -> guarded against regression
+    const staleA = await enrichStartupCache(
+      makeClaudeStatus('session-a', {
+        five_hour: { used_percentage: 3, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 4_000 },
+    );
+    expect(staleA.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(staleA.quotas?.weekly?.usedPercent).toBe(46);
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop?.usedPercent).toBe(3);
+
+    // 4. Subsequent idle session C tick must NOT wipe fiveHour OR its pending drop
+    const idleCAgain = await enrichStartupCache(
+      makeClaudeStatus('session-c', {
+        seven_day: { used_percentage: 36, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 6_000 },
+    );
+    expect(idleCAgain.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(idleCAgain.quotas?.weekly?.usedPercent).toBe(46);
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHourPendingDrop?.usedPercent).toBe(3);
+
+    // 5. Turn-0 session with no rate_limits hydrates both 5h 5% and 7d 46%
+    const turn0 = await enrichStartupCache(makeClaudeStatus('session-turn0', undefined), {
+      cacheDir,
+      now: NOW + 8_000,
+    });
+    expect(turn0.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(turn0.quotas?.weekly?.usedPercent).toBe(46);
+
+    // 6. Idle session with equal 7d 46% (same window) preserves 5h without extending TTL or
+    //    rewriting disk on repeated ticks, clears pending omission on live 5h, and evicts after 2m dwell
+    const eqOmit1 = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 10_000 },
+    );
+    expect(eqOmit1.quotas?.fiveHour?.usedPercent).toBe(5);
+    const afterEqOmit1Raw = readCacheRaw();
+    const afterEqOmit1Parsed = JSON.parse(afterEqOmit1Raw).value.quotas;
+    expect(afterEqOmit1Parsed.fiveHourUpdatedAt).toBe(NOW);
+    expect(afterEqOmit1Parsed.fiveHourPendingOmission).toBeDefined();
+
+    const eqOmit2 = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 15_000 },
+    );
+    expect(eqOmit2.quotas?.fiveHour?.usedPercent).toBe(5);
+    expect(readCacheRaw()).toBe(afterEqOmit1Raw);
+
+    // Live 5h clears pending omission and refreshes fiveHourUpdatedAt
+    await enrichStartupCache(
+      makeClaudeStatus('session-b', {
+        five_hour: { used_percentage: 6, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 20_000 },
+    );
+    const afterLiveResume = JSON.parse(readCacheRaw()).value.quotas;
+    expect(afterLiveResume.fiveHour?.usedPercent).toBe(6);
+    expect(afterLiveResume.fiveHourUpdatedAt).toBe(NOW + 20_000);
+    expect(afterLiveResume.fiveHourPendingOmission).toBeUndefined();
+
+    // Sustained equal-sibling omission past LOWER_DROP_CONFIRM_MS (2m) evicts fiveHour
+    await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 30_000 },
+    );
+    const beforeConfirm = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 149_999 },
+    );
+    expect(beforeConfirm.quotas?.fiveHour?.usedPercent).toBe(6);
+    const afterConfirm = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 150_000 },
+    );
+    expect(afterConfirm.quotas?.fiveHour).toBeUndefined();
+    expect(JSON.parse(readCacheRaw()).value.quotas.fiveHour).toBeUndefined();
+
+    // 7. Immediate eviction cases remain intact:
+    //    (a) Guard window expiry (3m)
+    await enrichStartupCache(
+      makeClaudeStatus('session-b', {
+        five_hour: { used_percentage: 12, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 200_000 },
+    );
+    const afterGuardExpiry = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 200_000 + 3 * 60_000 },
+    );
+    expect(afterGuardExpiry.quotas?.fiveHour).toBeUndefined();
+
+    //    (b) Strictly higher sibling weekly usage (46% -> 47%) with omitted five_hour
+    await enrichStartupCache(
+      makeClaudeStatus('session-b', {
+        five_hour: { used_percentage: 14, resets_at: fiveHourResetSec },
+        seven_day: { used_percentage: 46, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 400_000 },
+    );
+    const higherWeeklyOmit = await enrichStartupCache(
+      makeClaudeStatus('session-d', {
+        seven_day: { used_percentage: 47, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 405_000 },
+    );
+    expect(higherWeeklyOmit.quotas?.fiveHour).toBeUndefined();
+    expect(higherWeeklyOmit.quotas?.weekly?.usedPercent).toBe(47);
+
+    //    (c) Explicitly disabled five_hour (disabled: true / enabled: false) even with identical weekly
+    for (const disabledFlag of [{ disabled: true }, { enabled: false }]) {
+      await enrichStartupCache(
+        makeClaudeStatus('session-b', {
+          five_hour: { used_percentage: 16, resets_at: fiveHourResetSec },
+          seven_day: { used_percentage: 47, resets_at: weeklyResetSec },
+        }),
+        { cacheDir, now: NOW + 500_000 },
+      );
+      const disabledResult = await enrichStartupCache(
+        makeClaudeStatus('session-d', {
+          five_hour: { ...disabledFlag, used_percentage: 0, resets_at: fiveHourResetSec },
+          seven_day: { used_percentage: 47, resets_at: weeklyResetSec },
+        }),
+        { cacheDir, now: NOW + 505_000 },
+      );
+      expect(disabledResult.quotas?.fiveHour).toBeUndefined();
+      expect(JSON.parse(readCacheRaw()).value.quotas.fiveHour).toBeUndefined();
+    }
+
+    // 8. Expired live fiveHour (resetsAt <= now) never overwrites unexpired cached fiveHour
+    const expiredFiveHourSec = Math.floor((NOW + 590_000) / 1_000);
+    const unexpiredFiveHourSec = Math.floor((NOW + 4 * 3_600_000) / 1_000);
+    await enrichStartupCache(
+      makeClaudeStatus('session-b', {
+        five_hour: { used_percentage: 18, resets_at: unexpiredFiveHourSec },
+        seven_day: { used_percentage: 47, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 600_000 },
+    );
+    const expiredLive = await enrichStartupCache(
+      makeClaudeStatus('session-old', {
+        five_hour: { used_percentage: 99, resets_at: expiredFiveHourSec },
+        seven_day: { used_percentage: 47, resets_at: weeklyResetSec },
+      }),
+      { cacheDir, now: NOW + 605_000 },
+    );
+    expect(expiredLive.quotas?.fiveHour?.usedPercent).toBe(18);
+    expect(expiredLive.quotas?.fiveHour?.resetsAt).toBe(unexpiredFiveHourSec * 1_000);
+  });
+
+  it('evicts cached Codex fiveHour immediately when winning entry explicitly disables primary/secondary 5h window', async () => {
+    const cacheDir = makeTempCacheDir();
+    const fiveHourResetSec = Math.floor((NOW + 4 * 3_600_000) / 1_000);
+    const weeklyResetSec = Math.floor((NOW + 4 * 86_400_000) / 1_000);
+
+    const { codexAdapter } = await import('../src/adapters/codex.js');
+    const makeCodexStatus = (primaryLimit: Record<string, unknown>) =>
+      codexAdapter.parse({
+        app: { cli_version: '0.173.0' },
+        account: {
+          rate_limits: [
+            {
+              limit_id: 'codex',
+              limit_name: 'Codex',
+              primary_limit: primaryLimit,
+              secondary_limit: {
+                used_percent: 30,
+                window_minutes: 10080,
+                resets_at: weeklyResetSec,
+              },
+            },
+          ],
+        },
+        thread: { id: 't-codex-disable', model: { id: 'gpt-5.4' }, workspace: { cwd: '/repo' } },
+      });
+
+    await enrichStartupCache(
+      makeCodexStatus({ used_percent: 22, window_minutes: 300, resets_at: fiveHourResetSec }),
+      { cacheDir, now: NOW },
+    );
+
+    const disabledRes = await enrichStartupCache(
+      makeCodexStatus({
+        disabled: true,
+        used_percent: 0,
+        window_minutes: 300,
+        resets_at: fiveHourResetSec,
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    expect(disabledRes.quotas?.fiveHour).toBeUndefined();
+    expect(disabledRes.quotas?.weekly?.usedPercent).toBe(30);
+  });
+
+  it('evicts cached AGY fiveHour immediately only when active model family explicitly disables its 5h window', async () => {
+    const cacheDir = makeTempCacheDir();
+    const fiveHourResetIso = new Date(NOW + 4 * 3_600_000).toISOString();
+    const weeklyResetIso = new Date(NOW + 4 * 86_400_000).toISOString();
+
+    const makeAgyStatus = (quota: Record<string, unknown>) =>
+      parseAgyPayload(
+        {
+          cwd: '/repo',
+          model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+          quota,
+        },
+        { now: NOW },
+      );
+
+    // 1. Cross-family disabled bucket (claude-5h) must NOT trigger immediate eviction of gemini-5h
+    await enrichStartupCache(
+      makeAgyStatus({
+        'gemini-5h': { remaining_fraction: 0.7, reset_time: fiveHourResetIso },
+        'gemini-weekly': { remaining_fraction: 0.8, reset_time: weeklyResetIso },
+      }),
+      { cacheDir, now: NOW },
+    );
+
+    const crossFamilyDisabled = await enrichStartupCache(
+      makeAgyStatus({
+        'claude-5h': { disabled: true, remaining_fraction: 1, reset_time: fiveHourResetIso },
+        'gemini-weekly': { remaining_fraction: 0.8, reset_time: weeklyResetIso },
+      }),
+      { cacheDir, now: NOW + 5_000 },
+    );
+    expect(crossFamilyDisabled.quotas?.fiveHour?.label).toBe('gemini-5h');
+    expect(crossFamilyDisabled.quotas?.fiveHour?.usedPercent).toBe(30);
+    expect(crossFamilyDisabled.quotas?.weekly?.usedPercent).toBe(20);
+
+    // 2. Active-family disabled: true and enabled: false both evict cached gemini-5h immediately
+    for (const disabledFlag of [{ disabled: true }, { enabled: false }]) {
+      await enrichStartupCache(
+        makeAgyStatus({
+          'gemini-5h': { remaining_fraction: 0.65, reset_time: fiveHourResetIso },
+          'gemini-weekly': { remaining_fraction: 0.8, reset_time: weeklyResetIso },
+        }),
+        { cacheDir, now: NOW + 10_000 },
+      );
+      const disabledRes = await enrichStartupCache(
+        makeAgyStatus({
+          'gemini-5h': { ...disabledFlag, remaining_fraction: 1, reset_time: fiveHourResetIso },
+          'gemini-weekly': { remaining_fraction: 0.8, reset_time: weeklyResetIso },
+        }),
+        { cacheDir, now: NOW + 15_000 },
+      );
+      expect(disabledRes.quotas?.fiveHour).toBeUndefined();
+      expect(disabledRes.quotas?.weekly?.usedPercent).toBe(20);
+    }
+  });
 });

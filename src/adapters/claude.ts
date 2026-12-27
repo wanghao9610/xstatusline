@@ -25,6 +25,7 @@ import {
   resolveColorLevel,
   round1,
   round2,
+  setQuotaWindowMeta,
   setTokenCacheSemantics,
   unixSecToEpochMs,
 } from './shared.js';
@@ -56,23 +57,34 @@ export interface ClaudeParseOptions extends AdapterParseOptions {
 
 const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+function isExplicitlyDisabledQuotaWindow(raw: unknown): boolean {
+  return isRecord(raw) && (raw.disabled === true || raw.enabled === false);
+}
+
 function parseClaudeQuotaWindow(
   raw: unknown,
   label: string,
   windowSeconds?: number,
 ): QuotaBucket | undefined {
-  if (!isRecord(raw) || raw.disabled === true || raw.enabled === false) {
+  if (!isRecord(raw) || isExplicitlyDisabledQuotaWindow(raw)) {
     return undefined;
   }
-  const usedPercent = asNumber(raw.used_percentage);
+  const rawUsed = asNumber(raw.used_percentage);
+  const rawRemaining = asNumber(raw.remaining_percentage);
+  const usedPercent =
+    rawUsed ?? (rawRemaining !== undefined ? clamp(round1(100 - rawRemaining), 0, 100) : undefined);
   if (usedPercent === undefined) {
     return undefined;
   }
+  const remainingPercent =
+    rawRemaining !== undefined
+      ? clamp(rawRemaining, 0, 100)
+      : clamp(Math.round((100 - usedPercent) * 10) / 10, 0, 100);
   return {
     label,
     usedPercent,
-    remainingPercent: clamp(Math.round((100 - usedPercent) * 10) / 10, 0, 100),
-    resetsAt: unixSecToEpochMs(raw.resets_at),
+    remainingPercent,
+    resetsAt: parseTimestampToEpochMs(raw.resets_at),
     ...(windowSeconds !== undefined ? { windowSeconds } : {}),
   };
 }
@@ -496,6 +508,8 @@ export function parseClaudePayload(
       : undefined;
 
   // Rate limits (five_hour, seven_day, optional spend_limit & per-model seven_day buckets)
+  const fiveHourDisabled = isExplicitlyDisabledQuotaWindow(rateLimitsRaw?.five_hour);
+  const weeklyDisabled = isExplicitlyDisabledQuotaWindow(rateLimitsRaw?.seven_day);
   const fiveHour = parseClaudeQuotaWindow(rateLimitsRaw?.five_hour, '5h', 18_000);
   const weekly = parseClaudeQuotaWindow(rateLimitsRaw?.seven_day, '7d', 604_800);
   const spendLimit = parseClaudeSpendLimit(rateLimitsRaw?.spend_limit);
@@ -520,6 +534,12 @@ export function parseClaudePayload(
           ...(hasModelQuotas ? { modelQuotas } : {}),
         }
       : undefined;
+  if (quotas && (fiveHourDisabled || weeklyDisabled)) {
+    setQuotaWindowMeta(quotas, {
+      ...(fiveHourDisabled ? { fiveHourDisabled: true } : {}),
+      ...(weeklyDisabled ? { weeklyDisabled: true } : {}),
+    });
+  }
 
   // Active subagent / agent metadata
   const activeAgentName = asString(agentRaw?.name) ?? asString(root.agent_type);

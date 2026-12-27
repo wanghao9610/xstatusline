@@ -3949,6 +3949,24 @@ describe('Enrichers (cache, git, transcript)', () => {
       expect(parsed.quotas?.weekly?.usedPercent).toBe(27);
     }
 
+    // 1b. Claude quota parsing supports remaining_percentage fallback and ISO-8601 resets_at
+    const fiveHourIso = new Date(fiveHourResetSec * 1000).toISOString();
+    const weeklyIso = new Date(weeklyResetSec * 1000).toISOString();
+    const claudeRemainingAndIso = claudeAdapter.parse({
+      cwd: '/repo',
+      model: { id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6' },
+      rate_limits: {
+        five_hour: { remaining_percentage: 82.5, resets_at: fiveHourIso },
+        seven_day: { remaining_percentage: 54, resets_at: weeklyIso },
+      },
+    });
+    expect(claudeRemainingAndIso.quotas?.fiveHour?.usedPercent).toBe(17.5);
+    expect(claudeRemainingAndIso.quotas?.fiveHour?.remainingPercent).toBe(82.5);
+    expect(claudeRemainingAndIso.quotas?.fiveHour?.resetsAt).toBe(fiveHourResetSec * 1000);
+    expect(claudeRemainingAndIso.quotas?.weekly?.usedPercent).toBe(46);
+    expect(claudeRemainingAndIso.quotas?.weekly?.remainingPercent).toBe(54);
+    expect(claudeRemainingAndIso.quotas?.weekly?.resetsAt).toBe(weeklyResetSec * 1000);
+
     // 2. Codex weekly-only via primary_limit (10080m) or secondary_limit (10080m)
     const codexPrimaryWeekly = codexAdapter.parse({
       app: { cli_version: '0.173.0' },
@@ -4031,6 +4049,22 @@ describe('Enrichers (cache, git, transcript)', () => {
     expect(agyWeeklyOnly.quotas?.weekly?.label).toBe('gemini-weekly');
     expect(agyWeeklyOnly.quotas?.weekly?.usedPercent).toBe(20);
     expect(agyWeeklyOnly.quotas?.modelQuotas?.['claude-5h']?.usedPercent).toBe(50);
+
+    // 4b. AGY also ignores enabled: false (in addition to disabled: true)
+    const agyEnabledFalse = parseAgyPayload(
+      {
+        cwd: '/repo',
+        model: { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.4, reset_in_seconds: 7200, enabled: false },
+          'gemini-weekly': { remaining_fraction: 0.8, reset_in_seconds: 403_200 },
+        },
+      },
+      { now },
+    );
+    expect(agyEnabledFalse.quotas?.fiveHour).toBeUndefined();
+    expect(agyEnabledFalse.quotas?.weekly?.label).toBe('gemini-weekly');
+    expect(agyEnabledFalse.quotas?.weekly?.usedPercent).toBe(20);
   });
 
   it('never lets a window-less Codex entry wipe populated headline quotas, even when it matches the active model', () => {

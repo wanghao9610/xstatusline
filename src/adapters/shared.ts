@@ -600,6 +600,42 @@ export function getContextWindowMeta(
   return cw ? contextWindowMetaMap.get(cw) : undefined;
 }
 
+export interface QuotaWindowMeta {
+  /** True when the host explicitly marked the 5-hour window disabled (`disabled: true` / `enabled: false`). */
+  fiveHourDisabled?: boolean;
+  /** True when the host explicitly marked the weekly window disabled (`disabled: true` / `enabled: false`). */
+  weeklyDisabled?: boolean;
+}
+
+const quotaWindowMetaMap = new WeakMap<
+  NonNullable<NormalizedStatusContext['quotas']>,
+  QuotaWindowMeta
+>();
+
+/**
+ * Attach non-enumerable `QuotaWindowMeta` flags to a `NormalizedStatusContext['quotas']` object
+ * via a `WeakMap` so downstream cache logic can distinguish explicit window disablement from
+ * transient omission without altering serialized JSON output.
+ */
+export function setQuotaWindowMeta(
+  quotas: NonNullable<NormalizedStatusContext['quotas']> | undefined,
+  meta: QuotaWindowMeta,
+): void {
+  if (quotas) {
+    quotaWindowMetaMap.set(quotas, meta);
+  }
+}
+
+/**
+ * Retrieve the `QuotaWindowMeta` attached to a `NormalizedStatusContext['quotas']` object,
+ * or `undefined` when no explicit disable metadata was recorded.
+ */
+export function getQuotaWindowMeta(
+  quotas: NonNullable<NormalizedStatusContext['quotas']> | undefined,
+): QuotaWindowMeta | undefined {
+  return quotas ? quotaWindowMetaMap.get(quotas) : undefined;
+}
+
 export interface ContextWindowInput {
   usedTokens?: number;
   maxTokens?: number;

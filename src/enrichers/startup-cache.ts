@@ -3,6 +3,7 @@ import {
   deriveContextWindow,
   detectModelFamily,
   getContextWindowMeta,
+  getQuotaWindowMeta,
 } from '../adapters/shared.js';
 import type { NormalizedStatusContext, QuotaBucket } from '../core/types.js';
 import { deepEqual } from '../installers/json-editor.js';
@@ -40,6 +41,13 @@ interface PendingQuotaDrop {
   sessionHash?: string;
 }
 
+interface PendingQuotaOmission {
+  /** Epoch ms when this same-window sibling omission was first observed (never extended while waiting). */
+  firstSeenAt: number;
+  /** Optional hashed session ID that initiated the omission sequence. */
+  sessionHash?: string;
+}
+
 interface CachedQuotaPair {
   fiveHour?: QuotaBucket;
   weekly?: QuotaBucket;
@@ -51,6 +59,10 @@ interface CachedQuotaPair {
   fiveHourPendingDrop?: PendingQuotaDrop;
   /** Tracks a recent same-window lower `weekly` reading to distinguish real drops from stale panes. */
   weeklyPendingDrop?: PendingQuotaDrop;
+  /** Tracks a recent unchanged-sibling omission of `fiveHour` to prevent idle panes wiping it. */
+  fiveHourPendingOmission?: PendingQuotaOmission;
+  /** Tracks a recent unchanged-sibling omission of `weekly` to prevent idle panes wiping it. */
+  weeklyPendingOmission?: PendingQuotaOmission;
 }
 
 interface StartupCacheRecord {
@@ -101,6 +113,12 @@ function stampPairFallbackTimestamps(
       ? { fiveHourPendingDrop: pair.fiveHourPendingDrop }
       : {}),
     ...(pair.weekly && pair.weeklyPendingDrop ? { weeklyPendingDrop: pair.weeklyPendingDrop } : {}),
+    ...(pair.fiveHour && pair.fiveHourPendingOmission
+      ? { fiveHourPendingOmission: pair.fiveHourPendingOmission }
+      : {}),
+    ...(pair.weekly && pair.weeklyPendingOmission
+      ? { weeklyPendingOmission: pair.weeklyPendingOmission }
+      : {}),
   };
 }
 
@@ -115,6 +133,12 @@ function stripPairTimestamps(pair: CachedQuotaPair | undefined): CachedQuotaPair
       ? { fiveHourPendingDrop: pair.fiveHourPendingDrop }
       : {}),
     ...(pair.weekly && pair.weeklyPendingDrop ? { weeklyPendingDrop: pair.weeklyPendingDrop } : {}),
+    ...(pair.fiveHour && pair.fiveHourPendingOmission
+      ? { fiveHourPendingOmission: pair.fiveHourPendingOmission }
+      : {}),
+    ...(pair.weekly && pair.weeklyPendingOmission
+      ? { weeklyPendingOmission: pair.weeklyPendingOmission }
+      : {}),
   };
 }
 
@@ -221,11 +245,27 @@ function isValidPendingQuotaDrop(
   );
 }
 
+function isValidPendingQuotaOmission(
+  pending: PendingQuotaOmission | undefined,
+  now: number,
+): pending is PendingQuotaOmission {
+  return (
+    pending !== undefined &&
+    typeof pending === 'object' &&
+    pending !== null &&
+    Number.isFinite(pending.firstSeenAt) &&
+    pending.firstSeenAt > 0 &&
+    pending.firstSeenAt <= now &&
+    (pending.sessionHash === undefined || typeof pending.sessionHash === 'string')
+  );
+}
+
 /**
  * Prevent an idle session holding stale in-memory quota utilization from downgrading a fresher
  * higher `usedPercent` written by an active sibling session within the same `resetsAt` window
- * (±2m jitter). Allows real lower readings (e.g. banked reset / quota compensation / plan
- * expansion with small non-zero usage accrued) without locking for the full 15-minute TTL:
+ * (±2m jitter), or from overwriting an unexpired cached window with an already-expired one.
+ * Allows real lower readings (e.g. banked reset / quota compensation / plan expansion with small
+ * non-zero usage accrued) without locking for the full 15-minute TTL:
  * - Immediate bypass for new `resetsAt` windows, missing/invalid `resetsAt`, or `usedPercent <= 0`.
  * - Immediate bypass once the cached higher value is older than `SAME_WINDOW_REGRESSION_GUARD_MS`.
  * - Immediate confirmation when the same session reports strictly increasing usage above the
@@ -250,11 +290,29 @@ function shouldPreferCachedQuota(
   if (cachedUpdatedAt === undefined || !Number.isFinite(cachedUpdatedAt) || cachedUpdatedAt > now) {
     return { preferCached: false };
   }
+  const guardWindowMs = Math.min(SAME_WINDOW_REGRESSION_GUARD_MS, ttlMs);
+  const liveResetsAtMs = parseResetsAtMs(live.resetsAt);
+  const cachedResetsAtMs = parseResetsAtMs(cached.resetsAt);
+  if (
+    liveResetsAtMs !== undefined &&
+    liveResetsAtMs <= now &&
+    cachedResetsAtMs !== undefined &&
+    cachedResetsAtMs > now
+  ) {
+    const preservedPending =
+      isValidPendingQuotaDrop(prevPending, now) &&
+      Math.abs(prevPending.resetsAtMs - cachedResetsAtMs) <= SAME_RESET_WINDOW_JITTER_MS &&
+      now - prevPending.firstSeenAt < guardWindowMs
+        ? prevPending
+        : undefined;
+    return {
+      preferCached: true,
+      ...(preservedPending ? { nextPending: preservedPending } : {}),
+    };
+  }
   if (live.usedPercent <= 0) {
     return { preferCached: false };
   }
-  const liveResetsAtMs = parseResetsAtMs(live.resetsAt);
-  const cachedResetsAtMs = parseResetsAtMs(cached.resetsAt);
   if (
     liveResetsAtMs === undefined ||
     cachedResetsAtMs === undefined ||
@@ -266,7 +324,6 @@ function shouldPreferCachedQuota(
     return { preferCached: false };
   }
 
-  const guardWindowMs = Math.min(SAME_WINDOW_REGRESSION_GUARD_MS, ttlMs);
   if (now - cachedUpdatedAt >= guardWindowMs) {
     return { preferCached: false };
   }
@@ -320,6 +377,104 @@ function shouldPreferCachedQuota(
   return {
     preferCached: true,
     nextPending: activePending,
+  };
+}
+
+/**
+ * Prevent an idle sibling session (whose own 5h/weekly window already expired or lags behind)
+ * from immediately evicting a valid cached window when emitting a partial snapshot.
+ * Immediately evicts on explicit disablement (`disabled: true` / `enabled: false`), a new or
+ * mismatched sibling reset window, strictly higher/confirmed-lower sibling usage, or once the
+ * omission persists past `LOWER_DROP_CONFIRM_MS` / `SAME_WINDOW_REGRESSION_GUARD_MS`.
+ */
+function shouldPreserveOmittedQuota(params: {
+  live: QuotaBucket | undefined;
+  cached: QuotaBucket | undefined;
+  cachedUpdatedAt: number | undefined;
+  liveSibling: QuotaBucket | undefined;
+  cachedSibling: QuotaBucket | undefined;
+  preferCachedSibling: boolean;
+  explicitlyDisabled: boolean;
+  prevPendingOmission: PendingQuotaOmission | undefined;
+  sessionHash: string | undefined;
+  now: number;
+  ttlMs: number;
+}): { preserveCached: boolean; nextPendingOmission?: PendingQuotaOmission } {
+  const {
+    live,
+    cached,
+    cachedUpdatedAt,
+    liveSibling,
+    cachedSibling,
+    preferCachedSibling,
+    explicitlyDisabled,
+    prevPendingOmission,
+    sessionHash,
+    now,
+    ttlMs,
+  } = params;
+  if (live !== undefined || !cached || !liveSibling || explicitlyDisabled) {
+    return { preserveCached: false };
+  }
+  if (cachedUpdatedAt === undefined || !Number.isFinite(cachedUpdatedAt) || cachedUpdatedAt > now) {
+    return { preserveCached: false };
+  }
+
+  const guardWindowMs = Math.min(SAME_WINDOW_REGRESSION_GUARD_MS, ttlMs);
+  const activePending =
+    isValidPendingQuotaOmission(prevPendingOmission, now) &&
+    now - prevPendingOmission.firstSeenAt < guardWindowMs
+      ? prevPendingOmission
+      : undefined;
+
+  if (preferCachedSibling) {
+    return {
+      preserveCached: true,
+      ...(activePending ? { nextPendingOmission: activePending } : {}),
+    };
+  }
+
+  if (!cachedSibling || !Number.isFinite(cachedSibling.usedPercent)) {
+    return { preserveCached: false };
+  }
+  const liveSiblingResetsAtMs = parseResetsAtMs(liveSibling.resetsAt);
+  const cachedSiblingResetsAtMs = parseResetsAtMs(cachedSibling.resetsAt);
+  if (
+    liveSiblingResetsAtMs === undefined ||
+    cachedSiblingResetsAtMs === undefined ||
+    Math.abs(liveSiblingResetsAtMs - cachedSiblingResetsAtMs) > SAME_RESET_WINDOW_JITTER_MS
+  ) {
+    return { preserveCached: false };
+  }
+  if (
+    !Number.isFinite(liveSibling.usedPercent) ||
+    Math.abs(liveSibling.usedPercent - cachedSibling.usedPercent) > PENDING_DROP_EPSILON
+  ) {
+    return { preserveCached: false };
+  }
+
+  if (now - cachedUpdatedAt >= guardWindowMs) {
+    return { preserveCached: false };
+  }
+
+  const confirmWindowMs = Math.min(LOWER_DROP_CONFIRM_MS, guardWindowMs);
+  if (!activePending) {
+    return {
+      preserveCached: true,
+      nextPendingOmission: {
+        firstSeenAt: now,
+        ...(sessionHash !== undefined ? { sessionHash } : {}),
+      },
+    };
+  }
+
+  if (now - activePending.firstSeenAt >= confirmWindowMs) {
+    return { preserveCached: false };
+  }
+
+  return {
+    preserveCached: true,
+    nextPendingOmission: activePending,
   };
 }
 
@@ -549,12 +704,19 @@ export async function enrichStartupCache(
     const liveFiveHour = status.quotas?.fiveHour;
     const liveWeekly = status.quotas?.weekly;
     const hasLiveRollingQuota = liveFiveHour !== undefined || liveWeekly !== undefined;
+    const quotaMeta = getQuotaWindowMeta(status.quotas);
     const sessionHash = hashIdentifier(status.session.id);
     const prevFiveHourPendingDrop = validCachedFiveHour
       ? scopedCachedQuotas?.fiveHourPendingDrop
       : undefined;
     const prevWeeklyPendingDrop = validCachedWeekly
       ? scopedCachedQuotas?.weeklyPendingDrop
+      : undefined;
+    const prevFiveHourPendingOmission = validCachedFiveHour
+      ? scopedCachedQuotas?.fiveHourPendingOmission
+      : undefined;
+    const prevWeeklyPendingOmission = validCachedWeekly
+      ? scopedCachedQuotas?.weeklyPendingOmission
       : undefined;
     const fiveHourDecision = shouldPreferCachedQuota(
       liveFiveHour,
@@ -576,21 +738,65 @@ export async function enrichStartupCache(
     );
     const preferCachedFiveHour = fiveHourDecision.preferCached;
     const preferCachedWeekly = weeklyDecision.preferCached;
-    const nextFiveHourPendingDrop = hasLiveRollingQuota
-      ? fiveHourDecision.nextPending
-      : prevFiveHourPendingDrop;
-    const nextWeeklyPendingDrop = hasLiveRollingQuota
-      ? weeklyDecision.nextPending
-      : prevWeeklyPendingDrop;
-    const pendingDropChanged =
+    const fiveHourOmissionDecision = shouldPreserveOmittedQuota({
+      live: liveFiveHour,
+      cached: validCachedFiveHour,
+      cachedUpdatedAt: prevFiveHourUpdatedAt,
+      liveSibling: liveWeekly,
+      cachedSibling: validCachedWeekly,
+      preferCachedSibling: preferCachedWeekly,
+      explicitlyDisabled: quotaMeta?.fiveHourDisabled === true,
+      prevPendingOmission: prevFiveHourPendingOmission,
+      sessionHash,
+      now,
+      ttlMs,
+    });
+    const weeklyOmissionDecision = shouldPreserveOmittedQuota({
+      live: liveWeekly,
+      cached: validCachedWeekly,
+      cachedUpdatedAt: prevWeeklyUpdatedAt,
+      liveSibling: liveFiveHour,
+      cachedSibling: validCachedFiveHour,
+      preferCachedSibling: preferCachedFiveHour,
+      explicitlyDisabled: quotaMeta?.weeklyDisabled === true,
+      prevPendingOmission: prevWeeklyPendingOmission,
+      sessionHash,
+      now,
+      ttlMs,
+    });
+    const preserveCachedFiveHour = fiveHourOmissionDecision.preserveCached;
+    const preserveCachedWeekly = weeklyOmissionDecision.preserveCached;
+    const nextFiveHourPendingDrop =
+      liveFiveHour !== undefined
+        ? fiveHourDecision.nextPending
+        : !hasLiveRollingQuota || preserveCachedFiveHour
+          ? prevFiveHourPendingDrop
+          : undefined;
+    const nextWeeklyPendingDrop =
+      liveWeekly !== undefined
+        ? weeklyDecision.nextPending
+        : !hasLiveRollingQuota || preserveCachedWeekly
+          ? prevWeeklyPendingDrop
+          : undefined;
+    const nextFiveHourPendingOmission = hasLiveRollingQuota
+      ? fiveHourOmissionDecision.nextPendingOmission
+      : prevFiveHourPendingOmission;
+    const nextWeeklyPendingOmission = hasLiveRollingQuota
+      ? weeklyOmissionDecision.nextPendingOmission
+      : prevWeeklyPendingOmission;
+    const pendingStateChanged =
       !deepEqual(scopedCachedQuotas?.fiveHourPendingDrop, nextFiveHourPendingDrop) ||
-      !deepEqual(scopedCachedQuotas?.weeklyPendingDrop, nextWeeklyPendingDrop);
+      !deepEqual(scopedCachedQuotas?.weeklyPendingDrop, nextWeeklyPendingDrop) ||
+      !deepEqual(scopedCachedQuotas?.fiveHourPendingOmission, nextFiveHourPendingOmission) ||
+      !deepEqual(scopedCachedQuotas?.weeklyPendingOmission, nextWeeklyPendingOmission);
     const effectiveLiveFiveHour = preferCachedFiveHour ? undefined : liveFiveHour;
     const effectiveLiveWeekly = preferCachedWeekly ? undefined : liveWeekly;
     const dropsCachedQuota =
       hasLiveRollingQuota &&
-      ((liveFiveHour === undefined && validCachedFiveHour !== undefined) ||
-        (liveWeekly === undefined && validCachedWeekly !== undefined));
+      ((liveFiveHour === undefined &&
+        validCachedFiveHour !== undefined &&
+        !preserveCachedFiveHour) ||
+        (liveWeekly === undefined && validCachedWeekly !== undefined && !preserveCachedWeekly));
     const liveMaxTokens =
       status.contextWindow?.maxTokens !== undefined &&
       Number.isFinite(status.contextWindow.maxTokens) &&
@@ -598,23 +804,25 @@ export async function enrichStartupCache(
         ? status.contextWindow.maxTokens
         : undefined;
 
-    // 1. Persist any fresh live quotas, pending drop state, or model maxTokens (skipping redundant
-    //    rewrites when structurally identical and recently written to avoid disk thrashing on 1Hz
-    //    MCP polls). When a live rolling quota snapshot omits a sibling bucket (e.g. weekly-only
-    //    subscriptions without a 5h limit), evict that stale sibling bucket from the scope cache
-    //    instead of keeping it.
+    // 1. Persist any fresh live quotas, pending drop/omission state, or model maxTokens (skipping
+    //    redundant rewrites when structurally identical and recently written to avoid disk
+    //    thrashing on 1Hz MCP polls). When an authoritative live rolling quota snapshot omits a
+    //    sibling bucket (e.g. weekly-only subscriptions without a 5h limit), evict that stale
+    //    sibling bucket from the scope cache instead of keeping it.
     if (
       effectiveLiveFiveHour ||
       effectiveLiveWeekly ||
       dropsCachedQuota ||
-      pendingDropChanged ||
+      pendingStateChanged ||
       (liveMaxTokens !== undefined && modelKey)
     ) {
       const mergedFiveHour = hasLiveRollingQuota
-        ? (effectiveLiveFiveHour ?? (preferCachedFiveHour ? validCachedFiveHour : undefined))
+        ? (effectiveLiveFiveHour ??
+          (preferCachedFiveHour || preserveCachedFiveHour ? validCachedFiveHour : undefined))
         : validCachedFiveHour;
       const mergedWeekly = hasLiveRollingQuota
-        ? (effectiveLiveWeekly ?? (preferCachedWeekly ? validCachedWeekly : undefined))
+        ? (effectiveLiveWeekly ??
+          (preferCachedWeekly || preserveCachedWeekly ? validCachedWeekly : undefined))
         : validCachedWeekly;
       const nextFiveHourUpdatedAt = effectiveLiveFiveHour
         ? now
@@ -643,6 +851,12 @@ export async function enrichStartupCache(
                 : {}),
               ...(mergedWeekly && nextWeeklyPendingDrop
                 ? { weeklyPendingDrop: nextWeeklyPendingDrop }
+                : {}),
+              ...(mergedFiveHour && nextFiveHourPendingOmission
+                ? { fiveHourPendingOmission: nextFiveHourPendingOmission }
+                : {}),
+              ...(mergedWeekly && nextWeeklyPendingOmission
+                ? { weeklyPendingOmission: nextWeeklyPendingOmission }
                 : {}),
             }
           : undefined;
@@ -696,17 +910,17 @@ export async function enrichStartupCache(
       return status;
     }
 
-    // 2. Hydrate missing Turn-0 quotas (or stale same-window lower-% live quotas) from valid
-    //    entries in the matching scope. Never resurrect an omitted sibling bucket onto a live
-    //    rolling quota snapshot (e.g. weekly-only plans without a 5h limit).
+    // 2. Hydrate missing Turn-0 quotas (or stale same-window lower-% / omitted sibling live
+    //    quotas) from valid entries in the matching scope. Never resurrect an authoritatively
+    //    omitted or explicitly disabled sibling bucket onto a live rolling quota snapshot.
     let nextQuotas = status.quotas;
     const hydratedFiveHour = hasLiveRollingQuota
-      ? preferCachedFiveHour
+      ? preferCachedFiveHour || preserveCachedFiveHour
         ? validCachedFiveHour
         : undefined
       : validCachedFiveHour;
     const hydratedWeekly = hasLiveRollingQuota
-      ? preferCachedWeekly
+      ? preferCachedWeekly || preserveCachedWeekly
         ? validCachedWeekly
         : undefined
       : validCachedWeekly;
