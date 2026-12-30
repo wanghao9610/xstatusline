@@ -1,125 +1,70 @@
 import { z } from 'zod';
 import { ICON_STYLES, POWERLINE_STYLES, THEME_IDS } from '../render/themes.js';
+import {
+  COLOR_LEVELS,
+  COST_CURRENCIES,
+  FLEX_MODES,
+  GIT_UNTRACKED_MODES,
+  MERGE_MODES,
+  NUMBER_STYLES,
+  PADDING_SIDES,
+  TRUNCATE_MODES,
+  UPDATE_CHANNELS,
+  UPDATE_MODES,
+  WIDGET_TYPES,
+} from './constants.js';
 
-export const WIDGET_TYPES = [
-  // Harness
-  'harness',
-  // Model & Context
-  'model',
-  'context-percentage',
-  'context-usable',
-  'context-length',
-  'context-bar',
-  'context-window',
-  'exceeds-200k',
-  'compaction-count',
-  // Tokens, Speed & Cache
-  'tokens-input',
-  'tokens-output',
-  'tokens-cached',
-  'tokens-total',
-  'token-speed',
-  'cache-rate',
-  'cache-timer',
-  'cache-io',
-  'cache-misses',
-  'last-cache-miss',
-  // Cost & Quota
-  'session-cost',
-  'project-cost',
-  'cost-rate',
-  'lines-changed',
-  'rate-limit-5h',
-  'rate-limit-weekly',
-  'spend-limit',
-  'model-quota',
-  'quota-timer',
-  'banked-resets',
-  'ai-credits',
-  // Session & Agent
-  'session-clock',
-  'api-duration',
-  'turn-timer',
-  'turn-count',
-  'session-name',
-  'session-id',
-  'agent-state',
-  'active-agent',
-  'subagents',
-  'artifacts',
-  'background-tasks',
-  'pending-input',
-  'sandbox',
-  'cycle-mode',
-  'output-style',
-  'profile',
-  'thinking',
-  'tool-confirmation',
-  'effort',
-  'vim-mode',
-  'fast-mode',
-  'version',
-  'account',
-  'skills',
-  'voice-status',
-  'remote-control',
-  'claude-status',
-  // Workspace & Git
-  'cwd',
-  'added-dirs',
-  'git-root-dir',
-  'git-branch',
-  'git-changes',
-  'git-sha',
-  'git-worktree',
-  'git-remote',
-  'pr-status',
-  'git-ci-status',
-  'git-fork',
-  'vcs-revision',
-  // System & Custom
-  'free-memory',
-  'terminal-width',
-  'separator',
-  'flex-separator',
-  'custom-text',
-  'custom-command',
-  'link',
-] as const;
+export {
+  COLOR_LEVELS,
+  COST_CURRENCIES,
+  DEFAULT_UPDATE_SETTINGS,
+  FLEX_MODES,
+  GIT_UNTRACKED_MODES,
+  MERGE_MODES,
+  NUMBER_FORMAT_KINDS,
+  NUMBER_STYLES,
+  PADDING_SIDES,
+  TRUNCATE_MODES,
+  UPDATE_CHANNELS,
+  UPDATE_MODES,
+  WIDGET_TYPES,
+  colorLevelToNumber,
+  normalizeMergeMode,
+  numberToColorLevel,
+  resolveUpdateSettings,
+  type ColorLevel,
+  type CostCurrency,
+  type DimMode,
+  type FlexMode,
+  type GitUntrackedMode,
+  type MergeMode,
+  type NumberFormatKind,
+  type NumberStyle,
+  type PaddingSide,
+  type ResolvedUpdateSettings,
+  type TruncateMode,
+  type UpdateChannel,
+  type UpdateMode,
+  type WidgetType,
+} from './constants.js';
 
 export const WidgetTypeSchema = z.enum(WIDGET_TYPES);
-export type WidgetType = z.infer<typeof WidgetTypeSchema>;
 
 export const ThemeIdSchema = z.enum(THEME_IDS);
 export const IconStyleSchema = z.enum(ICON_STYLES);
 export const PowerlineStyleSchema = z.enum(POWERLINE_STYLES);
 
-export const COLOR_LEVELS = ['none', '16', '256', 'truecolor'] as const;
 export const ColorLevelSchema = z.enum(COLOR_LEVELS);
-export type ColorLevel = z.infer<typeof ColorLevelSchema>;
 
-export const FLEX_MODES = ['full', 'full-minus-40', 'full-until-compact'] as const;
 export const FlexModeSchema = z.enum(FLEX_MODES);
-export type FlexMode = z.infer<typeof FlexModeSchema>;
 
-export const TRUNCATE_MODES = ['smart', 'ellipsis', 'drop', 'none'] as const;
 export const TruncateModeSchema = z.enum(TRUNCATE_MODES);
-export type TruncateMode = z.infer<typeof TruncateModeSchema>;
 
-export const MERGE_MODES = ['off', 'merge', 'merge-no-pad'] as const;
 export const MergeModeSchema = z.enum(MERGE_MODES);
-export type MergeMode = z.infer<typeof MergeModeSchema>;
 
-export const NUMBER_STYLES = ['precise', 'compact', 'whole'] as const;
 export const NumberStyleSchema = z.enum(NUMBER_STYLES);
-export type NumberStyle = z.infer<typeof NumberStyleSchema>;
 
-export const NUMBER_FORMAT_KINDS = ['token', 'speed', 'percent', 'memory', 'cost'] as const;
-export type NumberFormatKind = (typeof NUMBER_FORMAT_KINDS)[number];
-
-export const COST_CURRENCIES = ['USD', 'CNY'] as const;
 export const CostCurrencySchema = z.enum(COST_CURRENCIES);
-export type CostCurrency = z.infer<typeof CostCurrencySchema>;
 
 export const NumberFormatSchema = z.object({
   style: NumberStyleSchema.optional(),
@@ -136,9 +81,7 @@ export const GlobalNumberFormatSchema = z.object({
 });
 export type GlobalNumberFormat = z.infer<typeof GlobalNumberFormatSchema>;
 
-export const PADDING_SIDES = ['both', 'left', 'right'] as const;
 export const PaddingSideSchema = z.enum(PADDING_SIDES);
-export type PaddingSide = z.infer<typeof PaddingSideSchema>;
 
 export const CacheSettingsSchema = z.object({
   gitTtlSeconds: z.number().min(0).max(86400).optional(),
@@ -147,13 +90,9 @@ export const CacheSettingsSchema = z.object({
 });
 export type CacheSettings = z.infer<typeof CacheSettingsSchema>;
 
-export const UPDATE_MODES = ['notify', 'auto', 'off'] as const;
 export const UpdateModeSchema = z.enum(UPDATE_MODES);
-export type UpdateMode = z.infer<typeof UpdateModeSchema>;
 
-export const UPDATE_CHANNELS = ['latest', 'beta', 'next'] as const;
 export const UpdateChannelSchema = z.enum(UPDATE_CHANNELS);
-export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
 
 export const UpdateSettingsSchema = z.object({
   mode: UpdateModeSchema.optional(),
@@ -162,32 +101,9 @@ export const UpdateSettingsSchema = z.object({
 });
 export type UpdateSettings = z.infer<typeof UpdateSettingsSchema>;
 
-export interface ResolvedUpdateSettings {
-  mode: UpdateMode;
-  checkIntervalHours: number;
-  channel: UpdateChannel;
-}
-
-export const DEFAULT_UPDATE_SETTINGS: ResolvedUpdateSettings = {
-  mode: 'notify',
-  checkIntervalHours: 24,
-  channel: 'latest',
-};
-
-export function resolveUpdateSettings(update?: UpdateSettings): ResolvedUpdateSettings {
-  return {
-    mode: update?.mode ?? DEFAULT_UPDATE_SETTINGS.mode,
-    checkIntervalHours: update?.checkIntervalHours ?? DEFAULT_UPDATE_SETTINGS.checkIntervalHours,
-    channel: update?.channel ?? DEFAULT_UPDATE_SETTINGS.channel,
-  };
-}
-
 export const DimModeSchema = z.union([z.boolean(), z.literal('parens')]);
-export type DimMode = z.infer<typeof DimModeSchema>;
 
-export const GIT_UNTRACKED_MODES = ['auto', 'normal', 'no'] as const;
 export const GitUntrackedModeSchema = z.enum(GIT_UNTRACKED_MODES);
-export type GitUntrackedMode = z.infer<typeof GitUntrackedModeSchema>;
 
 export const WidgetConfigSchema = z.looseObject({
   id: z.string().min(1),
@@ -399,42 +315,3 @@ export const StatuslineConfigSchema = z.object({
 });
 
 export type StatuslineConfig = z.infer<typeof StatuslineConfigSchema>;
-
-/**
- * Convert named colorLevel into numeric terminal capability level (0..3).
- */
-export function colorLevelToNumber(level: ColorLevel): 0 | 1 | 2 | 3 {
-  switch (level) {
-    case 'none':
-      return 0;
-    case '16':
-      return 1;
-    case '256':
-      return 2;
-    case 'truecolor':
-      return 3;
-  }
-}
-
-/**
- * Convert numeric colorLevel (0..3) into named ColorLevel.
- */
-export function numberToColorLevel(level: number): ColorLevel {
-  if (level <= 0) return 'none';
-  if (level === 1) return '16';
-  if (level === 2) return '256';
-  return 'truecolor';
-}
-
-/**
- * Normalize legacy boolean or string widget `merge` setting into a canonical `MergeMode`.
- */
-export function normalizeMergeMode(merge: WidgetConfig['merge']): MergeMode {
-  if (merge === true || merge === 'merge') {
-    return 'merge';
-  }
-  if (merge === 'merge-no-pad') {
-    return 'merge-no-pad';
-  }
-  return 'off';
-}
