@@ -1008,10 +1008,14 @@ async function runWithTimeout<T>(
   }
 }
 
+function readThreadId(state: unknown): unknown {
+  return isRecord(state) && isRecord(state.thread) ? state.thread.id : undefined;
+}
+
 function createCodexMcpHandlerInternal(
   renderFn: CodexRenderFn,
   options?: CodexMcpHandlerOptions,
-  onGoodTree?: (tree: CodexUiTree) => void,
+  onGoodTree?: (tree: CodexUiTree, threadId: unknown) => void,
 ): (message: unknown, receivedAt?: number) => Promise<JsonRpcResponse | null> {
   const serverName = options?.name ?? DEFAULT_SERVER_NAME;
   const serverVersion = options?.version ?? DEFAULT_SERVER_VERSION;
@@ -1184,8 +1188,7 @@ function createCodexMcpHandlerInternal(
 
       const meta = isRecord(params._meta) ? params._meta : undefined;
       const rawState = meta?.[CODEX_STATE_META_KEY];
-      const threadId =
-        isRecord(rawState) && isRecord(rawState.thread) ? rawState.thread.id : undefined;
+      const threadId = readThreadId(rawState);
       const readSeq = ++latestReadSeq;
 
       const commitGoodTree = (value: CodexUiTree | undefined): CodexUiTree => {
@@ -1195,7 +1198,7 @@ function createCodexMcpHandlerInternal(
           lastGoodTree = nextTree;
           lastGoodThread = threadId;
           lastGoodSeq = readSeq;
-          onGoodTree?.(nextTree);
+          onGoodTree?.(nextTree, threadId);
         }
         return nextTree;
       };
@@ -1236,11 +1239,11 @@ function createCodexMcpHandlerInternal(
             },
             () => {},
           );
-          uiTree = lastGoodTree;
+          uiTree = threadId === lastGoodThread ? lastGoodTree : null;
         }
       } catch {
         // Keep Codex polling alive on transient render errors by returning last-good tree or null.
-        uiTree = lastGoodTree;
+        uiTree = threadId === lastGoodThread ? lastGoodTree : null;
       } finally {
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -1301,9 +1304,11 @@ export function startCodexMcpServer(
   const output = opts?.output ?? process.stdout;
   const maxLineBytes = Math.max(256, opts?.maxLineBytes ?? MAX_JSONRPC_LINE_BYTES);
   let lastGoodReadText = 'null';
-  const handler = createCodexMcpHandlerInternal(renderFn, opts, (tree) => {
+  let cachedThread: unknown;
+  const handler = createCodexMcpHandlerInternal(renderFn, opts, (tree, threadId) => {
     try {
       lastGoodReadText = JSON.stringify(tree);
+      cachedThread = threadId;
     } catch {
       // ignore serialization failure
     }
@@ -1410,6 +1415,10 @@ export function startCodexMcpServer(
       const entry = { parsed, requestId, isNotification, receivedAt: performance.now() };
       if (activeReadRunning) {
         if (pendingRead !== null && !pendingRead.isNotification) {
+          const request = pendingRead.parsed;
+          const params = isRecord(request) && isRecord(request.params) ? request.params : {};
+          const meta = isRecord(params._meta) ? params._meta : {};
+          const thread = readThreadId(meta[CODEX_STATE_META_KEY]);
           writeResponse({
             jsonrpc: '2.0',
             id: pendingRead.requestId,
@@ -1418,7 +1427,7 @@ export function startCodexMcpServer(
                 {
                   uri: CODEX_RESOURCE_URI,
                   mimeType: 'application/json',
-                  text: lastGoodReadText,
+                  text: thread === cachedThread ? lastGoodReadText : 'null',
                 },
               ],
             },

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { applyCodexChromeMargin } from '../adapters/codex.js';
 import { expandHome, getConfigPath } from '../config/defaults.js';
 import type { StatuslineConfig } from '../config/schema.js';
@@ -58,7 +59,7 @@ export function createCodexMcpRenderFn(
     | 'widthTracker'
     | 'now'
   > = {},
-): CodexRenderFn {
+): (rawState: unknown, renderStartMs?: number) => Promise<CodexUiTree> {
   const targetConfigPath = options.configPath
     ? path.resolve(expandHome(options.configPath))
     : getConfigPath();
@@ -104,8 +105,7 @@ export function createCodexMcpRenderFn(
     };
   };
 
-  return async (rawState: unknown) => {
-    const renderStartMs = performance.now();
+  return async (rawState: unknown, renderStartMs = performance.now()) => {
     const now = getNow();
     const speed = speedTracker.record(rawState, now);
     const codexSessionState = sessionTracker.record(rawState, now);
@@ -138,7 +138,10 @@ export function createCodexMcpRenderFn(
             .then(() => widthTracker.resolveWidth(rawState))
             .catch(() => undefined);
           const widthTimeout = new Promise<undefined>((resolve) => {
-            widthTimer = setTimeout(() => resolve(undefined), MAX_WIDTH_PROBE_WAIT_MS);
+            widthTimer = setTimeout(
+              () => resolve(undefined),
+              Math.max(0, MAX_WIDTH_PROBE_WAIT_MS - (performance.now() - renderStartMs)),
+            );
             widthTimer.unref?.();
           });
           rawWidth = await Promise.race([widthPromise, widthTimeout]);
@@ -186,10 +189,112 @@ export function createCodexMcpRenderFn(
   };
 }
 
+// Timers cannot preempt synchronous filesystem calls or CPU work on the same
+// event loop. Keep the JSON-RPC reader and its deadline on the main thread.
+const WORKER_KIND = 'xstatusline-codex-render';
+const WORKER_STALL_MS = 10_000;
+
+if (!isMainThread && parentPort && workerData?.kind === WORKER_KIND) {
+  const port = parentPort;
+  const render = createCodexMcpRenderFn(workerData.options);
+  port.postMessage('ready');
+  port.on('message', async ({ state, started }: { state: unknown; started: number }) => {
+    try {
+      port.postMessage({ tree: await render(state, started) });
+    } catch {
+      port.postMessage({ failed: true });
+    }
+  });
+}
+
+function createIsolatedRenderer(options: McpCommandOptions) {
+  let worker: Worker | undefined;
+  let pending:
+    | {
+        resolve: (tree: CodexUiTree) => void;
+        reject: (error: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    | undefined;
+
+  const finish = (reply: { tree?: CodexUiTree; failed?: boolean }) => {
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    if (reply.failed) pending.reject(new Error('Codex render failed'));
+    else pending.resolve(reply.tree ?? null);
+    pending = undefined;
+  };
+
+  const stop = () => {
+    const old = worker;
+    worker = undefined;
+    finish({ failed: true });
+    void old?.terminate();
+  };
+
+  const start = () => {
+    // Reuse the dynamically imported MCP module, including its hashed tsup filename.
+    const instance = new Worker(new URL(import.meta.url), {
+      workerData: { kind: WORKER_KIND, options },
+    });
+    worker = instance;
+    instance.on('message', (reply) => {
+      if (instance === worker && reply !== 'ready') finish(reply);
+    });
+    instance.on('error', () => {
+      if (instance === worker) stop();
+    });
+    instance.on('exit', () => {
+      if (instance === worker) {
+        worker = undefined;
+        finish({ failed: true });
+      }
+    });
+    return instance;
+  };
+
+  const render: CodexRenderFn = (state) => {
+    // A timed-out render may still publish its result. Do not enqueue more
+    // work or commit a stale frame as a newer successful read.
+    if (pending) throw new Error('Codex renderer busy');
+    const started = performance.now();
+    const active = worker ?? start();
+    return new Promise<CodexUiTree>((resolve, reject) => {
+      pending = { resolve, reject, timer: setTimeout(stop, WORKER_STALL_MS) };
+      try {
+        active.postMessage({ state, started });
+      } catch {
+        stop();
+      }
+    });
+  };
+  // Load the renderer during initialization, before the first read budget starts.
+  // A stalled worker must never hold the MCP handshake indefinitely.
+  const initial = start();
+  const ready = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 400);
+    initial.once('message', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  return { render, stop, ready };
+}
+
 /**
  * Start the stdio MCP statusline provider server (currently Codex CLI 0.173+).
  */
 export async function runMcpCommand(options: McpCommandOptions = {}): Promise<void> {
+  // Embedded callers can supply streams, clocks and probes that cannot be cloned.
+  const isolated =
+    isMainThread &&
+    import.meta.url.endsWith('.js') &&
+    !options.input &&
+    !options.output &&
+    !options.now &&
+    !options.widthTracker
+      ? createIsolatedRenderer(options)
+      : undefined;
   if (!options.skipEnrichers) {
     try {
       const loaded = loadConfigSafe({ configPath: options.configPath });
@@ -201,10 +306,15 @@ export async function runMcpCommand(options: McpCommandOptions = {}): Promise<vo
       // Never block Codex MCP startup on background update scheduling
     }
   }
-  const renderFn = createCodexMcpRenderFn(options);
+  if (isolated) await isolated.ready;
+  const renderFn = isolated?.render ?? createCodexMcpRenderFn(options);
   const server = startCodexMcpServer(renderFn, {
     input: options.input,
     output: options.output,
   });
-  await server.closed;
+  try {
+    await server.closed;
+  } finally {
+    isolated?.stop();
+  }
 }

@@ -3,6 +3,7 @@ import type { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -181,6 +182,74 @@ describe('Codex MCP Server robustness (src/mcp/codex-server.ts)', () => {
     expect(responses[0]?.id).toBe('req-42');
     expect(responses[0]?.error?.code).toBe(-32601);
   });
+
+  it('answers reads while synchronous config I/O stalls and recovers after the stall', async () => {
+    const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsl-worker-'));
+    const config = path.join(dir, 'settings.json');
+    const gate = path.join(dir, 'block');
+    const hook = path.join(dir, 'stall.cjs');
+    fs.writeFileSync(config, JSON.stringify(createDefaultConfig()));
+    fs.writeFileSync(
+      hook,
+      `
+      const fs = require('node:fs');
+      const stat = fs.statSync;
+      fs.statSync = function(file, ...args) {
+        if (file === ${JSON.stringify(config)} && fs.existsSync(${JSON.stringify(gate)})) {
+          fs.writeFileSync(${JSON.stringify(gate + '.started')}, '');
+          const end = Date.now() + 5000;
+          while (Date.now() < end && fs.existsSync(${JSON.stringify(gate)}))
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        return stat.call(this, file, ...args);
+      };
+    `,
+    );
+    const child = spawn(process.execPath, [
+      '--require',
+      hook,
+      cli,
+      'mcp',
+      '--harness',
+      'codex',
+      '--config',
+      config,
+      '--no-enrich',
+    ]);
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const read = async (id: number, thread = 'A') => {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'resources/read',
+          params: {
+            uri: CODEX_RESOURCE_URI,
+            _meta: { [CODEX_STATE_META_KEY]: { thread: { id: thread, model: { id: 'gpt-5' } } } },
+          },
+        }) + '\n',
+      );
+      const response = JSON.parse((await lines.next()).value);
+      expect(response.id).toBe(id);
+      return response.result.contents[0].text;
+    };
+    try {
+      const first = await read(1);
+      expect(first).not.toBe('null');
+      fs.writeFileSync(gate, '');
+      const start = performance.now();
+      expect(await read(2)).toBe(first);
+      expect(fs.existsSync(gate + '.started')).toBe(true);
+      expect(await read(3, 'B')).toBe('null');
+      expect(performance.now() - start).toBeLessThan(1000);
+      fs.unlinkSync(gate);
+      await vi.waitFor(async () => expect(await read(4, 'B')).not.toBe('null'), { timeout: 3000 });
+    } finally {
+      child.kill();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 12000);
 
   it('serves a warm frame promptly, then publishes the late refresh', async () => {
     vi.useFakeTimers();
