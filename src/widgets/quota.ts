@@ -1,11 +1,6 @@
 import type { NumberFormatKind, WidgetConfig } from '../config/schema.js';
 import type { QuotaBucket, WidgetContext, WidgetDefinition } from '../core/types.js';
-import {
-  FIVE_HOUR_MIN_ELAPSED_MS,
-  WEEKLY_MIN_ELAPSED_MS,
-  computeWeeklyLimitEtaMs,
-  type FiveHourForecastResult,
-} from '../enrichers/usage-history.js';
+import type { FiveHourForecastResult } from '../enrichers/usage-history.js';
 import { resolveCostCurrency } from './currency.js';
 import {
   buildWidgetSegment,
@@ -21,7 +16,83 @@ import { formatMetricNumber } from './number-format.js';
 
 const FIVE_HOURS_SECONDS = 18_000;
 const SEVEN_DAYS_SECONDS = 604_800;
+const SEVEN_DAY_WINDOW_MS = SEVEN_DAYS_SECONDS * 1_000;
+const FIVE_HOUR_MIN_ELAPSED_MS = 10 * 60_000;
+const WEEKLY_MIN_ELAPSED_MS = 24 * 3_600_000;
 const EMPTY_QUOTA_PRIORITY = 25;
+
+function resolveForecastTimestampMs(value: number | string | undefined): number | undefined {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) {
+      return undefined;
+    }
+    return value < 1_000_000_000_000 ? Math.round(value * 1_000) : Math.round(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric) || numeric <= 0) {
+        return undefined;
+      }
+      return numeric < 1_000_000_000_000 ? Math.round(numeric * 1_000) : Math.round(numeric);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : undefined;
+  }
+  return undefined;
+}
+
+function computeWeeklyLimitEtaMs(
+  bucket: QuotaBucket | undefined,
+  now: number = Date.now(),
+): number | undefined {
+  if (
+    !bucket ||
+    !Number.isFinite(bucket.usedPercent) ||
+    bucket.usedPercent <= 0 ||
+    bucket.usedPercent >= 100 ||
+    !Number.isFinite(now)
+  ) {
+    return undefined;
+  }
+
+  const resetsAtMs = resolveForecastTimestampMs(bucket.resetsAt);
+  if (resetsAtMs === undefined) {
+    return undefined;
+  }
+
+  const windowMs =
+    bucket.windowSeconds !== undefined &&
+    Number.isFinite(bucket.windowSeconds) &&
+    bucket.windowSeconds > 0
+      ? bucket.windowSeconds * 1_000
+      : SEVEN_DAY_WINDOW_MS;
+  const remainingMs = resetsAtMs - now;
+  if (remainingMs <= 0) {
+    return undefined;
+  }
+
+  const elapsedMs = windowMs - remainingMs;
+  if (elapsedMs < WEEKLY_MIN_ELAPSED_MS) {
+    return undefined;
+  }
+
+  const ratePctPerMs = bucket.usedPercent / elapsedMs;
+  if (ratePctPerMs <= 0) {
+    return undefined;
+  }
+
+  const etaMs = (100 - bucket.usedPercent) / ratePctPerMs;
+  if (!Number.isFinite(etaMs) || etaMs <= 0 || etaMs >= remainingMs) {
+    return undefined;
+  }
+
+  return Math.round(etaMs);
+}
 
 /**
  * Render a muted, dimmed empty placeholder segment for quota widgets when telemetry

@@ -490,4 +490,17 @@ export interface RenderPipelineOptions {
    * degraded output and sets `hasAbandonedChildren = true` so the CLI can exit immediately.
    */
   renderSoftTimeoutMs?: number;
+  /**
+   * Optional global hard wall-clock budget (ms) for one-shot CLI renders.
+   * `0` disables the hard budget. When omitted and `processElapsedMs` is provided,
+   * falls back to `XSTATUSLINE_HARD_TIMEOUT_MS` (default `3500` ms).
+   */
+  renderHardTimeoutMs?: number;
+  /**
+   * Elapsed wall-clock time (ms) already consumed by the CLI process before entering
+   * `runPipeline` (e.g. `Math.round(process.uptime() * 1000)` passed from the CLI entry).
+   * Never sampled inside `runPipeline()` so long-lived Vitest workers and MCP servers
+   * are unaffected.
+   */
+  processElapsedMs?: number;
 }

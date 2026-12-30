@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Box, Text } from 'ink';
 import type { StatuslineConfig } from '../../config/schema.js';
-import { renderPreviewForHarness } from '../../core/pipeline.js';
+import { renderPreviewForHarness } from '../../core/preview-pipeline.js';
 import { PRIMARY_HARNESS_IDS, type PrimaryHarnessId } from '../../core/types.js';
 import { APP_VERSION } from '../../core/version.js';
 import { displayWidth, padRight, stripOsc8Codes, truncateAnsi } from '../../render/width.js';

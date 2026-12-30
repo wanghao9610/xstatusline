@@ -5,7 +5,7 @@ import {
   type StatuslineConfig,
 } from '../config/schema.js';
 import { loadConfigSafe } from '../config/store.js';
-import { renderPreviewForHarness } from '../core/pipeline.js';
+import { renderPreviewForHarness } from '../core/preview-pipeline.js';
 import { PRIMARY_HARNESS_IDS, type PrimaryHarnessId } from '../core/types.js';
 import { colorizeAnsi } from '../render/ansi.js';
 import { getTheme, type ThemeId } from '../render/themes.js';

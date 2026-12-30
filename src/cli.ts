@@ -96,7 +96,7 @@ function formatMainHelp(): string {
   ].join('\n');
 }
 
-async function handleRender(argv: string[], onForceExitNeeded?: () => void): Promise<number> {
+async function handleRender(argv: string[], runtime?: RunCliRuntimeOptions): Promise<number> {
   let harness: HarnessId | undefined;
   let format: 'ansi' | 'plain' | 'json' = 'ansi';
   let width: number | undefined;
@@ -225,9 +225,10 @@ async function handleRender(argv: string[], onForceExitNeeded?: () => void): Pro
     colorLevel,
     configPath,
     skipEnrichers,
-    onForceExitNeeded,
+    onForceExitNeeded: runtime?.onForceExitNeeded,
+    getProcessElapsedMs: runtime?.getProcessElapsedMs,
   });
-  onForceExitNeeded?.();
+  runtime?.onForceExitNeeded?.();
   return code;
 }
 
@@ -792,6 +793,8 @@ function looksLikeRenderFlags(argv: string[]): boolean {
 
 export interface RunCliRuntimeOptions {
   onForceExitNeeded?: () => void;
+  /** Process uptime getter (ms), wired only during direct CLI execution (never in Vitest/MCP). */
+  getProcessElapsedMs?: () => number;
 }
 
 export async function runCli(argv: string[], runtime?: RunCliRuntimeOptions): Promise<number> {
@@ -845,7 +848,7 @@ export async function runCli(argv: string[], runtime?: RunCliRuntimeOptions): Pr
 
     switch (cmd) {
       case 'render':
-        return handleRender(subArgv, runtime?.onForceExitNeeded);
+        return handleRender(subArgv, runtime);
       case 'hook':
         return handleHook(subArgv);
       case 'tui':
@@ -888,7 +891,7 @@ export async function runCli(argv: string[], runtime?: RunCliRuntimeOptions): Pr
   // No subcommand given:
   // 1) Explicit render flags or non-TTY piped stdin -> hot-path render
   if (looksLikeRenderFlags(argv) || !process.stdin.isTTY) {
-    return handleRender(argv, runtime?.onForceExitNeeded);
+    return handleRender(argv, runtime);
   }
 
   // 2) Interactive TTY with no subcommand -> lazy-load Ink TUI
@@ -973,6 +976,7 @@ if (isDirectExecution()) {
     onForceExitNeeded: () => {
       forceExitNeeded = true;
     },
+    getProcessElapsedMs: () => Math.round(process.uptime() * 1000),
   })
     .then((code) => {
       if (forceExitNeeded) {

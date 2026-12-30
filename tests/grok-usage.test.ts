@@ -7,7 +7,8 @@ import { getMockStatusContext } from '../src/adapters/fixtures.js';
 import { parseGrokPayload } from '../src/adapters/grok.js';
 import { createDefaultConfig } from '../src/config/defaults.js';
 import { resolveConfigForHarness } from '../src/config/store.js';
-import { renderPreviewForHarness, runPipeline } from '../src/core/pipeline.js';
+import { runPipeline } from '../src/core/pipeline.js';
+import { renderPreviewForHarness } from '../src/core/preview-pipeline.js';
 import type { WidgetContext } from '../src/core/types.js';
 import {
   GROK_ERROR_RETRY_BACKOFF_S,

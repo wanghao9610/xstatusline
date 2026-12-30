@@ -1,66 +1,14 @@
-import {
-  colorLevelToNumber,
-  type ColorLevel,
-  type StatuslineConfig,
-  type WidgetType,
-} from '../config/schema.js';
+import type { StatuslineConfig, WidgetType } from '../config/schema.js';
 import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
-import { getMockStatusContext } from '../adapters/fixtures.js';
-import { parsePayload } from '../adapters/registry.js';
 import { getContextWindowMeta } from '../adapters/shared.js';
-import {
-  applyAgyOrchestratorEffort,
-  isAgyOrchestratorModel,
-  readAgyOrchestratorSettingsAsync,
-  resolveSettingsRoleEfforts,
-  type ResolvedSettingsRoleEfforts,
-} from '../enrichers/agy-orchestrator.js';
-import { trackApiSpeed } from '../enrichers/api-speed.js';
+import type * as AgyOrchestratorModule from '../enrichers/agy-orchestrator.js';
+import type * as ClaudeSettingsModule from '../enrichers/claude-settings.js';
+import type * as CodexSubagentsModule from '../enrichers/codex-subagents.js';
+import type * as GrokUsageModule from '../enrichers/grok-usage.js';
+import type * as TranscriptModule from '../enrichers/transcript.js';
 import { getDefaultCacheDir } from '../enrichers/cache.js';
-import { enrichClaudeSkills } from '../enrichers/claude-hooks.js';
-import {
-  enrichClaudeSessionRegistryName,
-  enrichClaudeSettings,
-  readClaudeLocalGlobalConfig,
-} from '../enrichers/claude-settings.js';
-import {
-  enrichCodexRolloutCompactions,
-  enrichCodexSubagentTokens,
-} from '../enrichers/codex-subagents.js';
-import { readCodexSpeed } from '../enrichers/codex-speed.js';
-import { detectHarnessFromPayload } from './detect.js';
-import {
-  detectVcsLocationAsync,
-  enrichGit,
-  readLocalCachedGitStatus,
-  resolveGitMode,
-  resolveWorkspaceCwdAsync,
-} from '../enrichers/git.js';
-import {
-  enrichGrokSessionClock,
-  enrichGrokSpeed,
-  enrichGrokTurnCount,
-  enrichGrokUsage,
-} from '../enrichers/grok-usage.js';
-import { enrichJj } from '../enrichers/jj.js';
-import { enrichProjectCostAsync } from '../enrichers/project-cost.js';
-import { enrichReview } from '../enrichers/review.js';
-import { enrichStartupCache } from '../enrichers/startup-cache.js';
-import {
-  enrichAgySessionClock,
-  enrichAgySessionName,
-  enrichTranscript,
-} from '../enrichers/transcript.js';
-import {
-  getUsageHistoryProfileHash,
-  recordAndForecastFiveHourBlock,
-} from '../enrichers/usage-history.js';
 import { prependConfigWarningSegment, renderAnsi } from '../render/ansi.js';
-import {
-  renderCodexTreePreviewAnsi,
-  renderCodexUiTree,
-  type CodexUiTree,
-} from '../render/codex-ui.js';
+import type { CodexUiTree } from '../render/codex-ui.js';
 import type { RenderedLine } from '../render/ir.js';
 import { renderPlain } from '../render/plain.js';
 import { getIconSet, getTheme } from '../render/themes.js';
@@ -71,12 +19,21 @@ import type {
   GitExecutionMode,
   GitProbeRequirements,
   GitUntrackedMode,
+  HarnessAdapter,
+  HarnessId,
   NormalizedStatusContext,
-  PrimaryHarnessId,
   RenderPipelineOptions,
   ResolvedStatuslineConfig,
   WidgetContext,
 } from './types.js';
+
+export const DEFAULT_RENDER_HARD_TIMEOUT_MS = 3500;
+export const RENDER_HARD_TIMEOUT_ENV_VAR = 'XSTATUSLINE_HARD_TIMEOUT_MS';
+export const HARD_BUDGET_SKIP_THRESHOLD_MS = 50;
+export const HARD_BUDGET_RENDER_HEADROOM_MS = 150;
+export const HARD_BUDGET_UPDATE_MIN_REMAINING_MS = 500;
+
+const AGY_ORCHESTRATOR_NAME_RE = /\borchestrator\b/i;
 
 const CLAUDE_SETTINGS_WIDGET_TYPES: readonly WidgetType[] = [
   'sandbox',
@@ -98,25 +55,165 @@ export interface PipelineResult {
   hasAbandonedChildren?: boolean;
 }
 
-export interface PreviewRenderOptions {
-  config?: StatuslineConfig;
-  terminalWidth?: number;
-  /** Optional color capability override (e.g. `'none'` under `NO_COLOR`); defaults to truecolor (`3`). */
-  colorLevel?: ColorLevel;
-  now?: number;
-  /**
-   * Allow executing `custom-command` shell widgets during preview.
-   * Defaults to `false` so live TUI editing and previewing shared configs never spawn shells.
-   */
-  allowCustomCommands?: boolean;
+export interface RenderBudgetInput {
+  renderSoftTimeoutMs?: number;
+  gitSoftTimeoutMs?: number;
+  defaultSoftTimeoutMs?: number;
+  renderHardTimeoutMs?: number;
+  processElapsedMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
-export interface PreviewRenderResult {
-  ansi: string;
-  codexTree?: CodexUiTree;
-  plain: string;
-  lines: RenderedLine[];
-  status: NormalizedStatusContext;
+export interface ComputedRenderBudget {
+  /** Effective hard wall-clock budget (ms), or `undefined` when disabled / not active. */
+  hardTimeoutMs?: number;
+  /** Remaining hard budget (ms) at computation time (`hardTimeoutMs - processElapsedMs`). */
+  remainingHardMs?: number;
+  /** True when `remainingHardMs <= 50` so enrichers, tmux probes, and disk writes must be skipped. */
+  hardBudgetExhausted: boolean;
+  /** Effective overall soft timeout budget (ms) after applying hard-budget headroom clamping. */
+  renderSoftTimeoutMs?: number;
+  /** Effective git soft timeout budget (ms) after applying hard-budget headroom clamping. */
+  gitSoftTimeoutMs?: number;
+}
+
+/**
+ * Parse the global hard wall-clock budget (ms) for one-shot CLI renders.
+ *
+ * Precedence:
+ * 1. Explicit `explicitMs`: `0` disables (`undefined`), positive finite number wins.
+ * 2. `XSTATUSLINE_HARD_TIMEOUT_MS` env var: `'0'` disables (`undefined`), positive integer
+ *    string wins, invalid/non-integer values fall back to `DEFAULT_RENDER_HARD_TIMEOUT_MS` (3500).
+ * 3. Default `DEFAULT_RENDER_HARD_TIMEOUT_MS` (3500).
+ */
+export function resolveRenderHardTimeoutMs(
+  explicitMs?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined {
+  if (explicitMs !== undefined) {
+    if (explicitMs === 0) {
+      return undefined;
+    }
+    if (typeof explicitMs === 'number' && Number.isFinite(explicitMs) && explicitMs > 0) {
+      return Math.floor(explicitMs);
+    }
+  }
+
+  const raw = env[RENDER_HARD_TIMEOUT_ENV_VAR];
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (parsed === 0) {
+          return undefined;
+        }
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          return parsed;
+        }
+      }
+      return DEFAULT_RENDER_HARD_TIMEOUT_MS;
+    }
+  }
+
+  return DEFAULT_RENDER_HARD_TIMEOUT_MS;
+}
+
+function normalizePositiveBudget(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.max(1, Math.floor(value))
+    : undefined;
+}
+
+/**
+ * Compute effective soft/hard timeout budgets from caller options, optional process uptime
+ * (`processElapsedMs`, passed ONLY from CLI entry or tests — never read from `process.uptime()`
+ * directly), and `XSTATUSLINE_HARD_TIMEOUT_MS`.
+ */
+export function computeRenderBudget(input: RenderBudgetInput = {}): ComputedRenderBudget {
+  const effectiveEnv = input.env ?? process.env;
+  const requestedSoftMs =
+    normalizePositiveBudget(input.renderSoftTimeoutMs) ??
+    normalizePositiveBudget(input.gitSoftTimeoutMs) ??
+    normalizePositiveBudget(input.defaultSoftTimeoutMs);
+  const requestedGitSoftMs =
+    normalizePositiveBudget(input.gitSoftTimeoutMs) ??
+    normalizePositiveBudget(input.renderSoftTimeoutMs) ??
+    normalizePositiveBudget(input.defaultSoftTimeoutMs);
+
+  const hasProcessElapsed =
+    typeof input.processElapsedMs === 'number' && Number.isFinite(input.processElapsedMs);
+  const hasExplicitHard = input.renderHardTimeoutMs !== undefined;
+  const envRaw = effectiveEnv[RENDER_HARD_TIMEOUT_ENV_VAR];
+  const hasEnvHard = typeof envRaw === 'string' && envRaw.trim().length > 0;
+
+  if (!hasProcessElapsed && !hasExplicitHard && !hasEnvHard) {
+    return {
+      hardBudgetExhausted: false,
+      ...(requestedSoftMs !== undefined ? { renderSoftTimeoutMs: requestedSoftMs } : {}),
+      ...(requestedGitSoftMs !== undefined ? { gitSoftTimeoutMs: requestedGitSoftMs } : {}),
+    };
+  }
+
+  const hardTimeoutMs = resolveRenderHardTimeoutMs(input.renderHardTimeoutMs, effectiveEnv);
+  if (hardTimeoutMs === undefined) {
+    return {
+      hardBudgetExhausted: false,
+      ...(requestedSoftMs !== undefined ? { renderSoftTimeoutMs: requestedSoftMs } : {}),
+      ...(requestedGitSoftMs !== undefined ? { gitSoftTimeoutMs: requestedGitSoftMs } : {}),
+    };
+  }
+
+  const elapsedMs = hasProcessElapsed ? Math.max(0, input.processElapsedMs!) : 0;
+  const remainingHardMs = hardTimeoutMs - elapsedMs;
+  if (remainingHardMs <= HARD_BUDGET_SKIP_THRESHOLD_MS) {
+    return {
+      hardTimeoutMs,
+      remainingHardMs,
+      hardBudgetExhausted: true,
+    };
+  }
+
+  const maxSoftMs = Math.max(1, Math.floor(remainingHardMs - HARD_BUDGET_RENDER_HEADROOM_MS));
+  const clampedSoftMs =
+    requestedSoftMs !== undefined ? Math.min(requestedSoftMs, maxSoftMs) : maxSoftMs;
+  const clampedGitSoftMs =
+    requestedGitSoftMs !== undefined ? Math.min(requestedGitSoftMs, maxSoftMs) : undefined;
+
+  return {
+    hardTimeoutMs,
+    remainingHardMs,
+    hardBudgetExhausted: false,
+    renderSoftTimeoutMs: clampedSoftMs,
+    ...(clampedGitSoftMs !== undefined ? { gitSoftTimeoutMs: clampedGitSoftMs } : {}),
+  };
+}
+
+function isAgyOrchestratorModel(
+  modelId: string | undefined,
+  displayName: string | undefined,
+): boolean {
+  return Boolean(
+    (modelId && AGY_ORCHESTRATOR_NAME_RE.test(modelId)) ||
+    (displayName && AGY_ORCHESTRATOR_NAME_RE.test(displayName)),
+  );
+}
+
+async function loadAdapterById(id: HarnessId): Promise<HarnessAdapter> {
+  switch (id) {
+    case 'agy':
+      return (await import('../adapters/agy.js')).agyAdapter;
+    case 'claude':
+      return (await import('../adapters/claude.js')).claudeAdapter;
+    case 'grok':
+      return (await import('../adapters/grok.js')).grokAdapter;
+    case 'codex':
+      return (await import('../adapters/codex.js')).codexAdapter;
+    case 'pi':
+      return (await import('../adapters/pi.js')).piAdapter;
+    default:
+      return (await import('../adapters/generic.js')).genericAdapter;
+  }
 }
 
 function collectActiveWidgetTypes(config: ResolvedStatuslineConfig): Set<WidgetType> {
@@ -331,7 +428,7 @@ async function enrichVcs(
     onVcsTimeout?: () => void;
   },
 ): Promise<NormalizedStatusContext> {
-  if (resolveGitMode(options.env) === 'off') {
+  if ((options.env ?? process.env).XSTATUSLINE_GIT_MODE?.trim().toLowerCase() === 'off') {
     return status;
   }
 
@@ -339,6 +436,18 @@ async function enrichVcs(
     options.softDeadlineMs !== undefined
       ? Math.max(floor, Math.floor(options.softDeadlineMs - performance.now()))
       : undefined;
+
+  const gitModRace = await raceWithDeadline(
+    import('../enrichers/git.js'),
+    options.softDeadlineMs,
+    null,
+    options.onVcsTimeout,
+  );
+  if (gitModRace.timedOut || !gitModRace.value) {
+    return status;
+  }
+  const { detectVcsLocationAsync, enrichGit, readLocalCachedGitStatus, resolveWorkspaceCwdAsync } =
+    gitModRace.value;
 
   const discoveryRace = await raceWithDeadline(
     (async () => {
@@ -371,15 +480,24 @@ async function enrichVcs(
   }
 
   if (status.vcs?.type === 'jj') {
-    const jjEnriched = await enrichJj(status, {
-      ...(options.now !== undefined ? { now: options.now } : {}),
-      cacheDir: options.cacheDir,
-      cacheTtlSeconds: options.cacheTtlSeconds,
-      ...(options.env ? { env: options.env } : {}),
-      resolvedCwd: cwd,
-      ...(options.softDeadlineMs !== undefined ? { softTimeoutMs: remainingMs(0) } : {}),
-      ...(options.onVcsTimeout ? { onSoftTimeout: options.onVcsTimeout } : {}),
-    });
+    const jjModRace = await raceWithDeadline(
+      import('../enrichers/jj.js'),
+      options.softDeadlineMs,
+      null,
+      options.onVcsTimeout,
+    );
+    const jjEnriched =
+      !jjModRace.timedOut && jjModRace.value
+        ? await jjModRace.value.enrichJj(status, {
+            ...(options.now !== undefined ? { now: options.now } : {}),
+            cacheDir: options.cacheDir,
+            cacheTtlSeconds: options.cacheTtlSeconds,
+            ...(options.env ? { env: options.env } : {}),
+            resolvedCwd: cwd,
+            ...(options.softDeadlineMs !== undefined ? { softTimeoutMs: remainingMs(0) } : {}),
+            ...(options.onVcsTimeout ? { onSoftTimeout: options.onVcsTimeout } : {}),
+          })
+        : status;
     if (jjEnriched.vcs?.type === 'jj') {
       return jjEnriched;
     }
@@ -406,16 +524,25 @@ async function enrichVcs(
   }
 
   if (detected?.type === 'jj') {
-    const jjEnriched = await enrichJj(status, {
-      ...(options.now !== undefined ? { now: options.now } : {}),
-      cacheDir: options.cacheDir,
-      cacheTtlSeconds: options.cacheTtlSeconds,
-      ...(options.env ? { env: options.env } : {}),
-      resolvedCwd: cwd,
-      detectedRoot: detected.jjRoot,
-      ...(options.softDeadlineMs !== undefined ? { softTimeoutMs: remainingMs(0) } : {}),
-      ...(options.onVcsTimeout ? { onSoftTimeout: options.onVcsTimeout } : {}),
-    });
+    const jjModRace = await raceWithDeadline(
+      import('../enrichers/jj.js'),
+      options.softDeadlineMs,
+      null,
+      options.onVcsTimeout,
+    );
+    const jjEnriched =
+      !jjModRace.timedOut && jjModRace.value
+        ? await jjModRace.value.enrichJj(status, {
+            ...(options.now !== undefined ? { now: options.now } : {}),
+            cacheDir: options.cacheDir,
+            cacheTtlSeconds: options.cacheTtlSeconds,
+            ...(options.env ? { env: options.env } : {}),
+            resolvedCwd: cwd,
+            detectedRoot: detected.jjRoot,
+            ...(options.softDeadlineMs !== undefined ? { softTimeoutMs: remainingMs(0) } : {}),
+            ...(options.onVcsTimeout ? { onSoftTimeout: options.onVcsTimeout } : {}),
+          })
+        : status;
     if (jjEnriched.vcs?.type === 'jj') {
       return jjEnriched;
     }
@@ -442,7 +569,7 @@ async function enrichVcs(
   });
 }
 
-async function renderFromContext(
+export async function renderFromContext(
   status: NormalizedStatusContext,
   resolvedConfig: ResolvedStatuslineConfig,
   now: number,
@@ -472,10 +599,11 @@ async function renderFromContext(
     renderOpts ? prependConfigWarningSegment(lines, configWarnings) : lines,
     resolvedConfig,
   );
-  const codexTree =
-    status.harness.id === 'codex'
-      ? renderCodexUiTree(lines, resolvedConfig, status, renderOpts)
-      : undefined;
+  let codexTree: CodexUiTree | undefined;
+  if (status.harness.id === 'codex') {
+    const { renderCodexUiTree } = await import('../render/codex-ui.js');
+    codexTree = renderCodexUiTree(lines, resolvedConfig, status, renderOpts);
+  }
 
   const durationMs = Math.round((performance.now() - startMs) * 100) / 100;
 
@@ -505,6 +633,29 @@ export async function runPipeline(
 ): Promise<PipelineResult> {
   const startMs = performance.now();
   const now = options?.now ?? Date.now();
+  const effectiveEnv = options?.env ?? process.env;
+
+  const budget = computeRenderBudget({
+    renderSoftTimeoutMs: options?.renderSoftTimeoutMs,
+    gitSoftTimeoutMs: options?.gitSoftTimeoutMs,
+    renderHardTimeoutMs: options?.renderHardTimeoutMs,
+    processElapsedMs: options?.processElapsedMs,
+    env: effectiveEnv,
+  });
+
+  const softDeadlineMs =
+    budget.renderSoftTimeoutMs !== undefined ? startMs + budget.renderSoftTimeoutMs : undefined;
+  const hardDeadlineMs =
+    budget.remainingHardMs !== undefined && !budget.hardBudgetExhausted
+      ? startMs + Math.max(0, budget.remainingHardMs - HARD_BUDGET_SKIP_THRESHOLD_MS)
+      : undefined;
+  const isHardDeadlineExceeded = (): boolean =>
+    budget.hardBudgetExhausted ||
+    (hardDeadlineMs !== undefined && performance.now() >= hardDeadlineMs);
+
+  let hasAbandonedChildren = budget.hardBudgetExhausted;
+  const effectiveSkipEnrichers = Boolean(options?.skipEnrichers) || budget.hardBudgetExhausted;
+
   let rawConfig: StatuslineConfig;
   let loadedWarnings: string[] | undefined;
   if (options?.config) {
@@ -531,14 +682,6 @@ export async function runPipeline(
     explicitCacheDir ??
     (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
 
-  const rawSoftBudget = options?.renderSoftTimeoutMs ?? options?.gitSoftTimeoutMs;
-  const softBudgetMs =
-    typeof rawSoftBudget === 'number' && Number.isFinite(rawSoftBudget) && rawSoftBudget > 0
-      ? Math.max(1, Math.floor(rawSoftBudget))
-      : undefined;
-  const softDeadlineMs = softBudgetMs !== undefined ? startMs + softBudgetMs : undefined;
-  let hasAbandonedChildren = false;
-
   let parsedRawPayload: unknown = rawPayload;
   if (typeof rawPayload === 'string') {
     const trimmed = rawPayload.trim();
@@ -552,12 +695,16 @@ export async function runPipeline(
       }
     }
   }
-  const detectedHarness = options?.harness ?? detectHarnessFromPayload(parsedRawPayload);
+
+  const detectedHarness: HarnessId =
+    options?.harness ?? (await import('./detect.js')).detectHarnessFromPayload(parsedRawPayload);
   const preResolvedConfig = resolveConfigForHarness(rawConfig, detectedHarness);
 
   let preProbedTmuxWidth: number | null | undefined;
-  if (detectedHarness === 'agy' && options?.terminalWidth === undefined) {
-    const effectiveEnv = options?.env ?? process.env;
+  if (budget.hardBudgetExhausted || isHardDeadlineExceeded()) {
+    // Hard budget already exhausted: suppress both async and sync tmux probing.
+    preProbedTmuxWidth = null;
+  } else if (detectedHarness === 'agy' && options?.terminalWidth === undefined) {
     const inTmux = Boolean(effectiveEnv.TMUX?.trim() && effectiveEnv.TMUX_PANE?.trim());
     if (inTmux) {
       const rawObj =
@@ -597,8 +744,8 @@ export async function runPipeline(
     }
   }
 
-  let status = parsePayload(parsedRawPayload, {
-    harness: options?.harness,
+  const adapter = await loadAdapterById(detectedHarness);
+  let status = adapter.parse(parsedRawPayload, {
     terminalWidth: options?.terminalWidth,
     colorLevel: options?.colorLevel,
     ...(options?.env ? { env: options.env } : {}),
@@ -656,13 +803,8 @@ export async function runPipeline(
       : resolveConfigForHarness(rawConfig, status.harness.id);
   const activeWidgets = collectActiveWidgetTypes(resolvedConfig);
 
-  if (!options?.skipEnrichers) {
-    const gitSoftBudgetMs =
-      typeof options?.gitSoftTimeoutMs === 'number' &&
-      Number.isFinite(options.gitSoftTimeoutMs) &&
-      options.gitSoftTimeoutMs > 0
-        ? Math.max(1, Math.floor(options.gitSoftTimeoutMs))
-        : undefined;
+  if (!effectiveSkipEnrichers && !isHardDeadlineExceeded()) {
+    const gitSoftBudgetMs = budget.gitSoftTimeoutMs;
     const vcsSoftDeadlineMs =
       gitSoftBudgetMs !== undefined
         ? softDeadlineMs !== undefined
@@ -725,119 +867,292 @@ export async function runPipeline(
             ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
           }
         : undefined;
+
+    let transcriptModPromise: Promise<typeof TranscriptModule> | undefined;
+    const loadTranscript = () => (transcriptModPromise ??= import('../enrichers/transcript.js'));
+
+    let claudeSettingsModPromise: Promise<typeof ClaudeSettingsModule> | undefined;
+    const loadClaudeSettings = () =>
+      (claudeSettingsModPromise ??= import('../enrichers/claude-settings.js'));
+
+    let grokUsageModPromise: Promise<typeof GrokUsageModule> | undefined;
+    const loadGrokUsage = () => (grokUsageModPromise ??= import('../enrichers/grok-usage.js'));
+
+    let codexSubagentsModPromise: Promise<typeof CodexSubagentsModule> | undefined;
+    const loadCodexSubagents = () =>
+      (codexSubagentsModPromise ??= import('../enrichers/codex-subagents.js'));
+
     // Resolve local Claude `.claude.json` once before `enrichStartupCache` so startup-cache
     // lookups and writes use the email-scoped key and `enrichClaudeSettings` never re-reads
     // `.claude.json` (`enrichClaudeSettings` still runs after `enrichTranscript` and
     // `enrichStartupCache` so `contextWindow.usablePercent` uses hydrated totals/maxTokens).
     let legacyAutoCompactEnabled: boolean | null | undefined;
-    if (needClaudeSettings && !status.harness.accountEmail) {
-      const localGlobal = readClaudeLocalGlobalConfig(claudeSettingsOpts);
-      legacyAutoCompactEnabled = localGlobal.autoCompactEnabled ?? null;
-      if (localGlobal.accountEmail) {
-        status = {
-          ...status,
-          harness: { ...status.harness, accountEmail: localGlobal.accountEmail },
-        };
+    if (needClaudeSettings && !status.harness.accountEmail && !isHardDeadlineExceeded()) {
+      const { readClaudeLocalGlobalConfig } = await loadClaudeSettings();
+      if (!isHardDeadlineExceeded()) {
+        const localGlobal = readClaudeLocalGlobalConfig(claudeSettingsOpts);
+        legacyAutoCompactEnabled = localGlobal.autoCompactEnabled ?? null;
+        if (localGlobal.accountEmail) {
+          status = {
+            ...status,
+            harness: { ...status.harness, accountEmail: localGlobal.accountEmail },
+          };
+        }
       }
     }
 
-    let agyOrchestratorSettingsRoles: ResolvedSettingsRoleEfforts | undefined;
-    if (needAgyOrchestratorEffort) {
+    let agyOrchestratorMod: typeof AgyOrchestratorModule | undefined;
+    let agyOrchestratorSettingsRoles: AgyOrchestratorModule.ResolvedSettingsRoleEfforts | undefined;
+    if (needAgyOrchestratorEffort && !isHardDeadlineExceeded()) {
       const agySettingsOutcome = await raceWithDeadline(
-        readAgyOrchestratorSettingsAsync(options?.env ? { env: options.env } : undefined),
+        import('../enrichers/agy-orchestrator.js').then(async (mod) => {
+          agyOrchestratorMod = mod;
+          return mod.readAgyOrchestratorSettingsAsync(
+            options?.env ? { env: options.env } : undefined,
+          );
+        }),
         softDeadlineMs,
         null,
       );
-      agyOrchestratorSettingsRoles = resolveSettingsRoleEfforts(
-        agySettingsOutcome.value,
-        status.model?.id,
-        status.model?.displayName,
-      );
+      if (agyOrchestratorMod) {
+        agyOrchestratorSettingsRoles = agyOrchestratorMod.resolveSettingsRoleEfforts(
+          agySettingsOutcome.value,
+          status.model?.id,
+          status.model?.displayName,
+        );
+      }
     }
     const needAgyOrchestratorModels = Boolean(
       agyOrchestratorSettingsRoles &&
       (!agyOrchestratorSettingsRoles.plannerEffort || !agyOrchestratorSettingsRoles.executorEffort),
     );
 
-    const statusBeforeEnrich = status;
-    const grokTools: [number, number][] = [];
-    const agyPlannerModels: string[] = [];
-    const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
-      await Promise.allSettled([
-        needVcs
-          ? enrichVcs(status, {
-              ...(options?.now !== undefined ? { now: options.now } : {}),
-              cacheDir: effectiveCacheDir,
-              cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
-              ...(options?.env ? { env: options.env } : {}),
-              ...(vcsSoftDeadlineMs !== undefined ? { softDeadlineMs: vcsSoftDeadlineMs } : {}),
-              requirements: gitRequirements,
-              ...(options?.gitExecutionMode ? { executionMode: options.gitExecutionMode } : {}),
-              onAbandonedChildPids: (pids) => {
-                if (pids.length > 0) {
-                  hasAbandonedChildren = true;
-                }
-              },
-              onOneshotTimeout: () => {
-                hasAbandonedChildren = true;
-              },
-              onVcsTimeout: () => {
-                hasAbandonedChildren = true;
-              },
-            })
-          : Promise.resolve(status),
-        raceWithDeadline(
-          enrichTranscript(status, {
-            needTurns,
-            needCompactions,
-            needSpeed,
-            ...(needSpeed && status.harness.id === 'grok' && !status.speed
-              ? { onToolInterval: (start: number, end: number) => grokTools.push([start, end]) }
-              : {}),
-            ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
-            needSessionCache,
-            needSessionCacheVolumes,
-            needSessionTokens,
-            needCacheAnchor,
-            needSessionName,
-            ...(needAgyOrchestratorModels
-              ? {
-                  needAgyOrchestratorModels: true,
-                  onAgyPlannerModel: (model: string) => agyPlannerModels.push(model),
-                }
-              : {}),
-            ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
-            ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
-            ...(options?.env ? { env: options.env } : {}),
-            now,
-          }),
-          softDeadlineMs,
-          status,
-          () => {
-            hasAbandonedChildren = true;
-          },
-        ).then((res) => res.value),
-        needGrokUsage
-          ? raceWithDeadline(
-              enrichGrokUsage(status, {
-                now,
+    if (isHardDeadlineExceeded()) {
+      hasAbandonedChildren = true;
+    } else {
+      const statusBeforeEnrich = status;
+      const grokTools: [number, number][] = [];
+      const agyPlannerModels: string[] = [];
+      const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
+        await Promise.allSettled([
+          needVcs
+            ? enrichVcs(status, {
+                ...(options?.now !== undefined ? { now: options.now } : {}),
+                cacheDir: effectiveCacheDir,
+                cacheTtlSeconds: resolvedConfig.cache?.gitTtlSeconds,
                 ...(options?.env ? { env: options.env } : {}),
+                ...(vcsSoftDeadlineMs !== undefined ? { softDeadlineMs: vcsSoftDeadlineMs } : {}),
+                requirements: gitRequirements,
+                ...(options?.gitExecutionMode ? { executionMode: options.gitExecutionMode } : {}),
+                onAbandonedChildPids: (pids) => {
+                  if (pids.length > 0) {
+                    hasAbandonedChildren = true;
+                  }
+                },
+                onOneshotTimeout: () => {
+                  hasAbandonedChildren = true;
+                },
+                onVcsTimeout: () => {
+                  hasAbandonedChildren = true;
+                },
+              })
+            : Promise.resolve(status),
+          raceWithDeadline(
+            loadTranscript().then(({ enrichTranscript }) =>
+              enrichTranscript(status, {
+                needTurns,
+                needCompactions,
+                needSpeed,
+                ...(needSpeed && status.harness.id === 'grok' && !status.speed
+                  ? { onToolInterval: (start: number, end: number) => grokTools.push([start, end]) }
+                  : {}),
+                ...(speedWindowSeconds !== undefined ? { speedWindowSeconds } : {}),
+                needSessionCache,
+                needSessionCacheVolumes,
+                needSessionTokens,
+                needCacheAnchor,
+                needSessionName,
+                ...(needAgyOrchestratorModels
+                  ? {
+                      needAgyOrchestratorModels: true,
+                      onAgyPlannerModel: (model: string) => agyPlannerModels.push(model),
+                    }
+                  : {}),
+                ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
+                ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+                ...(options?.env ? { env: options.env } : {}),
+                now,
               }),
+            ),
+            softDeadlineMs,
+            status,
+            () => {
+              hasAbandonedChildren = true;
+            },
+          ).then((res) => res.value),
+          needGrokUsage
+            ? raceWithDeadline(
+                loadGrokUsage().then(({ enrichGrokUsage }) =>
+                  enrichGrokUsage(status, {
+                    now,
+                    ...(options?.env ? { env: options.env } : {}),
+                  }),
+                ),
+                softDeadlineMs,
+                status,
+                () => {
+                  hasAbandonedChildren = true;
+                },
+              ).then((res) => res.value)
+            : Promise.resolve(status),
+          // Loaded on demand: `claude-status` pulls in `http`/`https`/`net`/`tls` (~30ms of
+          // module loading) that the hot render path must not pay unless the widget is active.
+          needClaudeStatus
+            ? raceWithDeadline(
+                import('../enrichers/claude-status.js').then(({ enrichClaudeStatus }) =>
+                  enrichClaudeStatus(statusBeforeEnrich, {
+                    now,
+                    cacheDir: effectiveCacheDir,
+                    ...(options?.env ? { env: options.env } : {}),
+                  }),
+                ),
+                softDeadlineMs,
+                status,
+                () => {
+                  hasAbandonedChildren = true;
+                },
+              ).then((res) => res.value)
+            : Promise.resolve(status),
+        ]);
+
+      if (vcsOutcome.status === 'fulfilled') {
+        const vcsVal = vcsOutcome.value;
+        if (vcsVal.vcs || vcsVal.workspace.repoRoot !== status.workspace.repoRoot) {
+          status = {
+            ...status,
+            ...(vcsVal.vcs ? { vcs: vcsVal.vcs } : {}),
+            ...(vcsVal.workspace.repoRoot && !status.workspace.repoRoot
+              ? { workspace: { ...status.workspace, repoRoot: vcsVal.workspace.repoRoot } }
+              : {}),
+          };
+        }
+      }
+
+      if (transcriptOutcome.status === 'fulfilled') {
+        const trVal = transcriptOutcome.value;
+        status = {
+          ...status,
+          session: trVal.session,
+          tokens: trVal.tokens,
+          ...(trVal.promptCache ? { promptCache: trVal.promptCache } : {}),
+          ...(trVal.speed ? { speed: trVal.speed } : {}),
+          contextWindow: trVal.contextWindow,
+        };
+      }
+
+      if (grokOutcome.status === 'fulfilled') {
+        const grokVal = grokOutcome.value;
+        if (grokVal.quotas || grokVal.harness.planTier !== status.harness.planTier) {
+          status = {
+            ...status,
+            ...(grokVal.harness.planTier && !status.harness.planTier
+              ? { harness: { ...status.harness, planTier: grokVal.harness.planTier } }
+              : {}),
+            ...(grokVal.quotas ? { quotas: grokVal.quotas } : {}),
+          };
+        }
+      }
+
+      if (
+        claudeStatusOutcome.status === 'fulfilled' &&
+        claudeStatusOutcome.value.harness.serviceStatus
+      ) {
+        status = {
+          ...status,
+          harness: {
+            ...status.harness,
+            serviceStatus: claudeStatusOutcome.value.harness.serviceStatus,
+          },
+        };
+      }
+
+      if (agyOrchestratorSettingsRoles && agyOrchestratorMod) {
+        status = agyOrchestratorMod.applyAgyOrchestratorEffort(
+          status,
+          agyOrchestratorSettingsRoles,
+          agyPlannerModels,
+        );
+      }
+
+      postRaceEnrichers: {
+        if (isHardDeadlineExceeded()) {
+          hasAbandonedChildren = true;
+          break postRaceEnrichers;
+        }
+
+        if (activeWidgets.has('token-speed') && statusBeforeEnrich.speed === status.speed) {
+          const { trackApiSpeed } = await import('../enrichers/api-speed.js');
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          trackApiSpeed(statusBeforeEnrich, now, effectiveCacheDir);
+        }
+
+        // Match the parent thread's own counters before adding any descendant usage.
+        if (
+          status.harness.id === 'codex' &&
+          activeWidgets.has('token-speed') &&
+          status.session.id &&
+          status.tokens?.output &&
+          (!status.speed || status.speed.source === 'mcp-delta')
+        ) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const remainingBeforeCodexSpeed =
+            softDeadlineMs !== undefined
+              ? Math.floor(softDeadlineMs - performance.now())
+              : undefined;
+          if (remainingBeforeCodexSpeed === undefined || remainingBeforeCodexSpeed > 0) {
+            const speedOutcome = await raceWithDeadline(
+              import('../enrichers/codex-speed.js').then(({ readCodexSpeed }) =>
+                readCodexSpeed(
+                  status.session.id!,
+                  status.tokens!.output!,
+                  now,
+                  options?.env,
+                  speedWindowSeconds,
+                ),
+              ),
               softDeadlineMs,
-              status,
+              undefined,
               () => {
                 hasAbandonedChildren = true;
               },
-            ).then((res) => res.value)
-          : Promise.resolve(status),
-        // Loaded on demand: `claude-status` pulls in `http`/`https`/`net`/`tls` (~30ms of
-        // module loading) that the hot render path must not pay unless the widget is active.
-        needClaudeStatus
-          ? raceWithDeadline(
-              import('../enrichers/claude-status.js').then(({ enrichClaudeStatus }) =>
-                enrichClaudeStatus(statusBeforeEnrich, {
+            );
+            if (speedOutcome.value) status = { ...status, speed: speedOutcome.value };
+          } else {
+            hasAbandonedChildren = true;
+          }
+        }
+
+        if (needSessionTokens && status.harness.id === 'codex') {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const remainingBeforeSubagents =
+            softDeadlineMs !== undefined
+              ? Math.floor(softDeadlineMs - performance.now())
+              : undefined;
+          if (remainingBeforeSubagents === undefined || remainingBeforeSubagents > 0) {
+            const subagentOutcome = await raceWithDeadline(
+              loadCodexSubagents().then(({ enrichCodexSubagentTokens }) =>
+                enrichCodexSubagentTokens(status, {
                   now,
-                  cacheDir: effectiveCacheDir,
+                  ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
                   ...(options?.env ? { env: options.env } : {}),
                 }),
               ),
@@ -846,387 +1161,345 @@ export async function runPipeline(
               () => {
                 hasAbandonedChildren = true;
               },
-            ).then((res) => res.value)
-          : Promise.resolve(status),
-      ]);
-
-    if (vcsOutcome.status === 'fulfilled') {
-      const vcsVal = vcsOutcome.value;
-      if (vcsVal.vcs || vcsVal.workspace.repoRoot !== status.workspace.repoRoot) {
-        status = {
-          ...status,
-          ...(vcsVal.vcs ? { vcs: vcsVal.vcs } : {}),
-          ...(vcsVal.workspace.repoRoot && !status.workspace.repoRoot
-            ? { workspace: { ...status.workspace, repoRoot: vcsVal.workspace.repoRoot } }
-            : {}),
-        };
-      }
-    }
-
-    if (transcriptOutcome.status === 'fulfilled') {
-      const trVal = transcriptOutcome.value;
-      status = {
-        ...status,
-        session: trVal.session,
-        tokens: trVal.tokens,
-        ...(trVal.promptCache ? { promptCache: trVal.promptCache } : {}),
-        ...(trVal.speed ? { speed: trVal.speed } : {}),
-        contextWindow: trVal.contextWindow,
-      };
-    }
-
-    if (agyOrchestratorSettingsRoles) {
-      status = applyAgyOrchestratorEffort(status, agyOrchestratorSettingsRoles, agyPlannerModels);
-    }
-
-    if (activeWidgets.has('token-speed') && statusBeforeEnrich.speed === status.speed) {
-      trackApiSpeed(statusBeforeEnrich, now, effectiveCacheDir);
-    }
-
-    // Match the parent thread's own counters before adding any descendant usage.
-    if (
-      status.harness.id === 'codex' &&
-      activeWidgets.has('token-speed') &&
-      status.session.id &&
-      status.tokens?.output &&
-      (!status.speed || status.speed.source === 'mcp-delta')
-    ) {
-      const remainingBeforeCodexSpeed =
-        softDeadlineMs !== undefined ? Math.floor(softDeadlineMs - performance.now()) : undefined;
-      if (remainingBeforeCodexSpeed === undefined || remainingBeforeCodexSpeed > 0) {
-        const speedOutcome = await raceWithDeadline(
-          readCodexSpeed(
-            status.session.id,
-            status.tokens.output,
-            now,
-            options?.env,
-            speedWindowSeconds,
-          ),
-          softDeadlineMs,
-          undefined,
-          () => {
+            );
+            status = subagentOutcome.value;
+          } else {
             hasAbandonedChildren = true;
-          },
-        );
-        if (speedOutcome.value) status = { ...status, speed: speedOutcome.value };
-      } else {
-        hasAbandonedChildren = true;
-      }
-    }
-
-    if (needSessionTokens && status.harness.id === 'codex') {
-      const remainingBeforeSubagents =
-        softDeadlineMs !== undefined ? Math.floor(softDeadlineMs - performance.now()) : undefined;
-      if (remainingBeforeSubagents === undefined || remainingBeforeSubagents > 0) {
-        const subagentOutcome = await raceWithDeadline(
-          enrichCodexSubagentTokens(status, {
-            now,
-            ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
-            ...(options?.env ? { env: options.env } : {}),
-          }),
-          softDeadlineMs,
-          status,
-          () => {
-            hasAbandonedChildren = true;
-          },
-        );
-        status = subagentOutcome.value;
-      } else {
-        hasAbandonedChildren = true;
-      }
-    }
-
-    if (needCompactions && status.harness.id === 'codex') {
-      const codexRolloutSoftTimeoutMs =
-        softDeadlineMs !== undefined
-          ? Math.max(0, Math.min(100, Math.floor(softDeadlineMs - performance.now())))
-          : undefined;
-      if (codexRolloutSoftTimeoutMs === undefined || codexRolloutSoftTimeoutMs > 5) {
-        const rolloutOutcome = await raceWithDeadline(
-          enrichCodexRolloutCompactions(status, {
-            now,
-            ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
-            ...(options?.env ? { env: options.env } : {}),
-            ...(codexRolloutSoftTimeoutMs !== undefined
-              ? { softTimeoutMs: codexRolloutSoftTimeoutMs }
-              : {}),
-          }),
-          softDeadlineMs,
-          status,
-          () => {
-            hasAbandonedChildren = true;
-          },
-        );
-        status = rolloutOutcome.value;
-      }
-    }
-
-    if (activeWidgets.has('session-name') && !status.session.name) {
-      if (status.harness.id === 'agy') {
-        status = enrichAgySessionName(status, options?.env ? { env: options.env } : undefined);
-      } else if (status.harness.id === 'claude') {
-        status = enrichClaudeSessionRegistryName(status, claudeSettingsOpts);
-      }
-    }
-
-    if (grokOutcome.status === 'fulfilled') {
-      const grokVal = grokOutcome.value;
-      if (grokVal.quotas || grokVal.harness.planTier !== status.harness.planTier) {
-        status = {
-          ...status,
-          ...(grokVal.harness.planTier && !status.harness.planTier
-            ? { harness: { ...status.harness, planTier: grokVal.harness.planTier } }
-            : {}),
-          ...(grokVal.quotas ? { quotas: grokVal.quotas } : {}),
-        };
-      }
-    }
-
-    if (
-      claudeStatusOutcome.status === 'fulfilled' &&
-      claudeStatusOutcome.value.harness.serviceStatus
-    ) {
-      status = {
-        ...status,
-        harness: {
-          ...status.harness,
-          serviceStatus: claudeStatusOutcome.value.harness.serviceStatus,
-        },
-      };
-    }
-
-    if (status.harness.id === 'claude' && activeWidgets.has('skills')) {
-      status = enrichClaudeSkills(status, {
-        now,
-        cacheDir: effectiveCacheDir,
-        ...(options?.env ? { env: options.env } : {}),
-      });
-    }
-
-    if (
-      status.harness.id === 'grok' &&
-      !statusBeforeEnrich.speed &&
-      activeWidgets.has('token-speed')
-    ) {
-      // Only the host supplies cumulative API time. A transcript-derived duration
-      // may cover just the tail and cannot be differenced against the session ledger.
-      const measured = enrichGrokSpeed(statusBeforeEnrich, {
-        now,
-        cacheDir: effectiveCacheDir,
-        toolIntervals: grokTools,
-      });
-      if (measured.speed && (!status.speed || grokTools.length > 0)) {
-        status = { ...status, speed: measured.speed };
-      }
-    }
-
-    if (
-      status.harness.id === 'grok' &&
-      ((needTurns && status.session.turnCount === undefined) ||
-        (needCompactions && status.session.compactionCount === undefined))
-    ) {
-      status = enrichGrokTurnCount(status, {
-        now,
-        cacheDir: effectiveCacheDir,
-        needTurns,
-        needCompactions,
-        ...(options?.env ? { env: options.env } : {}),
-      });
-    }
-
-    const needSessionDuration =
-      activeWidgets.has('session-clock') ||
-      activeWidgets.has('api-duration') ||
-      activeWidgets.has('cost-rate');
-    if (needSessionDuration) {
-      if (status.harness.id === 'grok') {
-        status = enrichGrokSessionClock(status, { now, cacheDir: effectiveCacheDir });
-      } else if (status.harness.id === 'agy' && status.session.durationMs === undefined) {
-        status = enrichAgySessionClock(status, { now, cacheDir: effectiveCacheDir });
-      }
-    }
-
-    status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });
-
-    const needProjectCost = activeWidgets.has('project-cost');
-    const hasPositiveSessionCost =
-      typeof status.cost?.totalUsd === 'number' &&
-      Number.isFinite(status.cost.totalUsd) &&
-      status.cost.totalUsd > 0;
-    if (needProjectCost || hasPositiveSessionCost) {
-      const vcsRepoRoot =
-        vcsOutcome.status === 'fulfilled' ? vcsOutcome.value.workspace.repoRoot : undefined;
-      const knownVcsRoot = vcsRepoRoot
-        ? {
-            repoRoot: vcsRepoRoot,
-            vcsType: status.vcs?.type,
-            isWorktree: Boolean(status.vcs?.worktree),
           }
-        : undefined;
-      const remainingBeforeCost =
-        softDeadlineMs !== undefined ? Math.floor(softDeadlineMs - performance.now()) : undefined;
-      if (remainingBeforeCost === undefined || remainingBeforeCost > 0) {
-        const costOutcome = await raceWithDeadline(
-          enrichProjectCostAsync(status, {
+        }
+
+        if (needCompactions && status.harness.id === 'codex') {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const codexRolloutSoftTimeoutMs =
+            softDeadlineMs !== undefined
+              ? Math.max(0, Math.min(100, Math.floor(softDeadlineMs - performance.now())))
+              : undefined;
+          if (codexRolloutSoftTimeoutMs === undefined || codexRolloutSoftTimeoutMs > 5) {
+            const rolloutOutcome = await raceWithDeadline(
+              loadCodexSubagents().then(({ enrichCodexRolloutCompactions }) =>
+                enrichCodexRolloutCompactions(status, {
+                  now,
+                  ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+                  ...(options?.env ? { env: options.env } : {}),
+                  ...(codexRolloutSoftTimeoutMs !== undefined
+                    ? { softTimeoutMs: codexRolloutSoftTimeoutMs }
+                    : {}),
+                }),
+              ),
+              softDeadlineMs,
+              status,
+              () => {
+                hasAbandonedChildren = true;
+              },
+            );
+            status = rolloutOutcome.value;
+          }
+        }
+
+        if (activeWidgets.has('session-name') && !status.session.name) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          if (status.harness.id === 'agy') {
+            const { enrichAgySessionName } = await loadTranscript();
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            status = enrichAgySessionName(status, options?.env ? { env: options.env } : undefined);
+          } else if (status.harness.id === 'claude') {
+            const { enrichClaudeSessionRegistryName } = await loadClaudeSettings();
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            status = enrichClaudeSessionRegistryName(status, claudeSettingsOpts);
+          }
+        }
+
+        if (status.harness.id === 'claude' && activeWidgets.has('skills')) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const { enrichClaudeSkills } = await import('../enrichers/claude-hooks.js');
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          status = enrichClaudeSkills(status, {
             now,
             cacheDir: effectiveCacheDir,
             ...(options?.env ? { env: options.env } : {}),
-            hydrate: needProjectCost,
-            ...(knownVcsRoot ? { knownVcsRoot } : {}),
-          }),
-          softDeadlineMs,
-          status,
-          () => {
+          });
+        }
+
+        if (
+          status.harness.id === 'grok' &&
+          !statusBeforeEnrich.speed &&
+          activeWidgets.has('token-speed')
+        ) {
+          if (isHardDeadlineExceeded()) {
             hasAbandonedChildren = true;
-          },
-        );
-        status = costOutcome.value;
-      } else {
-        hasAbandonedChildren = true;
-      }
-    }
-
-    const needClaudeSyntheticContextFix =
-      status.harness.id === 'claude' &&
-      activeWidgets.has('context-length') &&
-      getContextWindowMeta(status.contextWindow)?.usedTokensSynthetic === true;
-    if (needClaudeSettings || needClaudeSyntheticContextFix) {
-      status = enrichClaudeSettings(status, {
-        ...claudeSettingsOpts,
-        skipAccountEmail: true,
-        ...(legacyAutoCompactEnabled !== undefined ? { legacyAutoCompactEnabled } : {}),
-      });
-    }
-
-    if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {
-      const claudeFallbackEmail =
-        status.harness.id === 'claude' && !status.harness.accountEmail && !needClaudeSettings
-          ? readClaudeLocalGlobalConfig(claudeSettingsOpts).accountEmail
-          : undefined;
-      const profileHash = getUsageHistoryProfileHash(
-        claudeFallbackEmail
-          ? { ...status, harness: { ...status.harness, accountEmail: claudeFallbackEmail } }
-          : status,
-        options?.env ? { env: options.env } : undefined,
-      );
-      const forecast = recordAndForecastFiveHourBlock(status.quotas.fiveHour, {
-        now,
-        cacheDir: effectiveCacheDir,
-        profileHash,
-        ...(options?.env ? { env: options.env } : {}),
-      });
-      setFiveHourForecast(status.quotas.fiveHour, forecast);
-    }
-
-    // Lazily invoke PR/MR review + CI enricher ONLY when `pr-status` or `git-ci-status` is active
-    const needPrStatus = activeWidgets.has('pr-status');
-    const needCiChecks = activeWidgets.has('git-ci-status');
-    if (
-      (needPrStatus || needCiChecks) &&
-      (!status.vcs?.pr || (needCiChecks && !status.vcs.pr.ciChecks))
-    ) {
-      const reviewSoftTimeoutMs =
-        softDeadlineMs !== undefined
-          ? Math.max(0, Math.floor(softDeadlineMs - performance.now()))
-          : undefined;
-      if (reviewSoftTimeoutMs === undefined || reviewSoftTimeoutMs > 0) {
-        const reviewOutcome = await raceWithDeadline(
-          enrichReview(status, {
-            ...(options?.now !== undefined ? { now: options.now } : {}),
+            break postRaceEnrichers;
+          }
+          const { enrichGrokSpeed } = await loadGrokUsage();
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          // Only the host supplies cumulative API time. A transcript-derived duration
+          // may cover just the tail and cannot be differenced against the session ledger.
+          const measured = enrichGrokSpeed(statusBeforeEnrich, {
+            now,
             cacheDir: effectiveCacheDir,
-            needCiChecks,
-            ...(options?.env ? { env: options.env } : {}),
-            ...(reviewSoftTimeoutMs !== undefined ? { softTimeoutMs: reviewSoftTimeoutMs } : {}),
-            onSoftTimeout: () => {
-              hasAbandonedChildren = true;
-            },
-          }),
-          softDeadlineMs,
-          status,
-          () => {
+            toolIntervals: grokTools,
+          });
+          if (measured.speed && (!status.speed || grokTools.length > 0)) {
+            status = { ...status, speed: measured.speed };
+          }
+        }
+
+        if (
+          status.harness.id === 'grok' &&
+          ((needTurns && status.session.turnCount === undefined) ||
+            (needCompactions && status.session.compactionCount === undefined))
+        ) {
+          if (isHardDeadlineExceeded()) {
             hasAbandonedChildren = true;
-          },
-        );
-        status = reviewOutcome.value;
-      } else {
-        hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const { enrichGrokTurnCount } = await loadGrokUsage();
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          status = enrichGrokTurnCount(status, {
+            now,
+            cacheDir: effectiveCacheDir,
+            needTurns,
+            needCompactions,
+            ...(options?.env ? { env: options.env } : {}),
+          });
+        }
+
+        const needSessionDuration =
+          activeWidgets.has('session-clock') ||
+          activeWidgets.has('api-duration') ||
+          activeWidgets.has('cost-rate');
+        if (needSessionDuration) {
+          if (status.harness.id === 'grok') {
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            const { enrichGrokSessionClock } = await loadGrokUsage();
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            status = enrichGrokSessionClock(status, { now, cacheDir: effectiveCacheDir });
+          } else if (status.harness.id === 'agy' && status.session.durationMs === undefined) {
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            const { enrichAgySessionClock } = await loadTranscript();
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            status = enrichAgySessionClock(status, { now, cacheDir: effectiveCacheDir });
+          }
+        }
+
+        if (
+          status.harness.id === 'claude' ||
+          status.harness.id === 'agy' ||
+          status.harness.id === 'codex'
+        ) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const { enrichStartupCache } = await import('../enrichers/startup-cache.js');
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          status = await enrichStartupCache(status, { now, cacheDir: effectiveCacheDir });
+        }
+
+        const needProjectCost = activeWidgets.has('project-cost');
+        const hasPositiveSessionCost =
+          typeof status.cost?.totalUsd === 'number' &&
+          Number.isFinite(status.cost.totalUsd) &&
+          status.cost.totalUsd > 0;
+        if (needProjectCost || hasPositiveSessionCost) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const vcsRepoRoot =
+            vcsOutcome.status === 'fulfilled' ? vcsOutcome.value.workspace.repoRoot : undefined;
+          const knownVcsRoot = vcsRepoRoot
+            ? {
+                repoRoot: vcsRepoRoot,
+                vcsType: status.vcs?.type,
+                isWorktree: Boolean(status.vcs?.worktree),
+              }
+            : undefined;
+          const remainingBeforeCost =
+            softDeadlineMs !== undefined
+              ? Math.floor(softDeadlineMs - performance.now())
+              : undefined;
+          if (remainingBeforeCost === undefined || remainingBeforeCost > 0) {
+            const costOutcome = await raceWithDeadline(
+              import('../enrichers/project-cost.js').then(({ enrichProjectCostAsync }) =>
+                enrichProjectCostAsync(status, {
+                  now,
+                  cacheDir: effectiveCacheDir,
+                  ...(options?.env ? { env: options.env } : {}),
+                  hydrate: needProjectCost,
+                  ...(knownVcsRoot ? { knownVcsRoot } : {}),
+                }),
+              ),
+              softDeadlineMs,
+              status,
+              () => {
+                hasAbandonedChildren = true;
+              },
+            );
+            status = costOutcome.value;
+          } else {
+            hasAbandonedChildren = true;
+          }
+        }
+
+        const needClaudeSyntheticContextFix =
+          status.harness.id === 'claude' &&
+          activeWidgets.has('context-length') &&
+          getContextWindowMeta(status.contextWindow)?.usedTokensSynthetic === true;
+        if (needClaudeSettings || needClaudeSyntheticContextFix) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const { enrichClaudeSettings } = await loadClaudeSettings();
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          status = enrichClaudeSettings(status, {
+            ...claudeSettingsOpts,
+            skipAccountEmail: true,
+            ...(legacyAutoCompactEnabled !== undefined ? { legacyAutoCompactEnabled } : {}),
+          });
+        }
+
+        if (status.quotas?.fiveHour && needsFiveHourForecast(resolvedConfig)) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          let claudeFallbackEmail: string | undefined;
+          if (
+            status.harness.id === 'claude' &&
+            !status.harness.accountEmail &&
+            !needClaudeSettings
+          ) {
+            const { readClaudeLocalGlobalConfig } = await loadClaudeSettings();
+            if (isHardDeadlineExceeded()) {
+              hasAbandonedChildren = true;
+              break postRaceEnrichers;
+            }
+            claudeFallbackEmail = readClaudeLocalGlobalConfig(claudeSettingsOpts).accountEmail;
+          }
+          const { getUsageHistoryProfileHash, recordAndForecastFiveHourBlock } =
+            await import('../enrichers/usage-history.js');
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const profileHash = getUsageHistoryProfileHash(
+            claudeFallbackEmail
+              ? { ...status, harness: { ...status.harness, accountEmail: claudeFallbackEmail } }
+              : status,
+            options?.env ? { env: options.env } : undefined,
+          );
+          const forecast = recordAndForecastFiveHourBlock(status.quotas.fiveHour, {
+            now,
+            cacheDir: effectiveCacheDir,
+            profileHash,
+            ...(options?.env ? { env: options.env } : {}),
+          });
+          setFiveHourForecast(status.quotas.fiveHour, forecast);
+        }
+
+        // Lazily invoke PR/MR review + CI enricher ONLY when `pr-status` or `git-ci-status` is active
+        const needPrStatus = activeWidgets.has('pr-status');
+        const needCiChecks = activeWidgets.has('git-ci-status');
+        if (
+          (needPrStatus || needCiChecks) &&
+          (!status.vcs?.pr || (needCiChecks && !status.vcs.pr.ciChecks))
+        ) {
+          if (isHardDeadlineExceeded()) {
+            hasAbandonedChildren = true;
+            break postRaceEnrichers;
+          }
+          const reviewSoftTimeoutMs =
+            softDeadlineMs !== undefined
+              ? Math.max(0, Math.floor(softDeadlineMs - performance.now()))
+              : undefined;
+          if (reviewSoftTimeoutMs === undefined || reviewSoftTimeoutMs > 0) {
+            const reviewOutcome = await raceWithDeadline(
+              import('../enrichers/review.js').then(({ enrichReview }) =>
+                enrichReview(status, {
+                  ...(options?.now !== undefined ? { now: options.now } : {}),
+                  cacheDir: effectiveCacheDir,
+                  needCiChecks,
+                  ...(options?.env ? { env: options.env } : {}),
+                  ...(reviewSoftTimeoutMs !== undefined
+                    ? { softTimeoutMs: reviewSoftTimeoutMs }
+                    : {}),
+                  onSoftTimeout: () => {
+                    hasAbandonedChildren = true;
+                  },
+                }),
+              ),
+              softDeadlineMs,
+              status,
+              () => {
+                hasAbandonedChildren = true;
+              },
+            );
+            status = reviewOutcome.value;
+          } else {
+            hasAbandonedChildren = true;
+          }
+        }
       }
     }
+  } else if (!effectiveSkipEnrichers && isHardDeadlineExceeded()) {
+    hasAbandonedChildren = true;
   }
+
+  const effectiveAllowCustomCommands = isHardDeadlineExceeded()
+    ? false
+    : options?.allowCustomCommands;
 
   return renderFromContext(
     status,
     resolvedConfig,
     now,
     startMs,
-    options?.allowCustomCommands,
+    effectiveAllowCustomCommands,
     configWarnings,
     hasAbandonedChildren,
     effectiveCacheDir,
   );
-}
-
-/**
- * Single source of truth for previewing any primary harness (shared by the Ink TUI
- * `StatusLinePreview` and the `xsl preview` CLI subcommand).
- * Uses rich mock telemetry with zero disk/git enrichment overhead (`skipEnrichers`),
- * disables `custom-command` shell execution by default, and renders Codex previews via
- * `renderCodexTreePreviewAnsi`.
- */
-export async function renderPreviewForHarness(
-  harnessId: PrimaryHarnessId,
-  options?: PreviewRenderOptions,
-): Promise<PreviewRenderResult> {
-  const startMs = performance.now();
-  const now = options?.now ?? Date.now();
-  const rawConfig = options?.config ?? loadConfigSafe().config;
-
-  const terminalColorLevel =
-    options?.colorLevel !== undefined ? colorLevelToNumber(options.colorLevel) : 3;
-
-  const status = getMockStatusContext(harnessId, {
-    terminalWidth: options?.terminalWidth,
-    colorLevel: terminalColorLevel,
-    now,
-  });
-
-  const baseResolved = resolveConfigForHarness(rawConfig, status.harness.id);
-  const resolvedConfig =
-    options?.colorLevel !== undefined
-      ? { ...baseResolved, colorLevel: options.colorLevel }
-      : baseResolved;
-  const result = await renderFromContext(
-    status,
-    resolvedConfig,
-    now,
-    startMs,
-    options?.allowCustomCommands ?? false,
-  );
-
-  if (harnessId === 'codex') {
-    const codexTree = result.codexTree ?? null;
-    const effectiveColorLevel = Math.min(
-      terminalColorLevel,
-      colorLevelToNumber(resolvedConfig.colorLevel),
-    );
-    const codexAnsi = renderCodexTreePreviewAnsi(
-      codexTree,
-      status.terminal.width,
-      effectiveColorLevel > 0,
-    );
-    return {
-      ansi: codexAnsi,
-      codexTree,
-      plain: result.plain,
-      lines: result.lines,
-      status: result.status,
-    };
-  }
-
-  return {
-    ansi: result.ansi,
-    plain: result.plain,
-    lines: result.lines,
-    status: result.status,
-  };
 }
