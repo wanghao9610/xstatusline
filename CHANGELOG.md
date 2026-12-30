@@ -4,6 +4,17 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-30
+
+### Fixed
+
+- Codex now renders the status line in a worker thread so synchronous configuration and filesystem reads cannot block MCP response timers. Slow refreshes reuse the previous frame only for the same thread. If a render stalls for 10 seconds, the next poll starts a new worker.
+- Workspace probes now get their soft timeout budget after local modules load. The overall render deadline still applies.
+
+### Testing
+
+- Added regression coverage for blocked Codex renders and cross-thread fallback. Limited test concurrency during npm publishing and stabilized module tracing and proxy cancellation tests.
+
 ## [0.9.4] - 2026-12-30
 
 ### Performance
