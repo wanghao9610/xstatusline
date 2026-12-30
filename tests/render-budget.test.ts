@@ -844,7 +844,11 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
         "import fs from 'node:fs';",
         "import * as nodeModule from 'node:module';",
         'const logPath = process.env.XSL_LOADED_MODULES_LOG;',
-        'const record = (u) => { if (logPath && typeof u === "string") fs.appendFileSync(logPath, `${u}\\n`); };',
+        'const urls = new Set();',
+        'const record = (u) => { if (typeof u === "string") urls.add(u); };',
+        'process.once("exit", () => {',
+        '  if (logPath) fs.writeFileSync(logPath, [...urls].join("\\n"));',
+        '});',
         'if (typeof nodeModule.registerHooks === "function") {',
         '  nodeModule.registerHooks({',
         '    resolve(specifier, context, nextResolve) {',
@@ -878,6 +882,8 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
             ['--import', pathToFileURL(hookPath).href, DIST_CLI, '--harness', 'agy', '--plain'],
             {
               cwd: ROOT_DIR,
+              timeout: 10_000,
+              killSignal: 'SIGKILL',
               env: {
                 ...process.env,
                 XDG_CACHE_HOME: xdgCacheHome,
@@ -899,7 +905,11 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
             stderr += chunk;
           });
           child.on('error', reject);
-          child.on('close', (code) => {
+          child.on('close', (code, signal) => {
+            if (signal) {
+              reject(new Error(`Module trace ${path.basename(logPath)} stopped by ${signal}`));
+              return;
+            }
             const loadedUrls = fs.existsSync(logPath)
               ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
               : [];
@@ -943,7 +953,7 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
       expect(missing.loadedUrls.length).toBeGreaterThan(0);
       expect(missing.loadedUrls.filter(isZodOrStoreUrl)).toEqual([]);
     }
-  });
+  }, 35_000);
 
   it('renders AGY payload cleanly via dist/cli.js under tight XSTATUSLINE_HARD_TIMEOUT_MS', async () => {
     expect(fs.existsSync(DIST_CLI)).toBe(true);

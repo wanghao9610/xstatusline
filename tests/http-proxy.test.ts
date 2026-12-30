@@ -725,14 +725,17 @@ describe('fetchWithProxySupport transport (loopback only)', () => {
     try {
       // 1. Timeout aborts stalled SOCKS5 handshake and closes socket
       await expect(
-        fetchWithProxySupport('https://api.example.invalid/v1', {}, 80, {
+        fetchWithProxySupport('https://api.example.invalid/v1', {}, 500, {
           ALL_PROXY: `socks5h://127.0.0.1:${stallPort}`,
         }),
       ).rejects.toMatchObject({ name: 'TimeoutError' });
 
       // 2. External AbortSignal aborts stalled HTTP CONNECT and closes socket
       const ac = new AbortController();
-      setTimeout(() => ac.abort(new Error('cancelled-by-caller')), 60);
+      // Abort only once CONNECT reaches the server, even under heavy scheduler load.
+      stallProxy.once('connection', (socket) => {
+        socket.once('data', () => ac.abort(new Error('cancelled-by-caller')));
+      });
       await expect(
         fetchWithProxySupport(
           'https://api.example.invalid/v1',
@@ -743,9 +746,8 @@ describe('fetchWithProxySupport transport (loopback only)', () => {
         ),
       ).rejects.toThrow('cancelled-by-caller');
 
-      // Wait briefly for loopback FIN/RST delivery to server sockets
-      await new Promise((r) => setTimeout(r, 50));
-      expect(closedCount).toBe(2);
+      // FIN/RST delivery is asynchronous and can span multiple event loop turns.
+      await vi.waitFor(() => expect(closedCount).toBe(2), { timeout: 2_000 });
 
       // 3. Pre-aborted AbortSignal rejects immediately without opening a connection
       const preAborted = new AbortController();

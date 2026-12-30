@@ -60,7 +60,7 @@
     "site:preview": "pnpm --dir site preview",
     "site:typecheck": "pnpm --dir site typecheck",
     "prepack": "pnpm build",
-    "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm build && pnpm test:unit"
+    "prepublishOnly": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm build && pnpm test:unit --maxWorkers=2"
   },
   "dependencies": {
     "ink": "^5.2.1",
