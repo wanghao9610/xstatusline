@@ -1,5 +1,7 @@
-import { colorLevelToNumber, type ColorLevel, type StatuslineConfig } from '../config/schema.js';
-import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
+import { colorLevelToNumber, type ColorLevel } from '../config/constants.js';
+import { resolveConfigForHarness } from '../config/fast-load.js';
+import type { StatuslineConfig } from '../config/schema.js';
+import { loadConfigSafe } from '../config/store.js';
 import { getMockStatusContext } from '../adapters/fixtures.js';
 import { renderCodexTreePreviewAnsi, type CodexUiTree } from '../render/codex-ui.js';
 import type { RenderedLine } from '../render/ir.js';

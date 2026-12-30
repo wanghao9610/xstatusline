@@ -1,4 +1,5 @@
-import { colorLevelToNumber, type WidgetConfig } from '../config/schema.js';
+import { colorLevelToNumber } from '../config/constants.js';
+import type { WidgetConfig } from '../config/schema.js';
 import type { ServiceStatusHistoryLevel, WidgetDefinition } from '../core/types.js';
 import { ansiColorCode } from '../render/ansi.js';
 import {

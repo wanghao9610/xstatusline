@@ -1,5 +1,5 @@
+import { loadConfigHotPathAsync } from '../config/fast-load.js';
 import type { StatuslineConfig } from '../config/schema.js';
-import { loadConfigSafe } from '../config/store.js';
 import {
   DEFAULT_RENDER_HARD_TIMEOUT_MS,
   HARD_BUDGET_UPDATE_MIN_REMAINING_MS,
@@ -164,20 +164,9 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       }
     }
 
-    let config = options.config;
-    let configWarnings: string[] | undefined;
-    if (!config && options.configPath) {
-      const loaded = loadConfigSafe({ configPath: options.configPath, env: options.env });
-      config = loaded.config;
-      if (loaded.hasError) {
-        configWarnings =
-          loaded.warnings.length > 0 ? loaded.warnings : ['Configuration file failed to load'];
-      }
-    }
-
     const effectiveEnv = options.env ?? process.env;
-    const processElapsedMs = sampleProcessElapsedMs(options);
-    const budget = computeRenderBudget({
+    let processElapsedMs = sampleProcessElapsedMs(options);
+    let budget = computeRenderBudget({
       renderSoftTimeoutMs: options.renderSoftTimeoutMs,
       gitSoftTimeoutMs: options.gitSoftTimeoutMs,
       defaultSoftTimeoutMs: DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS,
@@ -185,6 +174,34 @@ export async function runRenderCommand(options: RenderCommandOptions = {}): Prom
       processElapsedMs,
       env: effectiveEnv,
     });
+
+    let config = options.config;
+    let configWarnings: string[] | undefined;
+    if (!config && options.configPath) {
+      const loaded = await loadConfigHotPathAsync({
+        configPath: options.configPath,
+        env: options.env,
+        cacheDir: options.cacheDir,
+        now: options.now,
+        ...(budget.hardBudgetExhausted ? { skipCacheWrite: true } : {}),
+      });
+      config = loaded.config;
+      if (loaded.hasError) {
+        configWarnings =
+          loaded.warnings.length > 0 ? loaded.warnings : ['Configuration file failed to load'];
+      }
+      if (typeof options.getProcessElapsedMs === 'function') {
+        processElapsedMs = sampleProcessElapsedMs(options);
+        budget = computeRenderBudget({
+          renderSoftTimeoutMs: options.renderSoftTimeoutMs,
+          gitSoftTimeoutMs: options.gitSoftTimeoutMs,
+          defaultSoftTimeoutMs: DEFAULT_RENDER_GIT_SOFT_TIMEOUT_MS,
+          renderHardTimeoutMs: options.renderHardTimeoutMs,
+          processElapsedMs,
+          env: effectiveEnv,
+        });
+      }
+    }
 
     const effectiveSkipEnrichers = Boolean(options.skipEnrichers) || budget.hardBudgetExhausted;
     const gitSoftTimeoutMs = budget.gitSoftTimeoutMs;

@@ -5,8 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expandHome } from '../config/defaults.js';
+import { resolveConfigForHarness } from '../config/fast-load.js';
 import type { StatuslineConfig } from '../config/schema.js';
-import { resolveConfigForHarness } from '../config/store.js';
 import {
   PRIMARY_HARNESS_IDS,
   type HarnessCommandMode,

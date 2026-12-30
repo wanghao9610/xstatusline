@@ -1,5 +1,5 @@
+import { loadConfigHotPathAsync, resolveConfigForHarness } from '../config/fast-load.js';
 import type { StatuslineConfig, WidgetType } from '../config/schema.js';
-import { loadConfigSafe, resolveConfigForHarness } from '../config/store.js';
 import { getContextWindowMeta } from '../adapters/shared.js';
 import type * as AgyOrchestratorModule from '../enrichers/agy-orchestrator.js';
 import type * as ClaudeSettingsModule from '../enrichers/claude-settings.js';
@@ -656,12 +656,26 @@ export async function runPipeline(
   let hasAbandonedChildren = budget.hardBudgetExhausted;
   const effectiveSkipEnrichers = Boolean(options?.skipEnrichers) || budget.hardBudgetExhausted;
 
+  const explicitCacheDir = options?.cacheDir?.trim() || undefined;
+  const envCacheDir =
+    !explicitCacheDir && options?.env && options.env !== process.env
+      ? getDefaultCacheDir(options.env)
+      : undefined;
+  const effectiveCacheDir =
+    explicitCacheDir ??
+    (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
+
   let rawConfig: StatuslineConfig;
   let loadedWarnings: string[] | undefined;
   if (options?.config) {
     rawConfig = options.config;
   } else {
-    const loaded = loadConfigSafe(options?.env ? { env: options.env } : undefined);
+    const loaded = await loadConfigHotPathAsync({
+      ...(options?.env ? { env: options.env } : {}),
+      ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
+      now,
+      ...(budget.hardBudgetExhausted || isHardDeadlineExceeded() ? { skipCacheWrite: true } : {}),
+    });
     rawConfig = loaded.config;
     if (loaded.hasError) {
       loadedWarnings =
@@ -672,15 +686,6 @@ export async function runPipeline(
     options?.configWarnings && options.configWarnings.length > 0
       ? options.configWarnings
       : loadedWarnings;
-
-  const explicitCacheDir = options?.cacheDir?.trim() || undefined;
-  const envCacheDir =
-    !explicitCacheDir && options?.env && options.env !== process.env
-      ? getDefaultCacheDir(options.env)
-      : undefined;
-  const effectiveCacheDir =
-    explicitCacheDir ??
-    (envCacheDir && envCacheDir !== getDefaultCacheDir(process.env) ? envCacheDir : undefined);
 
   let parsedRawPayload: unknown = rawPayload;
   if (typeof rawPayload === 'string') {
@@ -933,6 +938,10 @@ export async function runPipeline(
       const statusBeforeEnrich = status;
       const grokTools: [number, number][] = [];
       const agyPlannerModels: string[] = [];
+      const effectiveTranscriptDeadlineMs =
+        softDeadlineMs !== undefined && hardDeadlineMs !== undefined
+          ? Math.min(softDeadlineMs, hardDeadlineMs)
+          : (softDeadlineMs ?? hardDeadlineMs);
       const [vcsOutcome, transcriptOutcome, grokOutcome, claudeStatusOutcome] =
         await Promise.allSettled([
           needVcs
@@ -981,10 +990,13 @@ export async function runPipeline(
                 ...(fallbackCacheTtlSeconds !== undefined ? { fallbackCacheTtlSeconds } : {}),
                 ...(effectiveCacheDir !== undefined ? { cacheDir: effectiveCacheDir } : {}),
                 ...(options?.env ? { env: options.env } : {}),
+                ...(effectiveTranscriptDeadlineMs !== undefined
+                  ? { deadlineMs: effectiveTranscriptDeadlineMs }
+                  : {}),
                 now,
               }),
             ),
-            softDeadlineMs,
+            effectiveTranscriptDeadlineMs,
             status,
             () => {
               hasAbandonedChildren = true;

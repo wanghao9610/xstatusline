@@ -1,4 +1,4 @@
-import { colorLevelToNumber, type FlexMode } from '../config/schema.js';
+import { colorLevelToNumber, type FlexMode } from '../config/constants.js';
 import type { NormalizedStatusContext, ResolvedStatuslineConfig } from '../core/types.js';
 import { applyGradientAnsi, isGradientSpec, sampleGradientStopColor } from './gradient.js';
 import {

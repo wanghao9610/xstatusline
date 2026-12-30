@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_RENDER_HARD_TIMEOUT_MS,
@@ -504,7 +504,37 @@ describe('process-uptime hard budget enforcement in runPipeline & runRenderComma
     expect(out2.read()).toContain('Gemini 2.5 Pro');
     expect(fs.existsSync(path.join(cacheDir, 'update-check.json'))).toBe(false);
 
-    // 3. XSTATUSLINE_HARD_TIMEOUT_MS=0 disables hard budget even at high elapsed uptime
+    // 3. Exhausted hard budget with uncached configPath still loads config safely without writing cacheDir
+    const uncachedCfgPath = path.join(tmpDir, 'custom-settings.json');
+    const exhaustedCacheDir = path.join(tmpDir, 'exhausted-cache');
+    fs.writeFileSync(
+      uncachedCfgPath,
+      JSON.stringify({
+        version: 1,
+        lines: [[{ id: 'ct', type: 'custom-text', text: 'CUSTOM-BUDGET-MARKER' }]],
+      }),
+      'utf8',
+    );
+    const outExhaustedCfg = createCaptureStream();
+    const forceExitExhaustedCfg = vi.fn();
+    const codeExhaustedCfg = await runRenderCommand({
+      harness: 'agy',
+      format: 'plain',
+      stdin: createStdinStream(payload),
+      stdout: outExhaustedCfg.stream,
+      configPath: uncachedCfgPath,
+      cacheDir: exhaustedCacheDir,
+      env: {},
+      getProcessElapsedMs: () => 3480,
+      onForceExitNeeded: forceExitExhaustedCfg,
+      now: 1_796_200_000_000,
+    });
+    expect(codeExhaustedCfg).toBe(0);
+    expect(outExhaustedCfg.read()).toContain('CUSTOM-BUDGET-MARKER');
+    expect(forceExitExhaustedCfg).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(exhaustedCacheDir)).toBe(false);
+
+    // 4. XSTATUSLINE_HARD_TIMEOUT_MS=0 disables hard budget even at high elapsed uptime
     const out3 = createCaptureStream();
     const forceExit3 = vi.fn();
     const code3 = await runRenderCommand({
@@ -561,6 +591,26 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
       expect(combinedStaticSource).not.toContain(forbiddenDef);
     }
 
+    // Zero static imports of `zod` anywhere in dist/render-cmd-*.js or dist/cli.js static graphs
+    const externalStaticImportRe =
+      /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*from\s+)?['"]([^.'"][^'"]*)['"]/g;
+    for (const entryFile of ['cli.js', renderCmdFile!]) {
+      const entryGraph = collectStaticImportGraph(DIST_DIR, entryFile);
+      const externals = new Set<string>();
+      for (const content of entryGraph.values()) {
+        externalStaticImportRe.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = externalStaticImportRe.exec(content)) !== null) {
+          externals.add(match[1]!);
+        }
+      }
+      const zodImports = [...externals].filter((spec) => spec === 'zod' || spec.startsWith('zod/'));
+      expect(zodImports).toEqual([]);
+    }
+    expect(combinedStaticSource).not.toContain('function loadConfigSafe');
+    expect(combinedStaticSource).not.toMatch(/from\s+['"]zod(?:\/[^'"]*)?['"]/);
+    expect(distFiles.some((f) => f.startsWith('store-'))).toBe(true);
+
     // Separate lazy chunks exist for heavy non-universal modules
     expect(distFiles.some((f) => f.startsWith('codex-ui-'))).toBe(true);
     expect(distFiles.some((f) => f.startsWith('grok-usage-'))).toBe(true);
@@ -571,6 +621,199 @@ describe('hot-path bundle slimming (dist/render-cmd-*.js)', () => {
     expect(distFiles.some((f) => f.startsWith('project-cost-'))).toBe(true);
     expect(distFiles.some((f) => f.startsWith('review-'))).toBe(true);
     expect(distFiles.some((f) => f.startsWith('usage-history-'))).toBe(true);
+  });
+
+  it('passes effectiveTranscriptDeadlineMs into enrichTranscript so chunked scans stop cleanly', async () => {
+    const tmpDir = createTempDir('xsl-transcript-budget-');
+    const cacheDir = path.join(tmpDir, 'cache');
+    const transcriptPath = path.join(tmpDir, 'large-session.jsonl');
+    const filler = 'x'.repeat(2048);
+    const lines: string[] = [];
+    for (let i = 0; i < 400; i += 1) {
+      lines.push(
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          timestamp: new Date(1_796_200_000_000 + i * 1000).toISOString(),
+          usage: {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_input_tokens: 50,
+          },
+          note: filler,
+        }),
+      );
+    }
+    fs.writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const cfg: StatuslineConfig = {
+      ...createDefaultConfig(),
+      lines: [
+        [
+          { id: 'm', type: 'model' },
+          { id: 'cr', type: 'cache-rate', scope: 'session' },
+        ],
+      ],
+    };
+
+    const transcriptMod = await import('../src/enrichers/transcript.js');
+    const enrichSpy = vi.spyOn(transcriptMod, 'enrichTranscript');
+
+    const result = await runPipeline(
+      {
+        product: 'Antigravity',
+        cwd: tmpDir,
+        session_id: 'agy-transcript-budget',
+        transcript_path: transcriptPath,
+        model: { id: 'gemini-2.5-pro', display_name: 'Gemini 2.5 Pro' },
+      },
+      {
+        harness: 'agy',
+        config: cfg,
+        cacheDir,
+        env: {},
+        renderSoftTimeoutMs: 250,
+        renderHardTimeoutMs: 3500,
+        processElapsedMs: 3300,
+        now: 1_796_200_500_000,
+      },
+    );
+
+    expect(result.plain).toContain('Gemini 2.5 Pro');
+    expect(enrichSpy).toHaveBeenCalledTimes(1);
+    const passedOpts = enrichSpy.mock.calls[0]?.[1];
+    expect(typeof passedOpts?.deadlineMs).toBe('number');
+    expect(Number.isFinite(passedOpts?.deadlineMs)).toBe(true);
+  });
+
+  it('loads ZERO zod modules at runtime on warm-cache and missing-config dist/cli.js --harness agy', async () => {
+    expect(fs.existsSync(DIST_CLI)).toBe(true);
+    const tmpDir = createTempDir('xsl-zero-zod-runtime-');
+    const xdgCacheHome = path.join(tmpDir, 'xdg-cache');
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    const missingSettingsPath = path.join(tmpDir, 'missing-settings.json');
+    const hookPath = path.join(tmpDir, 'register-hooks.mjs');
+
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        version: 1,
+        theme: 'tokyo-night',
+        lines: [
+          [
+            { id: 'm', type: 'model' },
+            { id: 'ctx', type: 'context-percentage' },
+          ],
+        ],
+      }),
+      'utf8',
+    );
+
+    // Preload script using Node's module.registerHooks to record every resolved/loaded module URL
+    fs.writeFileSync(
+      hookPath,
+      [
+        "import fs from 'node:fs';",
+        "import * as nodeModule from 'node:module';",
+        'const logPath = process.env.XSL_LOADED_MODULES_LOG;',
+        'const record = (u) => { if (logPath && typeof u === "string") fs.appendFileSync(logPath, `${u}\\n`); };',
+        'if (typeof nodeModule.registerHooks === "function") {',
+        '  nodeModule.registerHooks({',
+        '    resolve(specifier, context, nextResolve) {',
+        '      const res = nextResolve(specifier, context);',
+        '      record(res.url);',
+        '      return res;',
+        '    },',
+        '    load(url, context, nextLoad) {',
+        '      record(url);',
+        '      return nextLoad(url, context);',
+        '    },',
+        '  });',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const payload = JSON.stringify({
+      product: 'Antigravity',
+      cwd: tmpDir,
+      terminal_width: 120,
+      model: { id: 'gemini-2.5-pro', display_name: 'Gemini 2.5 Pro' },
+      context_window: { used_percentage: 27, context_window_size: 200_000 },
+    });
+
+    const runWithHook = (configPath: string, logPath: string) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string; loadedUrls: string[] }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            ['--import', pathToFileURL(hookPath).href, DIST_CLI, '--harness', 'agy', '--plain'],
+            {
+              cwd: ROOT_DIR,
+              env: {
+                ...process.env,
+                XDG_CACHE_HOME: xdgCacheHome,
+                XSTATUSLINE_CONFIG: configPath,
+                XSTATUSLINE_GIT_MODE: 'off',
+                XSL_LOADED_MODULES_LOG: logPath,
+              },
+              stdio: ['pipe', 'pipe', 'pipe'],
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout.setEncoding('utf8');
+          child.stderr.setEncoding('utf8');
+          child.stdout.on('data', (chunk: string) => {
+            stdout += chunk;
+          });
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk;
+          });
+          child.on('error', reject);
+          child.on('close', (code) => {
+            const loadedUrls = fs.existsSync(logPath)
+              ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean)
+              : [];
+            resolve({ code, stdout, stderr, loadedUrls });
+          });
+          child.stdin.end(payload);
+        },
+      );
+
+    const isZodOrStoreUrl = (u: string): boolean =>
+      /(?:^|[\\/])node_modules[\\/]zod(?:[\\/]|$)|[\\/]store-[A-Za-z0-9_-]+\.js$/.test(u);
+
+    // 1. Cold cache run: validates settings.json via lazy store/zod and populates config-validated cache
+    const coldLog = path.join(tmpDir, 'cold.log');
+    const cold = await runWithHook(settingsPath, coldLog);
+    expect(cold.code).toBe(0);
+    expect(cold.stderr).toBe('');
+    expect(cold.stdout).toContain('Gemini 2.5 Pro');
+    expect(cold.stdout).toContain('27%');
+
+    const nodeModule = await import('node:module');
+    if (typeof nodeModule.registerHooks === 'function') {
+      // Sanity check: instrumentation MUST observe zod on the cold-miss run
+      expect(cold.loadedUrls.some(isZodOrStoreUrl)).toBe(true);
+
+      // 2. Warm cache run: MUST load ZERO zod or store-*.js modules
+      const warmLog = path.join(tmpDir, 'warm.log');
+      const warm = await runWithHook(settingsPath, warmLog);
+      expect(warm.code).toBe(0);
+      expect(warm.stderr).toBe('');
+      expect(warm.stdout).toBe(cold.stdout);
+      expect(warm.loadedUrls.length).toBeGreaterThan(0);
+      expect(warm.loadedUrls.filter(isZodOrStoreUrl)).toEqual([]);
+
+      // 3. Missing config run: MUST load ZERO zod or store-*.js modules
+      const missingLog = path.join(tmpDir, 'missing.log');
+      const missing = await runWithHook(missingSettingsPath, missingLog);
+      expect(missing.code).toBe(0);
+      expect(missing.stderr).toBe('');
+      expect(missing.stdout).toContain('Gemini 2.5 Pro');
+      expect(missing.loadedUrls.length).toBeGreaterThan(0);
+      expect(missing.loadedUrls.filter(isZodOrStoreUrl)).toEqual([]);
+    }
   });
 
   it('renders AGY payload cleanly via dist/cli.js under tight XSTATUSLINE_HARD_TIMEOUT_MS', async () => {

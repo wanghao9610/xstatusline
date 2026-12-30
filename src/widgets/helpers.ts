@@ -1,4 +1,5 @@
-import { normalizeMergeMode, type WidgetConfig } from '../config/schema.js';
+import { normalizeMergeMode } from '../config/constants.js';
+import type { WidgetConfig } from '../config/schema.js';
 import type { HarnessId, WidgetContext, WidgetDefinition } from '../core/types.js';
 import { createWidgetSegment, type RenderedSegment, type SegmentDimMode } from '../render/ir.js';
 import { displayWidth, truncateAnsi } from '../render/width.js';

@@ -7,11 +7,11 @@ import { promisify } from 'node:util';
 import {
   UPDATE_CHANNELS,
   resolveUpdateSettings,
-  type StatuslineConfig,
   type UpdateChannel,
   type UpdateMode,
   type UpdateSettings,
-} from '../config/schema.js';
+} from '../config/constants.js';
+import type { StatuslineConfig } from '../config/schema.js';
 import { APP_VERSION } from '../core/version.js';
 import { getDefaultCacheDir, isSecureCacheDir } from '../enrichers/cache.js';
 import {

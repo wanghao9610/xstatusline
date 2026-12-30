@@ -30,6 +30,8 @@ export interface ConfigLoadOptions {
 export interface HotPathConfigLoadOptions extends ConfigLoadOptions {
   cacheDir?: string;
   now?: number;
+  /** Skip persisting newly validated config entries to disk (e.g. when hard budget is exhausted). */
+  skipCacheWrite?: boolean;
 }
 
 export interface LoadConfigResult {
@@ -596,7 +598,12 @@ export async function loadConfigHotPathAsync(
     env: options.env,
   });
 
-  if (!loaded.hasError && loaded.exists && file.rawBuffer.length === file.size) {
+  if (
+    !options.skipCacheWrite &&
+    !loaded.hasError &&
+    loaded.exists &&
+    file.rawBuffer.length === file.size
+  ) {
     try {
       const postStat = fs.statSync(targetPath);
       if (
@@ -614,7 +621,7 @@ export async function loadConfigHotPathAsync(
           sha256,
           config: loaded.config,
         };
-        const writeOptions: CacheOptions & { skipPrune?: boolean } = {
+        const writeOptions: CacheOptions = {
           ...cacheOptions,
           skipPrune: true,
         };
