@@ -7,6 +7,24 @@ import { expandHome } from '../config/defaults.js';
 export interface CacheOptions {
   cacheDir?: string;
   now?: number;
+  /** Skip automatic directory pruning after writing (used on latency-critical hot paths). */
+  skipPrune?: boolean;
+}
+
+export interface PruneCacheDirOptions {
+  now?: number;
+  graceMs?: number;
+  /**
+   * Whether to also sweep Node's `compile-cache` subdirectory.
+   * Defaults to `true` for explicit `pruneCacheDir()` calls; automatic hot-path
+   * `maybePruneCacheDir()` sets this to `false` so thousands of V8 compile-cache
+   * files cannot stall a statusline render.
+   */
+  includeCompileCache?: boolean;
+  /** Optional cap on total file entries inspected across pruned directories (unlimited when omitted). */
+  maxEntries?: number;
+  /** Optional monotonic `performance.now()` deadline to stop sweeping early. */
+  deadlineMs?: number;
 }
 
 export interface ReadCacheEntryOptions extends CacheOptions {
@@ -30,9 +48,10 @@ export const CACHE_PRUNE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_TEMP_FILE_MS = 60 * 60 * 1000;
 const PRUNE_STAMP_FILE = '.prune-stamp';
 const CACHE_ENTRY_FILE_RE = /^[a-zA-Z0-9_-]+-[0-9a-f]{24}\.json$/;
-// Leftover `writeCache` temp files and interrupted proc-lock reclaims (`*.lock.reclaim-*`).
+// Leftover `writeCache` temp files, interrupted `updateProcLock` temps (`.locktmp-*`),
+// and interrupted proc-lock reclaims (`*.lock.reclaim-*`).
 const CACHE_TEMP_FILE_RE =
-  /^(?:\.tmp-[^/\\]*\.tmp|[a-zA-Z0-9_-]+-[0-9a-f]{24}\.lock\.reclaim-\d+-[0-9a-f]+)$/;
+  /^(?:\.tmp-[^/\\]*\.tmp|\.locktmp-\d+-[0-9a-f]+|[a-zA-Z0-9_-]+-[0-9a-f]{24}\.lock\.reclaim-\d+-[0-9a-f]+)$/;
 // Per-session subdirectories holding `<hash>.json` files (e.g. Claude skills activity).
 const PRUNABLE_SESSION_SUBDIRS = ['skills'] as const;
 const SESSION_FILE_RE = /^[0-9a-f]{24}\.json$/;
@@ -41,6 +60,8 @@ export const COMPILE_CACHE_SUBDIR = 'compile-cache';
 // Node never rewrites unchanged entries, so this only drops entries for old xsl/Node builds
 // (and occasionally regenerates a live one in ~10ms).
 const COMPILE_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const AUTO_PRUNE_MAX_ENTRIES = 256;
+const AUTO_PRUNE_TIME_BUDGET_MS = 50;
 const pruneCheckedDirs = new Set<string>();
 
 /**
@@ -279,7 +300,9 @@ export function writeCache<T>(
       flag: 'wx',
     });
     fs.renameSync(tempPath, targetPath);
-    maybePruneCacheDir(dir);
+    if (options?.skipPrune !== true) {
+      maybePruneCacheDir(dir);
+    }
     return true;
   } catch {
     try {
@@ -368,18 +391,51 @@ function isPrunableCacheEntry(filePath: string, now: number, graceMs: number): b
   return true;
 }
 
+interface PruneBudget {
+  inspected: number;
+  readonly maxEntries?: number;
+  readonly deadlineMs?: number;
+}
+
+function isPruneBudgetExhausted(budget: PruneBudget): boolean {
+  if (budget.maxEntries !== undefined && budget.inspected >= budget.maxEntries) {
+    return true;
+  }
+  if (budget.deadlineMs !== undefined && performance.now() >= budget.deadlineMs) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Delete cache entries in `dir` that are both expired and untouched for longer than `graceMs`,
- * leftover `.tmp-*.tmp` write files older than an hour, and per-session `skills/<hash>.json`
- * files untouched for longer than `graceMs`. Never touches `.lock` files, `update-state.json`,
- * or other non-entry files, and never throws. Returns the number of removed files.
+ * leftover `.tmp-*.tmp` / `.locktmp-*` / `*.lock.reclaim-*` temp files older than an hour,
+ * per-session `skills/<hash>.json` files untouched for longer than `graceMs`, and (when
+ * `includeCompileCache !== false`) stale Node compile-cache entries. Never touches `.lock`
+ * files, `update-state.json`, or other non-entry files, and never throws. Returns the number
+ * of removed files.
  */
-export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: number }): number {
+export function pruneCacheDir(dir: string, options?: PruneCacheDirOptions): number {
   if (!isSecureCacheDir(dir, { requirePrivateMode: false })) {
     return 0;
   }
   const now = options?.now ?? Date.now();
   const graceMs = Math.max(0, options?.graceMs ?? CACHE_PRUNE_GRACE_MS);
+  const includeCompileCache = options?.includeCompileCache !== false;
+  const budget: PruneBudget = {
+    inspected: 0,
+    ...(options?.maxEntries !== undefined &&
+    Number.isFinite(options.maxEntries) &&
+    options.maxEntries >= 0
+      ? { maxEntries: Math.floor(options.maxEntries) }
+      : {}),
+    ...(options?.deadlineMs !== undefined && Number.isFinite(options.deadlineMs)
+      ? { deadlineMs: options.deadlineMs }
+      : {}),
+  };
+  if (isPruneBudgetExhausted(budget)) {
+    return 0;
+  }
   let removed = 0;
 
   let names: string[];
@@ -389,12 +445,21 @@ export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: n
     return 0;
   }
   for (const name of names) {
-    const filePath = path.join(dir, name);
     if (CACHE_ENTRY_FILE_RE.test(name)) {
+      if (isPruneBudgetExhausted(budget)) {
+        return removed;
+      }
+      budget.inspected += 1;
+      const filePath = path.join(dir, name);
       if (isPrunableCacheEntry(filePath, now, graceMs) && tryUnlink(filePath)) {
         removed += 1;
       }
     } else if (CACHE_TEMP_FILE_RE.test(name)) {
+      if (isPruneBudgetExhausted(budget)) {
+        return removed;
+      }
+      budget.inspected += 1;
+      const filePath = path.join(dir, name);
       const stat = statIfRegularFile(filePath);
       if (stat && now - stat.mtimeMs > STALE_TEMP_FILE_MS && tryUnlink(filePath)) {
         removed += 1;
@@ -403,6 +468,9 @@ export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: n
   }
 
   for (const subdirName of PRUNABLE_SESSION_SUBDIRS) {
+    if (isPruneBudgetExhausted(budget)) {
+      return removed;
+    }
     const subdir = path.join(dir, subdirName);
     if (!isSecureCacheDir(subdir, { requirePrivateMode: false })) {
       continue;
@@ -417,6 +485,10 @@ export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: n
       if (!SESSION_FILE_RE.test(name)) {
         continue;
       }
+      if (isPruneBudgetExhausted(budget)) {
+        return removed;
+      }
+      budget.inspected += 1;
       const filePath = path.join(subdir, name);
       const stat = statIfRegularFile(filePath);
       if (stat && now - stat.mtimeMs > graceMs && tryUnlink(filePath)) {
@@ -425,12 +497,14 @@ export function pruneCacheDir(dir: string, options?: { now?: number; graceMs?: n
     }
   }
 
-  removed += pruneCompileCacheDir(path.join(dir, COMPILE_CACHE_SUBDIR), now);
+  if (includeCompileCache && !isPruneBudgetExhausted(budget)) {
+    removed += pruneCompileCacheDir(path.join(dir, COMPILE_CACHE_SUBDIR), now, budget);
+  }
   return removed;
 }
 
 /** Delete Node compile-cache files (`<build-id>/<hash>`) untouched for 30 days. Never throws. */
-function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
+function pruneCompileCacheDir(compileCacheDir: string, now: number, budget?: PruneBudget): number {
   if (!isSecureCacheDir(compileCacheDir, { requirePrivateMode: false })) {
     return 0;
   }
@@ -442,6 +516,9 @@ function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
     return 0;
   }
   for (const buildDirName of buildDirs) {
+    if (budget && isPruneBudgetExhausted(budget)) {
+      break;
+    }
     const buildDir = path.join(compileCacheDir, buildDirName);
     if (!isSecureCacheDir(buildDir, { requirePrivateMode: false })) {
       continue;
@@ -453,7 +530,15 @@ function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
       continue;
     }
     let remaining = entries.length;
+    let stoppedEarly = false;
     for (const name of entries) {
+      if (budget && isPruneBudgetExhausted(budget)) {
+        stoppedEarly = true;
+        break;
+      }
+      if (budget) {
+        budget.inspected += 1;
+      }
       const filePath = path.join(buildDir, name);
       const stat = statIfRegularFile(filePath);
       if (stat && now - stat.mtimeMs > COMPILE_CACHE_MAX_AGE_MS && tryUnlink(filePath)) {
@@ -461,12 +546,15 @@ function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
         remaining -= 1;
       }
     }
-    if (remaining === 0) {
+    if (!stoppedEarly && remaining === 0) {
       try {
         fs.rmdirSync(buildDir);
       } catch {
         // Another process may be writing into it.
       }
+    }
+    if (stoppedEarly) {
+      break;
     }
   }
   return removed;
@@ -474,7 +562,8 @@ function pruneCompileCacheDir(compileCacheDir: string, now: number): number {
 
 /**
  * Sweep `dir` at most once per process and once per `CACHE_PRUNE_INTERVAL_MS` across processes
- * (stamped before sweeping so concurrent renders never stampede). Never throws.
+ * (stamped before sweeping so concurrent renders never stampede). Skips `compile-cache` and
+ * bounds inspected entries and wall time so hot-path render writes never stall. Never throws.
  */
 function maybePruneCacheDir(dir: string): void {
   if (pruneCheckedDirs.has(dir)) {
@@ -492,5 +581,10 @@ function maybePruneCacheDir(dir: string): void {
   } catch {
     return;
   }
-  pruneCacheDir(dir, { now });
+  pruneCacheDir(dir, {
+    now,
+    includeCompileCache: false,
+    maxEntries: AUTO_PRUNE_MAX_ENTRIES,
+    deadlineMs: performance.now() + AUTO_PRUNE_TIME_BUDGET_MS,
+  });
 }

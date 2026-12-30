@@ -63,6 +63,8 @@ export interface TranscriptEnrichOptions {
   fallbackCacheTtlSeconds?: number;
   /** Deterministic reference timestamp (epoch ms) for rolling speed window and cache anchor checks. */
   now?: number;
+  /** Optional monotonic `performance.now()` deadline in ms; stops scanning cleanly once reached. */
+  deadlineMs?: number;
   /** Optional environment map override (used for `HOME` resolution in tests). */
   env?: NodeJS.ProcessEnv;
 }
@@ -1636,17 +1638,50 @@ function processFullSessionLine(
   }
 }
 
+export function isPastDeadline(deadlineMs?: number): boolean {
+  return (
+    typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) && performance.now() >= deadlineMs
+  );
+}
+
+interface DeadlineTracker {
+  readonly deadlineMs?: number;
+  exceeded: boolean;
+}
+
+function createDeadlineTracker(deadlineMs?: number): DeadlineTracker {
+  return {
+    ...(typeof deadlineMs === 'number' && Number.isFinite(deadlineMs) ? { deadlineMs } : {}),
+    exceeded: false,
+  };
+}
+
+function checkDeadline(tracker: DeadlineTracker): boolean {
+  if (tracker.exceeded) {
+    return true;
+  }
+  if (isPastDeadline(tracker.deadlineMs)) {
+    tracker.exceeded = true;
+    return true;
+  }
+  return false;
+}
+
 async function hashFileSlice(
   handle: fs.FileHandle,
   offset: number,
   length: number,
+  deadline?: DeadlineTracker,
 ): Promise<string | null> {
-  if (offset < 0 || length <= 0) {
+  if (offset < 0 || length <= 0 || (deadline && checkDeadline(deadline))) {
     return null;
   }
   const buf = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
+    if (deadline && checkDeadline(deadline)) {
+      return null;
+    }
     const { bytesRead } = await handle.read(buf, filled, length - filled, offset + filled);
     if (bytesRead <= 0) {
       return null;
@@ -1670,13 +1705,20 @@ async function tryResumeFullSessionCache(
   stat: fsSync.Stats,
   harnessId: string,
   cacheOpts: { cacheDir?: string; now: number },
+  deadline?: DeadlineTracker,
 ): Promise<{ state: FullSessionScanAccumulator; offset: number } | null> {
+  if (deadline && checkDeadline(deadline)) {
+    return null;
+  }
   const cached = readCache<FullSessionScanCacheEntry>(
     SESSION_SCAN_CACHE_NAMESPACE,
     resolvedPath,
     SESSION_SCAN_CACHE_TTL_MS,
     cacheOpts,
   );
+  if (deadline && checkDeadline(deadline)) {
+    return null;
+  }
   if (!cached || typeof cached !== 'object' || cached.version !== 5) {
     return null;
   }
@@ -1761,12 +1803,16 @@ async function tryResumeFullSessionCache(
     return null;
   }
 
+  if (deadline && checkDeadline(deadline)) {
+    return null;
+  }
   const [actualHeadHash, actualMidHash, actualEndHash] = await Promise.all([
-    hashFileSlice(handle, 0, cached.headLen),
-    hashFileSlice(handle, cached.midOffset, cached.midLen),
-    hashFileSlice(handle, cached.offset - cached.endLen, cached.endLen),
+    hashFileSlice(handle, 0, cached.headLen, deadline),
+    hashFileSlice(handle, cached.midOffset, cached.midLen, deadline),
+    hashFileSlice(handle, cached.offset - cached.endLen, cached.endLen, deadline),
   ]);
   if (
+    (deadline && checkDeadline(deadline)) ||
     actualHeadHash !== cached.headHash ||
     actualMidHash !== cached.midHash ||
     actualEndHash !== cached.endHash
@@ -1831,10 +1877,31 @@ async function scanFullSessionCache(
   resolvedPath: string,
   stat: fsSync.Stats,
   harnessId: string,
-  options: { cacheDir?: string; now: number; maxScanBytes: number },
+  options: {
+    cacheDir?: string;
+    now: number;
+    maxScanBytes: number;
+    deadlineMs?: number;
+    deadline?: DeadlineTracker;
+  },
 ): Promise<FullSessionScanAccumulator | null> {
+  const deadline = options.deadline ?? createDeadlineTracker(options.deadlineMs);
+  if (checkDeadline(deadline)) {
+    return null;
+  }
   try {
-    const resumed = await tryResumeFullSessionCache(handle, resolvedPath, stat, harnessId, options);
+    const cacheOpts = { cacheDir: options.cacheDir, now: options.now };
+    const resumed = await tryResumeFullSessionCache(
+      handle,
+      resolvedPath,
+      stat,
+      harnessId,
+      cacheOpts,
+      deadline,
+    );
+    if (checkDeadline(deadline)) {
+      return null;
+    }
     const state = resumed ? resumed.state : createEmptyFullSessionAccumulator();
     const scanStartOffset = resumed ? resumed.offset : 0;
     if (stat.size - scanStartOffset > options.maxScanBytes) {
@@ -1849,13 +1916,23 @@ async function scanFullSessionCache(
       let readPos = scanStartOffset;
 
       while (readPos < stat.size) {
+        if (checkDeadline(deadline)) {
+          return null;
+        }
         const toRead = Math.min(chunkBuf.length, stat.size - readPos);
         const { bytesRead } = await handle.read(chunkBuf, 0, toRead, readPos);
         if (bytesRead <= 0) {
           break;
         }
+        if (checkDeadline(deadline)) {
+          return null;
+        }
         let cursor = 0;
+        let linesInChunk = 0;
         while (cursor < bytesRead) {
+          if ((++linesInChunk & 0xff) === 0 && checkDeadline(deadline)) {
+            return null;
+          }
           const nlIdx = chunkBuf.indexOf(0x0a, cursor);
           if (nlIdx === -1 || nlIdx >= bytesRead) {
             break;
@@ -1882,15 +1959,21 @@ async function scanFullSessionCache(
     // Persist incremental checkpoint at the last complete newline boundary BEFORE applying any
     // trailing non-newline-terminated line so partial writes are never skipped or double-counted.
     if (lastCompleteOffset > 0 && (!resumed || lastCompleteOffset > scanStartOffset)) {
+      if (checkDeadline(deadline)) {
+        return null;
+      }
       const headLen = Math.min(lastCompleteOffset, SESSION_SCAN_HEAD_FINGERPRINT_BYTES);
       const midLen = Math.min(lastCompleteOffset, SESSION_SCAN_MID_FINGERPRINT_BYTES);
       const midOffset = Math.max(0, Math.floor((lastCompleteOffset - midLen) / 2));
       const endLen = Math.min(lastCompleteOffset, SESSION_SCAN_END_FINGERPRINT_BYTES);
       const [headHash, midHash, endHash] = await Promise.all([
-        hashFileSlice(handle, 0, headLen),
-        hashFileSlice(handle, midOffset, midLen),
-        hashFileSlice(handle, lastCompleteOffset - endLen, endLen),
+        hashFileSlice(handle, 0, headLen, deadline),
+        hashFileSlice(handle, midOffset, midLen, deadline),
+        hashFileSlice(handle, lastCompleteOffset - endLen, endLen, deadline),
       ]);
+      if (checkDeadline(deadline)) {
+        return null;
+      }
       if (headHash && midHash && endHash) {
         const entry: FullSessionScanCacheEntry = {
           version: 5,
@@ -1938,17 +2021,20 @@ async function scanFullSessionCache(
           recentAllKeys: serializeKeyMap(state.recentAllKeys),
           recentMainKeys: serializeKeyMap(state.recentMainKeys),
         };
-        writeCache(
-          SESSION_SCAN_CACHE_NAMESPACE,
-          resolvedPath,
-          entry,
-          SESSION_SCAN_CACHE_TTL_MS,
-          options,
-        );
+        if (checkDeadline(deadline)) {
+          return null;
+        }
+        writeCache(SESSION_SCAN_CACHE_NAMESPACE, resolvedPath, entry, SESSION_SCAN_CACHE_TTL_MS, {
+          ...cacheOpts,
+          skipPrune: true,
+        });
       }
     }
 
     if (carryParts.length > 0) {
+      if (checkDeadline(deadline)) {
+        return null;
+      }
       const trailingBuf = carryParts.length === 1 ? carryParts[0]! : Buffer.concat(carryParts);
       processFullSessionLine(trailingBuf, state, harnessId);
     }
@@ -1973,7 +2059,13 @@ const AGY_SUBAGENT_MAX_DEPTH = 4;
  * `<session-id>/subagents/agent-*.jsonl` next to the main `<session-id>.jsonl` instead of inlining
  * sidechain records.
  */
-async function listClaudeSubagentTranscripts(mainTranscriptPath: string): Promise<string[]> {
+async function listClaudeSubagentTranscripts(
+  mainTranscriptPath: string,
+  deadline?: DeadlineTracker,
+): Promise<string[] | null> {
+  if (deadline && checkDeadline(deadline)) {
+    return null;
+  }
   if (!mainTranscriptPath.endsWith('.jsonl')) {
     return [];
   }
@@ -1999,7 +2091,13 @@ async function listClaudeSubagentTranscripts(mainTranscriptPath: string): Promis
  * transcript. Children can spawn their own subagents, so walk the tree (cycle-safe, bounded depth),
  * counting finished and killed children alike since they already spent the tokens.
  */
-async function listAgySubagentTranscripts(mainTranscriptPath: string): Promise<string[]> {
+async function listAgySubagentTranscripts(
+  mainTranscriptPath: string,
+  deadline?: DeadlineTracker,
+): Promise<string[] | null> {
+  if (deadline && checkDeadline(deadline)) {
+    return null;
+  }
   const logsDir = path.dirname(mainTranscriptPath);
   const systemDir = path.dirname(logsDir);
   const conversationDir = path.dirname(systemDir);
@@ -2015,6 +2113,9 @@ async function listAgySubagentTranscripts(mainTranscriptPath: string): Promise<s
   for (let depth = 0; depth < AGY_SUBAGENT_MAX_DEPTH && frontier.length > 0; depth += 1) {
     const next: string[] = [];
     for (const conversationId of frontier) {
+      if (deadline && checkDeadline(deadline)) {
+        return null;
+      }
       const metaDir = path.join(brainRoot, conversationId, '.system_generated', 'subagents');
       let names: string[];
       try {
@@ -2023,6 +2124,9 @@ async function listAgySubagentTranscripts(mainTranscriptPath: string): Promise<s
         continue;
       }
       for (const name of names) {
+        if (deadline && checkDeadline(deadline)) {
+          return null;
+        }
         let childId = path.basename(name, '.json');
         try {
           const meta: unknown = JSON.parse(await fs.readFile(path.join(metaDir, name), 'utf8'));
@@ -2047,36 +2151,68 @@ async function listAgySubagentTranscripts(mainTranscriptPath: string): Promise<s
  * Sum token usage of subagent transcripts that the host keeps outside the main transcript
  * (Claude Code `subagents/agent-*.jsonl`, AGY child conversations). Each file reuses the
  * incrementally cached full-session scan; files over `maxBytes` or that fail to scan are skipped.
+ * Stops immediately and returns `undefined` (marking `deadline.exceeded`) if the deadline expires
+ * so callers never treat partial undercounted subagent totals as complete session totals.
  */
 async function scanSubagentUsage(
   mainTranscriptPath: string,
   harnessId: string,
-  options: { cacheDir?: string; now: number; maxBytes: number },
+  options: {
+    cacheDir?: string;
+    now: number;
+    maxBytes: number;
+    deadlineMs?: number;
+    deadline?: DeadlineTracker;
+  },
 ): Promise<SubagentUsageTotals | undefined> {
-  const files = (
+  const deadline = options.deadline ?? createDeadlineTracker(options.deadlineMs);
+  if (checkDeadline(deadline)) {
+    return undefined;
+  }
+  const listedFiles =
     harnessId === 'claude'
-      ? await listClaudeSubagentTranscripts(mainTranscriptPath)
+      ? await listClaudeSubagentTranscripts(mainTranscriptPath, deadline)
       : harnessId === 'agy'
-        ? await listAgySubagentTranscripts(mainTranscriptPath)
-        : []
-  ).slice(0, SUBAGENT_SCAN_MAX_FILES);
+        ? await listAgySubagentTranscripts(mainTranscriptPath, deadline)
+        : [];
+  if (listedFiles === null) {
+    return undefined;
+  }
+  if (listedFiles.length === 0) {
+    return undefined;
+  }
+  const files = listedFiles.slice(0, SUBAGENT_SCAN_MAX_FILES);
 
   let input = 0;
   let output = 0;
   let sawUsage = false;
   for (const filePath of files) {
+    if (checkDeadline(deadline)) {
+      return undefined;
+    }
     let handle: fs.FileHandle | undefined;
     try {
       handle = await fs.open(filePath, 'r');
+      if (checkDeadline(deadline)) {
+        return undefined;
+      }
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size <= 0) {
         continue;
+      }
+      if (checkDeadline(deadline)) {
+        return undefined;
       }
       const totals = await scanFullSessionCache(handle, filePath, stat, harnessId, {
         cacheDir: options.cacheDir,
         now: options.now,
         maxScanBytes: options.maxBytes,
+        deadlineMs: deadline.deadlineMs,
+        deadline,
       });
+      if (deadline.exceeded) {
+        return undefined;
+      }
       if (totals?.sawUsage) {
         sawUsage = true;
         input += totals.allCacheTotalInput;
@@ -2397,6 +2533,11 @@ export async function enrichTranscript(
     return status;
   }
 
+  const deadline = createDeadlineTracker(options?.deadlineMs);
+  if (checkDeadline(deadline)) {
+    return status;
+  }
+
   const conversationId = extractConversationId(status);
   const effectiveHomeDir = options?.homeDir ?? options?.env?.HOME?.trim() ?? undefined;
   const resolvedPath = resolveTranscriptPath(status.session.transcriptPath, {
@@ -2426,8 +2567,14 @@ export async function enrichTranscript(
 
   try {
     handle = await fs.open(resolvedPath, 'r');
+    if (checkDeadline(deadline)) {
+      return status;
+    }
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size <= 0) {
+      return status;
+    }
+    if (checkDeadline(deadline)) {
       return status;
     }
 
@@ -2439,6 +2586,9 @@ export async function enrichTranscript(
       const headLen = Math.min(HEAD_PEEK_BYTES, stat.size);
       const headBuf = Buffer.allocUnsafe(headLen);
       const { bytesRead } = await handle.read(headBuf, 0, headLen, 0);
+      if (checkDeadline(deadline)) {
+        return status;
+      }
       const headLines = headBuf.subarray(0, bytesRead).toString('utf8').split('\n');
       const collectHeadAgyModels =
         status.harness.id === 'agy' && Boolean(options?.onAgyPlannerModel);
@@ -2473,10 +2623,16 @@ export async function enrichTranscript(
           // ignore malformed line
         }
       }
+      if (checkDeadline(deadline)) {
+        return status;
+      }
     }
 
     const tailBuf = Buffer.allocUnsafe(tailLength);
     const { bytesRead } = await handle.read(tailBuf, 0, tailLength, tailOffset);
+    if (checkDeadline(deadline)) {
+      return status;
+    }
     const rawTail = tailBuf.subarray(0, bytesRead).toString('utf8');
     const lines = rawTail.split('\n');
 
@@ -2984,6 +3140,7 @@ export async function enrichTranscript(
 
     if (
       tailOffset > 0 &&
+      !checkDeadline(deadline) &&
       (wantFullSessionCache ||
         wantFullSessionTtl ||
         wantFullSessionContext ||
@@ -2996,6 +3153,8 @@ export async function enrichTranscript(
         cacheDir: options?.cacheDir,
         now: explicitNow ?? Date.now(),
         maxScanBytes: maxSessionScanBytes,
+        deadlineMs: deadline.deadlineMs,
+        deadline,
       });
       if (fullTotals) {
         isFullSessionCacheScan = true;
@@ -3151,6 +3310,7 @@ export async function enrichTranscript(
 
     if (
       options?.needSpeed &&
+      !checkDeadline(deadline) &&
       nextSpeed?.source === 'api-duration' &&
       !status.speed &&
       claudeApiDurationMs !== undefined
@@ -3194,18 +3354,32 @@ export async function enrichTranscript(
     const canUpgradeSessionCacheVolumes = wantSessionVolumes && coversLiveCache;
 
     // Context-scoped totals are only replaced by full-session sums (tail-only sums would undercount).
-    const replaceContextTotals = wantSessionTokens && isFullSessionCacheScan;
+    let replaceContextTotals = wantSessionTokens && isFullSessionCacheScan;
     // Claude Code / AGY subagents write their own transcripts; fold them into the session totals.
-    const subagentUsage =
+    let subagentUsage: SubagentUsageTotals | undefined;
+    if (
       replaceContextTotals &&
       sawUsage &&
       (status.harness.id === 'claude' || status.harness.id === 'agy')
-        ? await scanSubagentUsage(resolvedPath, status.harness.id, {
-            cacheDir: options?.cacheDir,
-            now: explicitNow ?? Date.now(),
-            maxBytes: maxSessionScanBytes,
-          })
-        : undefined;
+    ) {
+      if (checkDeadline(deadline)) {
+        // Deadline already reached before scanning subagents: avoid promoting main-only totals to session scope.
+        replaceContextTotals = false;
+      } else {
+        subagentUsage = await scanSubagentUsage(resolvedPath, status.harness.id, {
+          cacheDir: options?.cacheDir,
+          now: explicitNow ?? Date.now(),
+          maxBytes: maxSessionScanBytes,
+          deadlineMs: deadline.deadlineMs,
+          deadline,
+        });
+        if (deadline.exceeded) {
+          // Aborted mid-subagent scan: never promote partial/main-only totals as complete session totals.
+          replaceContextTotals = false;
+          subagentUsage = undefined;
+        }
+      }
+    }
 
     let nextTokens = status.tokens;
     if (sawUsage) {
@@ -3495,7 +3669,7 @@ export function enrichAgySessionClock(
         sessionId,
         { v: AGY_CLOCK_CACHE_VERSION, startedAtMs: now, writtenAtMs: now },
         AGY_CLOCK_CACHE_TTL_MS,
-        cacheOpts,
+        { ...cacheOpts, skipPrune: true },
       );
       return {
         ...status,
@@ -3516,7 +3690,7 @@ export function enrichAgySessionClock(
         sessionId,
         { ...prev, writtenAtMs: now },
         AGY_CLOCK_CACHE_TTL_MS,
-        cacheOpts,
+        { ...cacheOpts, skipPrune: true },
       );
     }
 
