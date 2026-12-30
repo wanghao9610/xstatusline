@@ -4,6 +4,16 @@ All notable changes to **xstatusline (`xsl`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-30
+
+### Performance
+
+- **Zero-`zod` Hot-Path Config Caching**: Added `src/config/fast-load.ts` and split schema constants into `src/config/constants.ts` so one-shot renders bypass loading and executing `zod` on warm runs by reading a content-verified (`size`, `mtimeMs`, `ino`, `sha256`, `appVersion`) validated config cache entry (`config-validated`), falling back transparently to full `zod` schema validation and refreshing the cache only on cold start, config edits, or upgrades.
+- **Slimmed Hot-Path Render Bundle**: Lazy-loaded non-active harness adapters, enrichers (`transcript`, `claude-settings`, `agy-orchestrator`, `codex-subagents`, `grok-usage`), and preview-only pipeline helpers (`src/core/preview-pipeline.ts`) so the one-shot render entry avoids parsing and importing unused modules at startup.
+- **Process-Uptime Hard Render Budget**: Enforced a global wall-clock hard budget (`DEFAULT_RENDER_HARD_TIMEOUT_MS = 3500`, configurable via `XSTATUSLINE_HARD_TIMEOUT_MS`, `0` to disable) anchored to `process.uptime()` across startup, dynamic imports, stdin reading, and pipeline execution—clamping soft enricher timeouts to preserve render headroom, skipping non-essential enrichers, tmux probes, disk cache writes, and auto-update checks when budget is tight or exhausted, and guaranteeing timely output before host `SIGKILL` limits.
+- **Deadline-Cancelled Transcript & Subagent Scanning**: Propagated `deadlineMs` through transcript, subagent, and AGY orchestrator scanning loops so large or slow-filesystem session logs stop cleanly on budget expiration instead of blocking past the soft timeout.
+- **Bounded Hot-Path Cache Pruning**: Updated automatic cache pruning (`maybePruneCacheDir`) to stamp before sweeping (preventing multi-process stampedes), skip `compile-cache` on the hot path, and bound both inspected entries and wall-clock time via `maxEntries` and `deadlineMs`.
+
 ## [0.9.3] - 2026-12-27
 
 ### Fixed
