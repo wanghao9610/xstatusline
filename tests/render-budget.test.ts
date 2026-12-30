@@ -422,6 +422,135 @@ describe('process-uptime hard budget enforcement in runPipeline & runRenderComma
     expect(fs.existsSync(cmdMarkerPath)).toBe(false);
   });
 
+  it('excludes local config and module load time from the workspace soft timeout while still enforcing hardDeadlineMs', async () => {
+    const tmpDir = createTempDir('xsl-budget-module-load-');
+    const repoDir = path.join(tmpDir, 'repo');
+    const cacheDir = path.join(tmpDir, 'cache');
+    const settingsPath = path.join(tmpDir, 'settings.json');
+    fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        version: 1,
+        iconStyle: 'text',
+        lines: [
+          [
+            { id: 'm', type: 'model' },
+            { id: 'gb', type: 'git-branch', clickable: false },
+          ],
+        ],
+        overrides: {},
+      }),
+      'utf8',
+    );
+
+    const payload = {
+      workspace: { current_dir: repoDir },
+      model: { display_name: 'Claude' },
+    };
+
+    const origOpenSync = fs.openSync.bind(fs);
+    const origStat = fs.promises.stat.bind(fs.promises);
+    const realNow = performance.now.bind(performance);
+    const gitMod = await import('../src/enrichers/git.js');
+
+    // 1. Local config loading takes 450ms (> 300ms renderSoftTimeoutMs) while hard budget has
+    //    plenty of headroom (3500ms): workspace VCS enrichment still gets its full ~300ms soft
+    //    budget and reads `.git/HEAD` cleanly instead of timing out with empty VCS.
+    let nowOffset = 0;
+    let configAdvanceMs = 450;
+    let advanced = false;
+    vi.spyOn(fs, 'openSync').mockImplementation((...args) => {
+      if (!advanced && String(args[0]) === settingsPath) {
+        advanced = true;
+        nowOffset += configAdvanceMs;
+      }
+      return origOpenSync(...args);
+    });
+    vi.spyOn(performance, 'now').mockImplementation(() => realNow() + nowOffset);
+    const enrichGitSpy = vi.spyOn(gitMod, 'enrichGit');
+
+    const resFullSoft = await runPipeline(payload, {
+      cacheDir,
+      env: { XSTATUSLINE_CONFIG: settingsPath },
+      renderSoftTimeoutMs: 300,
+      gitSoftTimeoutMs: 300,
+      renderHardTimeoutMs: 3500,
+      processElapsedMs: 0,
+      gitExecutionMode: 'oneshot',
+      now: 1_796_200_000_000,
+    });
+
+    expect(advanced).toBe(true);
+    expect(resFullSoft.hasAbandonedChildren).toBeUndefined();
+    expect(resFullSoft.status.vcs?.branch).toBe('main');
+    expect(resFullSoft.plain).toContain('main');
+    expect(enrichGitSpy).toHaveBeenCalledTimes(1);
+    const passedSoftTimeoutMs = enrichGitSpy.mock.calls[0]?.[1]?.softTimeoutMs;
+    expect(typeof passedSoftTimeoutMs).toBe('number');
+    expect(passedSoftTimeoutMs).toBeGreaterThanOrEqual(200);
+    expect(passedSoftTimeoutMs).toBeLessThanOrEqual(300);
+
+    // 2. Local config loading takes 460ms out of a 600ms hard budget (hardDeadlineMs = +550ms,
+    //    leaving ~90ms): softDeadlineMs MUST still be clamped to hardDeadlineMs under stalled I/O.
+    nowOffset = 0;
+    configAdvanceMs = 460;
+    advanced = false;
+    const statSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async (target, opts) => {
+      if (String(target) === repoDir) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 500);
+          timer.unref?.();
+        });
+      }
+      return origStat(target, opts);
+    });
+
+    const clampStarted = realNow();
+    const resHardClamped = await runPipeline(payload, {
+      cacheDir,
+      env: { XSTATUSLINE_CONFIG: settingsPath },
+      renderSoftTimeoutMs: 300,
+      gitSoftTimeoutMs: 300,
+      renderHardTimeoutMs: 600,
+      processElapsedMs: 0,
+      gitExecutionMode: 'oneshot',
+      now: 1_796_200_000_000,
+    });
+    const clampElapsedMs = realNow() - clampStarted;
+    statSpy.mockRestore();
+
+    expect(advanced).toBe(true);
+    expect(resHardClamped.hasAbandonedChildren).toBe(true);
+    expect(resHardClamped.plain).toContain('Claude');
+    expect(clampElapsedMs).toBeLessThan(250);
+
+    // 3. Local config loading exceeds hardDeadlineMs (480ms >= 500 - 50): enrichers are skipped
+    //    completely so the global hard wall-clock budget is never violated.
+    nowOffset = 0;
+    configAdvanceMs = 480;
+    advanced = false;
+    enrichGitSpy.mockClear();
+
+    const resHardExceeded = await runPipeline(payload, {
+      cacheDir,
+      env: { XSTATUSLINE_CONFIG: settingsPath },
+      renderSoftTimeoutMs: 300,
+      gitSoftTimeoutMs: 300,
+      renderHardTimeoutMs: 500,
+      processElapsedMs: 0,
+      gitExecutionMode: 'oneshot',
+      now: 1_796_200_000_000,
+    });
+
+    expect(advanced).toBe(true);
+    expect(resHardExceeded.hasAbandonedChildren).toBe(true);
+    expect(resHardExceeded.status.vcs).toBeUndefined();
+    expect(resHardExceeded.plain).toContain('Claude');
+    expect(enrichGitSpy).not.toHaveBeenCalled();
+  });
+
   it('never calls process.uptime() inside runPipeline when processElapsedMs is omitted (Vitest/MCP safe)', async () => {
     const uptimeSpy = vi.spyOn(process, 'uptime').mockReturnValue(99_999);
     const cfg = createDefaultConfig();
